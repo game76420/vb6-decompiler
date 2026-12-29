@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+msvbvm50.dll
+msvbvm60.dll
+*.exe
+*.ocx
+out/
