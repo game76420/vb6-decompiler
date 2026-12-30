@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -299,7 +300,7 @@ class TestUpxUnpack(unittest.TestCase):
         self.assertTrue(un["image"].startswith(
             b"\x31\xc0\xc3HelloWorld"))
 
-    def test_upx_lzma_detection_only(self):
+    def test_upx_lzma_bad_stream_honest_error(self):
         hdr = bytearray(32)
         hdr[:4] = b"UPX!"
         hdr[4:8] = bytes([13, 9, 14, 8])
@@ -308,7 +309,7 @@ class TestUpxUnpack(unittest.TestCase):
                          bytes(hdr) + b"\0" * 0x1E0, 0xE0000040)])
         un = M.unpack_upx_static(data)
         self.assertFalse(un["ok"])
-        self.assertIn("detection-only", un["error"])
+        self.assertIn("LZMA", un["error"])
 
     def test_nrv2b_truncated_raises(self):
         with self.assertRaises(ValueError):
@@ -350,7 +351,7 @@ class TestDotNet(unittest.TestCase):
         self.assertEqual(dn["user_strings"],
                          ["Hello .NET", "合成字串"])
         self.assertIn("#~", dn["streams"])
-        self.assertIn("未做 IL 反組譯", dn["note"])
+        self.assertIn("IL 反組譯見", dn["note"])  # 第二十三輪 IL 已實作
 
     def test_non_dotnet_pe(self):
         data = make_pe([(".text", 0x1000, 0x1000,
@@ -414,6 +415,8 @@ class TestCli(unittest.TestCase):
             hdr[:4] = b"UPX!"
             hdr[4:8] = bytes([13, 9, 14, 8])
             struct.pack_into("<III", hdr, 16, 1000, 16, 2000)
+            struct.pack_into("<II", hdr, 8, 0,
+                             zlib.adler32(b"\0" * 16) & 0xFFFFFFFF)
             sample = Path(td) / "packed.exe"
             sample.write_bytes(make_pe(
                 [("UPX1", 0x1000, 0x1000,
@@ -421,7 +424,7 @@ class TestCli(unittest.TestCase):
             r = self.run_cli(str(sample), "--unpack-out",
                              str(Path(td) / "out.bin"))
             self.assertEqual(r.returncode, 1)
-            self.assertIn("detection-only", r.stderr)
+            self.assertIn("LZMA", r.stderr)
 
 
 if __name__ == "__main__":

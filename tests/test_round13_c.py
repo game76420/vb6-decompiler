@@ -143,7 +143,14 @@ def _load_draw():
               "draw_edit_preview", "fitting_lines", "caption_state",
               "item_bbox", "clipping_state", "ClipCanvasProxy",
               "_CroppedPhoto", "vb_color_to_hex", "is_designer_root",
-              "designer_preview_plan"}
+              "designer_preview_plan",
+              # 第二十三輪整合修復：draw_form_preview 後續輪次
+              # 新增 sstab_hidden_ids 依賴，抽取清單同步補上
+              # （基線工具同樣 1/16，屬既有 harness 過時）
+              "sstab_hidden_ids", "sstab_state_page",
+              "_sstab_on_page", "sstab_effective_left",
+              "menu_context_roots", "uc_font_is_bold",
+              "vb_locale_default_font_evidence"}
     by_name = {}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) \
@@ -167,7 +174,12 @@ def _load_draw():
              "caption_state", "item_bbox", "clipping_state",
              "_ctrl_style", "_ctrl_font", "_extract_picture_bytes",
              "_photoimage_from_blob", "_abs_pos", "_colorref_to_hex",
-             "_icon_photo_from_blob", "draw_form_preview")
+             "_icon_photo_from_blob", "_sstab_on_page",
+             "sstab_state_page", "sstab_hidden_ids",
+             "sstab_effective_left", "menu_context_roots",
+             "uc_font_is_bold",
+             "vb_locale_default_font_evidence",
+             "draw_form_preview")
     for name in order:
         if name not in by_name:
             continue
@@ -181,6 +193,16 @@ def _load_draw():
         mod = ast.Module(body=[node], type_ignores=[])
         ast.fix_missing_locations(mod)
         exec(compile(mod, f"<r13c:{name}>", "exec"), ns)
+    # 頂層常數依賴（同上 harness 同步）：直接抽取賦值節點
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name)
+                and t.id in ("ICON_ONLY_CLASSES",)
+                for t in node.targets):
+            mod = ast.Module(body=[copy.deepcopy(node)],
+                             type_ignores=[])
+            ast.fix_missing_locations(mod)
+            exec(compile(mod, "<r13c:const>", "exec"), ns)
     ns.setdefault("is_designer_root", lambda f: False)
     ns.setdefault("designer_preview_plan", lambda f: [])
     ns["DESIGNER_ROOT_KINDS"] = ("DataReport", "DataEnvironment")
