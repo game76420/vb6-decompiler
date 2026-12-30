@@ -186,7 +186,11 @@ class TestCaptionMetrics(unittest.TestCase):
             0, 12, anchor="w", text="這是一個很長的標題文字放不下",
             font=FakeFont("新細明體", 9), width=48,
             tags=("ctrl", str(id(ctrl))))
-        self.assertTrue(canvas.items[-1][2]["text"].endswith("…"))
+        # 第十八輪 C：硬裁切不加省略號（VB Label WordWrap=0
+        # 語意），可見前綴為原文字前綴
+        _t = canvas.items[-1][2]["text"]
+        self.assertFalse(_t.endswith("…"))
+        self.assertTrue("這是一個很長的標題文字放不下".startswith(_t))
 
 
 class TestFittingLines(unittest.TestCase):

@@ -95,7 +95,11 @@ class TestAutosizeNowrap(unittest.TestCase):
                       font=("新細明體", 9), width=60,
                       tags=("ctrl", "1"))
         kw = p._c.items[-1][2]
-        self.assertTrue(kw["text"].endswith("…"))
+        # 第十八輪 C：硬裁切不加省略號，可見前綴全等
+        self.assertFalse(kw["text"].endswith("…"))
+        self.assertTrue(
+            "最小切割數 002 目前切割數 020 佔全部".startswith(
+                kw["text"]))
 
 
 class TestMeasureAnchors(unittest.TestCase):

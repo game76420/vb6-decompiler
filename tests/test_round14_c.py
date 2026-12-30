@@ -112,7 +112,8 @@ class TestFontProfiles(unittest.TestCase):
 
     def test_sitka_line_height(self):
         m = vt.vb_font_metrics("Sitka Text", 14.25, bold=True)
-        self.assertAlmostEqual(m["line_height_em"], 1.47)
+        # 第十六輪 C 校正：1.46 同時滿足 GT 12pt=23px、14.25pt=28px
+        self.assertAlmostEqual(m["line_height_em"], 1.46)
         self.assertEqual(m["profile"], "sitka")
 
     def test_cjk_ascii_half_em_including_space(self):
@@ -138,10 +139,14 @@ class TestFontProfiles(unittest.TestCase):
         self.assertGreater(m["bold_scale"], 1.10)
         m12 = vt.vb_font_metrics("Tahoma", 12, bold=True)
         self.assertAlmostEqual(m12["bold_scale"], 1.10)
+        # 第十六輪回歸更新錨點：小字級收縮 2%->3%（C 線
+        # 量化校正）後 "Account"@8.25 原始寬 38.55/39.32px
+        # 整數捨入同為 39，italic +2% 本身仍在（family_scale
+        # 0.97->0.9894）；改較長字串驗證斜體較寬語意不變。
         self.assertGreater(
-            vt.vb_text_width_px("Account", "Tahoma", 8.25,
+            vt.vb_text_width_px("AccountAccount", "Tahoma", 8.25,
                                 italic=True),
-            vt.vb_text_width_px("Account", "Tahoma", 8.25))
+            vt.vb_text_width_px("AccountAccount", "Tahoma", 8.25))
 
     def test_ms_sans_bold_profile(self):
         m = vt.vb_font_metrics("MS Sans Serif", 12, bold=True)

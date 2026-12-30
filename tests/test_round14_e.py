@@ -57,7 +57,11 @@ class TestSerialConsoleParse(unittest.TestCase):
         self.assertEqual(
             (comm.class_name or "").split(".")[-1], "MSComm")
         # 非視覺控件無 Width/Height（GT .frm 亦無）
-        self.assertEqual((comm.width or 0, comm.height or 0), (0, 0))
+        # 第十八輪 B：MSComm 納入 icon-only，width/height 為
+        # extent 設計尺寸 570 twips=38px（GT .frm 仍抑制
+        # Width/Height 輸出）
+        self.assertEqual((comm.width or 0, comm.height or 0),
+                         (570, 570))
         self.assertIsNotNone(btn)
         fd = (btn.extra or {}).get("uc_props", {}).get("font", {})
         self.assertEqual(fd.get("name"), "Consolas")

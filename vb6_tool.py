@@ -97,9 +97,29 @@ SCALE_TWIPS_PER_UNIT = {
 SCALE_MODE_NAMES = {0: "User", 1: "Twip", 2: "Point", 3: "Pixel",
                     4: "Character", 5: "Inch", 6: "Millimeter",
                     7: "Centimeter"}
-# 設計期圖示控件：.frm 僅 Left/Top，無 Width/Height 屬性
+# 設計期圖示控件：.frm 僅 Left/Top，無 Width/Height/TabIndex
+# 屬性，設計尺寸由 _ExtentX/_ExtentY（HIMETRIC）決定：
+# CommonDialog 847→480 twips=32px、SysInfo/MAPI 1005→570
+# twips=38px（第十八輪 B GT 證據）；PictureClip extent 隨
+# Picture 尺寸變（pcmania 10398x4815 HIMETRIC = BMP
+# 393x182px），非固定圖示。Timer 無 extent，慣例 32px。
 ICON_ONLY_CLASSES = ("Timer", "CommonDialog", "ImageList",
-                     "Inet", "Winsock")
+                     "Inet", "Winsock", "MSComm", "SysInfo",
+                     "MAPISession", "MAPIMessages",
+                     "PictureClip")
+
+
+def icon_design_size_twips(cls, extra):
+    """設計期圖示控件尺寸（twips）：extent HIMETRIC→twips
+    （×1440/2540）；無 extent 回 (480, 480)=32px 慣例。
+    量測端 size 期望應同此公式（見 round18_b2_diag）。"""
+    ex = extra or {}
+    exx, exy = ex.get("extent_x"), ex.get("extent_y")
+    if isinstance(exx, int) and isinstance(exy, int) \
+            and exx > 0 and exy > 0:
+        return (max(1, round(exx * 1440 / 2540)),
+                max(1, round(exy * 1440 / 2540)))
+    return (480, 480)
 
 
 def coord_round_px(v: float) -> int:
@@ -525,6 +545,17 @@ class PEInfo:
     is_dll: bool = False
     # VA of IAT slot -> (dll, func) for resolving CALL [iat]
     iat_map: Dict[int, Tuple[str, str]] = field(default_factory=dict)
+    # 第二十輪 C：Bound Import 目錄（dir 11）模組名，順序與
+    # import descriptor 對應（ccube/Builder/vbRichClient5
+    # 多 DLL 樣本逐一全等）；匯入名稱字串截斷不可讀時
+    # （1cbackup 檔案截斷，名稱 RVA 在 EOF 之後）以此補名。
+    bound_imports: List[str] = field(default_factory=list)
+    # 區段 raw 範圍超出檔尾（name, 缺少 bytes）；只記錄
+    # 不改解析，截斷樣本誠實揭露（1cbackup 缺 19,592 B）。
+    truncated_sections: List[Tuple[str, int]] = field(
+        default_factory=list)
+    # 匯入表/ILT 未見 null 終止即達 EOF（截斷證據）
+    import_truncated: bool = False
 
     def rva_to_offset(self, rva: int) -> Optional[int]:
         if rva < 0:
@@ -592,6 +623,40 @@ def parse_pe(data: bytes) -> PEInfo:
         is_dll=is_dll,
         iat_map={},
     )
+    # 第二十輪 C：區段截斷記錄（raw 範圍超出檔尾）。
+    # 1cbackup 根因：檔案 173,432 B，.idata/.rsrc/.reloc
+    # raw 結尾 0x2AC00/0x2B600/0x2F200 全在 EOF 之後，
+    # 匯入名稱字串（RVA 0x2D318）與 IAT（0x2D1A0）皆
+    # 不在檔內，非工具解析錯誤、非打包。AnyLook/SetFile
+    # 亦有此記錄（加殼/截斷），只揭露不改行為。
+    for _s in sections:
+        if _s.raw_size > 0 and _s.raw_ptr + _s.raw_size > len(data):
+            pe.truncated_sections.append(
+                (_s.name, _s.raw_ptr + _s.raw_size - len(data)))
+    # Bound Import 目錄（dir 11）：descriptor 8B
+    # （TimeDateStamp/OffsetModuleName/NumberOfForwarderRefs），
+    # 名稱偏移自目錄起點算；目錄通常在表頭區（RVA=檔案
+    # 偏移）。順序與 import descriptor 對應。
+    if num_dd > 11:
+        _brva = u32(data, dd_off + 11 * 8)
+        _bsz = u32(data, dd_off + 11 * 8 + 4)
+        _boff = pe.rva_to_offset(_brva) if _brva else None
+        if _boff is None and 0 < _brva < len(data):
+            _boff = _brva  # 表頭區 RVA 與檔案偏移 1:1
+        if _boff is not None and _bsz >= 8:
+            _bend = min(_boff + _bsz, len(data))
+            _bi = _boff
+            while _bi + 8 <= _bend and len(pe.bound_imports) < 512:
+                _bts = u32(data, _bi)
+                _bname_off = u16(data, _bi + 4)
+                _bnref = u16(data, _bi + 6)
+                if _bts == 0 and _bname_off == 0:
+                    break
+                _no = _boff + _bname_off
+                _nm = read_c_string(data, _no) \
+                    if _boff <= _no < _bend else ""
+                pe.bound_imports.append(_nm.upper())
+                _bi += 8 + _bnref * 8
 
     # 解析匯入表
     if import_rva:
@@ -607,6 +672,17 @@ def parse_pe(data: bytes) -> PEInfo:
                     break
                 dll_off = pe.rva_to_offset(name_rva) if name_rva else None
                 dll_name = read_c_string(data, dll_off) if dll_off is not None else "?"
+                if dll_name in ("", "?"):
+                    # 第二十輪 C：名稱字串截斷/不可讀時以
+                    # Bound Import 同序模組名補（1cbackup：
+                    # 名稱 RVA 在 EOF 後，bound 名
+                    # MSVBVM50.DLL 在表頭區完整保留）。
+                    # 名稱可讀的正常樣本不走此路徑、零影響。
+                    _bidx = len(pe.imports)
+                    if _bidx < len(pe.bound_imports) \
+                            and pe.bound_imports[_bidx]:
+                        dll_name = pe.bound_imports[_bidx]
+                    pe.import_truncated = True
                 funcs: List[str] = []
                 # Prefer ILT for names; IAT addresses are what CALL [mem] hits at runtime
                 name_thunk_rva = ilt or iat
@@ -634,6 +710,13 @@ def parse_pe(data: bytes) -> PEInfo:
                                     pe.iat_map[slot_va] = (dll_name.upper(), fname)
                             idx += 1
                             to += 4
+                        else:
+                            # ILT 未見 null 終止即達 EOF/上限：
+                            # 截斷證據（1cbackup ILT 84 筆後
+                            # 恰達 EOF，具名函式名全在 EOF 後，
+                            # fname 維持 "" 不臆測補名）
+                            if idx >= 8192 or to + 4 > len(data):
+                                pe.import_truncated = True
                 pe.imports.append((dll_name.upper(), funcs))
                 off += 20
     return pe
@@ -691,6 +774,23 @@ def detect_packed_anomalies(pe: "PEInfo", analysis: Any = None) -> List[Dict[str
         entry_ok = True
     has_vb_import = any("MSVBVM" in (d or "").upper() for d, _ in pe.imports)
     structure_ok = entry_ok and has_vb_import
+    # 第二十輪 C：檔案截斷揭露（區段 raw 超出檔尾）。
+    # 1cbackup 匯入異常根因即截斷（缺 19,592 B），
+    # bound import 補名後 MSVBVM 匯入恢復，不再誤報
+    # 結構異常；截斷本身仍須明講，資源/重定位/具名
+    # 匯入函式名不在檔內、不可回復。
+    _trunc = getattr(pe, "truncated_sections", None) or []
+    if _trunc:
+        out.append({
+            "level": "資訊", "kind": "truncated_file",
+            "message": ("檔案截斷：區段 raw 範圍超出檔尾（"
+                        + "、".join(f"{n} 缺 {m} B"
+                                    for n, m in _trunc)
+                        + "），超出部分不可回復"),
+            "evidence": f"truncated={_trunc} "
+                        f"import_truncated="
+                        f"{bool(getattr(pe, 'import_truncated', False))}",
+        })
     if analysis is not None:
         structure_ok = structure_ok and bool(
             getattr(analysis, "vb_header", None)
@@ -1137,6 +1237,11 @@ def detect_vb_runtime_version(pe: "PEInfo") -> str:
     try:
         dlls = {str(d).upper() for d, _f in (pe.imports or [])}
         dlls |= {str(d).upper() for d, _f in (pe.iat_map or {}).values()}
+        # 第二十輪 C：匯入表截斷時 Bound Import 模組名
+        # 仍在表頭區（1cbackup MSVBVM50.DLL），納入判定
+        dlls |= {str(d).upper()
+                 for d in (getattr(pe, "bound_imports", None)
+                           or [])}
     except Exception:
         dlls = set()
     if any("MSVBVM50" in d for d in dlls):
@@ -4451,13 +4556,16 @@ def assign_control_parents(controls: List["VBControl"]) -> None:
     """
     # 第十三輪 D：設計期圖示控件無 Width/Height 屬性，串流
     # 幾何欄位為 Interval 等其他資料誤讀（Timer 寬 19463
-    # twips 之類垃圾）；歸零與 GT（僅 Left/Top）一致，
-    # 預覽以固定 32px 圖示框呈現。
+    # twips 之類垃圾），不可採信。第十八輪 B：寬高改由
+    # _ExtentX/Y 換算設計尺寸（無 extent 者 480 twips
+    # =32px 慣例），.frm 仍抑制 Width/Height 輸出。
     for _c in controls:
-        if (_c.class_name or "").split(".")[-1] in \
-                ICON_ONLY_CLASSES:
-            _c.width = 0
-            _c.height = 0
+        _short = (_c.class_name or "").split(".")[-1]
+        if _short in ICON_ONLY_CLASSES:
+            (_c.width, _c.height) = icon_design_size_twips(
+                _short, _c.extra or {})
+            if _c.extra is not None:
+                _c.extra["design_size_from_extent"] = True
     CONTAINERS = {
         "Frame", "PictureBox", "SSTab", "UserControl", "TabStrip",
     }
@@ -8634,8 +8742,22 @@ def _dbgrid_variant(blob, pos, end):
             names = [m.group().decode("ascii")
                      for m in _re2.finditer(rb"[ -~]{3,32}",
                                            payload)]
+            # 第十六輪 B：payload 內 [4][dispid 1000-2000]
+            # [value] 型式記錄候選（兩欄記錄 dispid 序
+            # 1305/1281/1279/1262/1287/1061/1067/1236/
+            # 1224/1156 重複出現，值含 2725/8421504 等）；
+            # dispid 語意與欄寬欄位未定案（單樣本），
+            # 僅抽記錄供後續對照，fixed_cell 維持 approx。
+            recs = []
+            for _o in range(0, len(payload) - 11, 4):
+                _a, _id, _val = struct.unpack_from(
+                    "<iii", payload, _o)
+                if _a == 4 and 1000 <= _id <= 2000:
+                    recs.append({"dispid_candidate": _id,
+                                 "value": _val})
             return {"column_props_len": v,
-                    "style_names": names}, vt
+                    "style_names": names,
+                    "records_candidate": recs}, vt
         return {"raw_vt": vt, "raw_value": v}, vt
     if vt == 70:
         # Font: [70][len][GUID 16][...][name_len u8][name]
@@ -9895,7 +10017,16 @@ _vb_add_tags(24, {1: ("Index", "w"), 2: ("Picture", "pic"), 3: ("Geometry", "geo
                   8: ("Visible", "b"), 9: ("MousePointer", "b"), 10: ("Stretch", "b"),
                   0x0F: ("BorderStyle", "b"), 0x15: ("Appearance", "b"),
                   0x17: ("ToolTipText", "str"), 0x19: ("OLEDropMode", "b")})
+# 第十八輪 C：cls255 tag6 Enabled 為推定（內建類 Enabled 恆為
+# Visible-1：PictureBox/Label/Frame 9/10、TextBox/CommandButton
+# 8/9、Image 7/8；cls255 Visible=7 故 Enabled 候選=6）。語料
+# 無 tag6 實例、hwss UpDown 四支 TLV 皆無此條目且 ole_blob
+# 除 extent_y/尾端垃圾外全等（GT Enabled 0x3/-1x1），證實
+# 該樣本 Enabled 未持久化於 TLV/blob（或 exe/frm 版本差），
+# 不得宣稱 hwss 已解出；本條目僅使未來真有 tag6 的樣本走
+# 與 Visible 相同路徑解碼，整合時須以新實例驗證後轉正。
 _vb_add_tags(255, {1: ("Index", "w"), 3: ("Geometry", "geo"),
+                   6: ("Enabled", "b"),
                    7: ("Visible", "b"), 0x0B: ("Tag", "u16str"),
                    0x0E: ("TabStop", "b"), 0x0F: ("TabIndex", "w"),
                    0x2D: ("OleObjectBlob", "ole"),
@@ -10254,7 +10385,8 @@ def _ocx_toolbar_buttons(b):
         btns = []
         ok = True
         while pos + 24 <= len(b) and len(btns) < 256:
-            btn_mixed = bool(_ocx_u32(b, pos) & 4)
+            _hdr = _ocx_u32(b, pos)
+            btn_mixed = bool(_hdr & 4)
             image_index = int.from_bytes(b[pos + 4:pos + 6], "little")
             style = int.from_bytes(b[pos + 6:pos + 8], "little")
             width_f = _st.unpack("<f", b[pos + 12:pos + 16])[0]
@@ -10323,7 +10455,13 @@ def _ocx_toolbar_buttons(b):
                    "image_index": image_index, "style": style,
                    # 第十五輪 B：表頭首 u32 bit2=MixedState
                    # （51 鈕 GT 吻合，見 docstring）
-                   "mixed_state": btn_mixed}
+                   "mixed_state": btn_mixed,
+                   # 第十六輪 B：bit0/bit1 51 鈕恆 1，列
+                   # Enabled/Visible 候選（無變異不定案）；
+                   # +8 dword 為未初始化垃圾分佈，Value
+                   # 欄位仍未解（GT 全預設 0）。
+                   "enabled_candidate": bool(_hdr & 1),
+                   "visible_candidate": bool(_hdr & 2)}
             if fields.get("tag"):
                 btn["tag"] = fields["tag"]
             if fields.get("image_key"):
@@ -10911,25 +11049,68 @@ def _r11_parse_msflexgrid(b):
     #   恆 0/1/1/1/0，Appearance/BorderStyle/Enabled 候選，
     #   無 GT 變異不定案。
     out["grid_color_candidate"] = out["grid_color"]  # 相容別名
-    if len(b) >= 132:
+    out["row_height_min"] = out["raw52"]
+    if len(b) >= 152:
+        # 第十六輪 B：表頭欄序與 VB6 持久化屬性序逐項吻合
+        # （15 實例 Pharmacy 11+ProficiencyTest 4；屬性序
+        # WordWrap/Redraw/AllowBigSelection/ScrollTrack/
+        # Enabled/RightToLeft/TextStyle/TextStyleFixed/
+        # FocusRect/HighLight/FillStyle/GridLines/
+        # GridLinesFixed/ScrollBars/SelectionMode/MergeCells/
+        # AllowUserResizing/PictureType/BorderStyle/
+        # Appearance/MousePointer/GridLineWidth，預設值
+        # 0/1/1/0/1/0/0/0/1/1/0/1/2/3/0/0/0/0/1/1/0/1
+        # 與 blob 逐欄相等；變異錨點 ScrollTrack -1、
+        # TextStyleFixed 1、FocusRect 2、FillStyle 1、
+        # GridLines 2、ScrollBars 0 皆落在對應欄位）。
+        # 修正第十四輪誤標：+120 高字為 HighLight（非
+        # GridLinesFixed）、+128 低字 2 為 GridLinesFixed
+        # 預設 flexGridInset。Appearance/BorderStyle 無
+        # GT 變異，定案依據為欄序+前後錨點+預設值三重
+        # 吻合（15/15），非單一樣本硬解。
+        out["word_wrap"] = bool(_r11__i32(b, 92))
+        out["redraw"] = bool(_r11__i32(b, 96))
+        out["allow_big_selection"] = bool(_r11__i32(b, 100))
         out["scroll_track"] = bool(_r11__i32(b, 104))
+        out["enabled"] = bool(_r11__i32(b, 108))
+        out["right_to_left"] = bool(_r11__i32(b, 112))
         w116 = _r11__u32(b, 116)
         out["text_style"] = w116 & 0xFFFF
         out["text_style_fixed"] = (w116 >> 16) & 0xFFFF
         w120 = _r11__u32(b, 120)
         out["focus_rect"] = w120 & 0xFFFF
-        out["grid_lines_fixed_candidate"] = (w120 >> 16) & 0xFFFF
+        out["high_light"] = (w120 >> 16) & 0xFFFF
         w124 = _r11__u32(b, 124)
         out["fill_style"] = w124 & 0xFFFF
         out["grid_lines"] = (w124 >> 16) & 0xFFFF
         w128 = _r11__u32(b, 128)
+        out["grid_lines_fixed"] = w128 & 0xFFFF
+        out["grid_lines_fixed_candidate"] = w128 & 0xFFFF
         out["scroll_bars"] = (w128 >> 16) & 0xFFFF
         out["header128_low_raw"] = w128 & 0xFFFF
+        w132 = _r11__u32(b, 132)
+        out["selection_mode"] = w132 & 0xFFFF
+        out["merge_cells"] = (w132 >> 16) & 0xFFFF
+        w136 = _r11__u32(b, 136)
+        out["allow_user_resizing"] = w136 & 0xFFFF
+        out["picture_type"] = (w136 >> 16) & 0xFFFF
+        w140 = _r11__u32(b, 140)
+        out["border_style"] = w140 & 0xFFFF
+        out["appearance"] = (w140 >> 16) & 0xFFFF
+        w144 = _r11__u32(b, 144)
+        out["mouse_pointer"] = w144 & 0xFFFF
+        out["grid_line_width"] = (w144 >> 16) & 0xFFFF
+        out["header148_raw"] = _r11__i32(b, 148)
+        # 固定格欄寬不在 blob（ColWidth 執行期屬性）；
+        # 設計期預設欄寬 960 twips 為外部單一回報值，
+        # 列候選供繪製，證據維持 approx 不升 parsed。
+        out["default_col_width_candidate"] = 960
         out["ocx_confidence"] = (
-            "GridColor/ScrollTrack/FocusRect/GridLines/"
-            "ScrollBars GT 對照證實；FillStyle/TextStyleFixed "
-            "單正例值恰等；GridColorFixed/Appearance/"
-            "BorderStyle 候選未定案")
+            "表頭欄序與 VB6 持久化屬性序+預設值 15/15 "
+            "吻合，變異錨點 6 類落在對應欄位；"
+            "Appearance/BorderStyle 依欄序定案（無 GT "
+            "變異）；GridColorFixed 候選；固定格欄寬"
+            "預設 960 twips 候選（外部單一回報）")
     return out
 
 
@@ -10973,7 +11154,17 @@ def _r11_parse_datagrid(b):
         _bool = lambda v: bool(v)
         out["appearance"] = hb[0]
         out["border_style"] = hb[1]
+        # 第十六輪 B：+62 恆 2（13 實例擴充對照）；
+        # ScrollBars 預設 dbgNone=0、RowDividerStyle
+        # 預設 dbgDarkGrayLine=2，故 +62 列 RowDividerStyle
+        # 候選（無變異不定案），捲軸證據維持 approx。
+        out["row_divider_style_candidate"] = hb[2]
         out["row_divider_or_scroll_bars_candidate"] = hb[2]
+        out["header_byte_true_candidates"] = [
+            60 + i for i in (6, 7, 8, 11) if hb[i]]
+        out["header_byte_false_candidates"] = [
+            60 + i for i in (3, 12, 13, 15) if not hb[i]]
+        out["record_selectors_candidate"] = bool(hb[11])
         out["column_headers"] = _bool(hb[4])
         out["format_locked"] = _bool(hb[5])
         out["allow_update"] = _bool(hb[9])
@@ -11068,8 +11259,36 @@ def _r11_parse_dtpicker(b):
     預覽只能畫日期框+下拉鈕、文字留空（approx）。"""
     if len(b) < 68:
         return None
-    return {"format_candidate": _r11__i32(b, 40) & 0xFFFF,
-            "header_raw": [_r11__i32(b, o) for o in range(36, 68, 4)]}
+    out = {"header40_low_raw": _r11__i32(b, 40) & 0xFFFF,
+           "header_raw": [_r11__i32(b, o)
+                          for o in range(36, 68, 4)]}
+    # 第十六輪 B：+40 低字與 GT Format 低字不對應
+    # （EDITSTK GT Format=1 而 +40 低字=3 等，17 實例
+    # 對照），舊 format_candidate 誤標移除。CustomFormat
+    # 字串在 blob 尾段（PRODUCT_MSTR "dd MMM yyyy"
+    # GT 全等，單例）：掃 [len u32][utf16] 且含日期
+    # 格式字元者列 custom_format，Format=3 列候選
+    # （單樣本推定）。CurrentDate/UpDown/CheckBox
+    # 仍未定位，calendar glyph 維持 approx。
+    i = 68
+    while i + 4 <= len(b):
+        # [char_len u32][utf16]（PRODUCT_MSTR 證實：
+        # 11 + "dd MMM yyyy"）
+        ln = _r11__u32(b, i)
+        if ln and ln <= 64 and i + 4 + 2 * ln <= len(b):
+            t = b[i + 4:i + 4 + 2 * ln].decode("utf-16-le",
+                                               "replace")
+            if t and all(ch.isprintable() for ch in t) and \
+                    any(ch in t for ch in "dMyHms") and \
+                    any(ch in t for ch in " -/:"):
+                out["custom_format"] = t
+                out["format_candidate"] = 3
+                break
+            if t and all(ch.isprintable() for ch in t):
+                i += 4 + 2 * ln
+                continue
+        i += 2
+    return out
 
 
 def _r11_parse_listview_flags(b):
@@ -11104,6 +11323,13 @@ def _r11_parse_listview_flags(b):
             "hide_column_headers_candidate": bool(_fl >> 11 & 1),
             "arrange_or_gridlines_candidate_bits":
                 [i for i in (3, 16) if _fl >> i & 1],
+            # 第十六輪 B：bit5 四實例全有（GT FullRowSelect
+            # 全 True）、bit15 全有（BorderStyle/Appearance
+            # 皆 1/預設 1）；無對照變異，列候選不升解析值，
+            # 邊框/捲軸證據維持 approx。
+            "full_row_select_candidate": bool(_fl >> 5 & 1),
+            "border_appearance_candidate_bit15":
+                bool(_fl >> 15 & 1),
             "hot_tracking_or_hover_candidate_bits":
                 [i for i in (17, 18) if _fl >> i & 1],
             "flags_confidence": "bit9=LabelWrap/bit11="
@@ -11128,13 +11354,28 @@ def _r11_parse_treeview_flags(b):
     # bit0=0，預設值未證實故候選）；bit7 列有 ImageList
     # 候選（3/3 對 3）；bit5 恆 1、bit1/bit6 未解。
     # Appearance 無單一位元組分離（逐 offset 檢查），維持未解。
-    return {"flags_raw": _r11__i32(b, 36),
+    out = {"flags_raw": _r11__i32(b, 36),
             "flags_low_byte": _fl & 0xFF,
             "flags_upper_unreliable": bool(_fl >> 8),
             "style": (_fl >> 2) & 7,
             "line_style_candidate": _fl & 1,
             "has_image_list_candidate": bool(_fl >> 7 & 1),
             "indentation": _r11__i32(b, 40)}
+    # 第十六輪 B：+44 低位元組（v6 版式，+48 非 stream
+    # 標記時）：bit0=Checkboxes 候選（TestTree 968 對
+    # TreeViewCheck 969，同專案成對差分，6 實例 GT 全
+    # 吻合但僅一對正例，列候選）；bit7=有 ImageList
+    # 候選（3/3 對 3）；bit1 僅 iTreeView
+    # （Appearance=0 唯一 v6 例）列 Appearance 候選
+    # 位元，單例不定案，邊框維持 approx。v5 trv1
+    # +44=1 且 +48 為 stream 標記，不套用。
+    if len(b) >= 52 and _r11__i32(b, 48) != -1412567295:
+        b44 = b[44]
+        out["header44_low_byte"] = b44
+        out["checkboxes_candidate"] = bool(b44 & 1)
+        out["appearance_candidate_bit1"] = bool(b44 & 2)
+        out["has_image_list_candidate44"] = bool(b44 & 0x80)
+    return out
 
 
 
@@ -11259,6 +11500,18 @@ def _r12_parse_mshflexgrid(b):
         # 與 GT _Band(0).Cols=2 恰等列 Band Cols 候選。
         out["scroll_bars_candidate"] = _r11__i32(b, 128)
         out["header124_raw"] = _r11__i32(b, 124)
+        # 第十六輪 B：依 MSFlexGrid 欄序類推（單樣本，
+        # 全列候選不升解析值）：+116 FocusRect/HighLight
+        # 打包、+120 FillStyle/GridLines 打包、+124
+        # GridLinesFixed=2、+128 ScrollBars=3（未打包
+        # dword，與 MSFlexGrid 打包字同值）、+132
+        # SelectionMode 候選。
+        out["focus_rect_candidate"] = _r11__u32(b, 116) & 0xFFFF
+        out["high_light_candidate"] = \
+            (_r11__u32(b, 116) >> 16) & 0xFFFF
+        out["fill_style_candidate"] = _r11__u32(b, 120) & 0xFFFF
+        out["grid_lines_fixed_candidate"] = _r11__i32(b, 124)
+        out["selection_mode_candidate"] = _r11__i32(b, 132)
         if len(b) >= 172:
             out["band_cols_candidate"] = _r11__i32(b, 168)
     gi = b.find(_R11_FONT_GUID)
@@ -11277,6 +11530,288 @@ def _r12_parse_mshflexgrid(b):
     out["ocx_summary"] = (
         f"MSHFlexGrid bands={bands} cols={cols}"
         "（Band 記錄未解）")
+    return out
+
+
+# 第十八輪 B：七類 OCX blob 解析（真樣本 GT 對帳）。
+# 共通表頭（mscomctl_binary）：+16 _ExtentX、+20 _ExtentY
+# （HIMETRIC）、+28 _Version（393216/327680/327681）。
+_R18_PIC_GUID = bytes.fromhex(
+    "0452e30b918fce119de300aa004bb851")  # stdole IPicture
+
+
+def _r18_parse_pictureclip(b):
+    """PicClip.PictureClip：+32 表頭長 20、+36 有圖旗標、
+    +40 Rows|Cols<<16（WORD 打包，apuzzle 5/10、pcmania
+    Peonzas 3/6、Mapa 1/1 皆 GT 全等）、+44 "lt\0\0"、
+    +48 影像長、+52 影像（BMP）。通用 lt 掃描誤把 +40
+    打包字當 size（Mapa 截斷 65541B、Peonzas 全漏），
+    故逐類解析。picture_blob 重組 GT .frx 框架：
+    [總長][IPicture GUID][lt][影像長][影像]。"""
+    if len(b) < 44:
+        return {}
+    packed = _r11__u32(b, 40)
+    rows, cols = packed & 0xFFFF, (packed >> 16) & 0xFFFF
+    if not (1 <= rows <= 512 and 1 <= cols <= 512):
+        return {}
+    out = {"rows": rows, "cols": cols,
+           "ocx_family": "pictureclip_binary"}
+    if _r11__u32(b, 36) and b[44:48] == b"lt\x00\x00" \
+            and len(b) >= 52:
+        img_len = _r11__u32(b, 48)
+        img = bytes(b[52:52 + img_len])
+        if img_len >= 32 and len(img) == img_len:
+            import struct as _st18
+            total = 16 + 4 + 4 + img_len
+            out["picture_blob"] = (
+                _st18.pack("<I", total) + _R18_PIC_GUID
+                + b"lt\x00\x00" + _st18.pack("<I", img_len)
+                + img)
+            out["picture_kind"] = "frx_lt"
+            out["frx_framed"] = True
+    out["ocx_summary"] = (
+        f"PictureClip Rows={rows} Cols={cols}"
+        + (" Picture 已解" if "picture_blob" in out
+           else " 無 Picture"))
+    return out
+
+
+def _r18_parse_animation(b):
+    """MSComCtl2/ComCtl2.Animation（第二十輪 C，三實例
+    變異分離）：+32 FullWidth、+36 FullHeight（PDFCreator
+    273/81、pcmania80 305/105 與 137/73 GT 全等）、
+    +40 BackColor、+44 旗標字 0x12344320 | bits：
+    bit0=AutoPlay、bit1=Center。證據：pcmania80 Form1
+    （AutoPlay/Center 皆未明示=預設 False）+44=…320、
+    PDFCreator（AutoPlay=-1 明示、Center 未明示）…321、
+    pcmania80 Form2（Center=-1 明示、AutoPlay 未明示）
+    …322，兩位元各有單獨翻轉實例，分離定案。第十九輪
+    C「結束標記常數 0x12344321、AutoPlay 未持久化」
+    為單例誤判，本輪更正。旗標字高位不符哨兵型式時
+    不寫入 autoplay/center（維持 None 不臆測）。"""
+    if len(b) < 44:
+        return {}
+    fw, fh = _r11__i32(b, 32), _r11__i32(b, 36)
+    if not (0 < fw <= 8192 and 0 < fh <= 8192):
+        return {}
+    out = {"full_width": fw, "full_height": fh,
+           "back_color": _r11__i32(b, 40),
+           "ocx_family": "animation_binary"}
+    if len(b) >= 48:
+        flags = _r11__u32(b, 44)
+        out["animation_flags_raw"] = flags
+        if flags & ~0x3 == 0x12344320:
+            out["autoplay"] = bool(flags & 0x1)
+            out["center"] = bool(flags & 0x2)
+    if "autoplay" in out:
+        out["ocx_summary"] = (
+            f"Animation Full={fw}x{fh} "
+            f"AutoPlay={out['autoplay']} "
+            f"Center={out['center']}")
+        out["ocx_confidence"] = (
+            "FullWidth/Height 三實例 GT 全等；+44 bit0 "
+            "AutoPlay/bit1 Center 三實例單獨翻轉分離定案")
+    else:
+        out["ocx_summary"] = f"Animation Full={fw}x{fh}"
+        out["ocx_confidence"] = (
+            "FullWidth/Height GT 全等；+44 旗標字不符"
+            "哨兵型式，AutoPlay/Center 維持 None")
+    return out
+
+
+def _r19_systemtime_date(b, off):
+    """SYSTEMTIME 前 8B（年/月/星期/日 WORD 序）→
+    (OLE 序號, 'YYYY-MM-DD')；不合理回 None。
+    星期欄不採信（Scheduler blob 星期=0 與
+    1999-01-08 週五不符，該欄疑未維護）。"""
+    if off + 8 > len(b):
+        return None
+    import struct as _st19
+    year, month, _dow, day = _st19.unpack_from("<HHHH", b, off)
+    if not (1601 <= year <= 9999 and 1 <= month <= 12
+            and 1 <= day <= 31):
+        return None
+    # OLE Automation 序號：1899-12-30 為 0（GT CurrentDate
+    # 37517=2002-09-18、36168=1999-01-08 逐一全等）
+    import datetime as _dt19
+    try:
+        d = _dt19.date(year, month, day)
+    except ValueError:
+        return None
+    serial = (d - _dt19.date(1899, 12, 30)).days
+    return serial, d.isoformat()
+
+
+def _r18_parse_monthview(b):
+    """MSComCtl2.MonthView：ForeColor/BackColor 在 Font
+    GUID 前兩 dword（Scheduler/ADC GT 全等，偏移隨
+    版本浮動故以 GUID 錨定）。
+    第十九輪 C（兩實例差分）＋第二十輪 C（VH 第三
+    實例）：+40 CurrentDate、+56 MaxDate、+72 MinDate
+    皆 SYSTEMTIME（年/月/星期/日 WORD 序）：三實例
+    GT 序號全等（VH Current 38037/Max 73415/Min
+    18264 非哨兵值亦全等，日期槽定案加強）。+36 旗標
+    ADC/VH 0x88E 對 Scheduler 0x888，差 bits1/2，
+    恰對應 GT 差異集合 {ShowToday, ShowWeekNumbers}
+    （ADC/VH 雙 True：WeekNumbers 明示 -1、Today
+    未明示=預設 True；Scheduler 雙 False：Today 明示
+    0、WeekNumbers 未明示=預設 False），三實例兩
+    屬性仍同向、順序無從分離：僅兩位元一致時給
+    candidate 值，不一致時只回 raw，不升解析值。
+    Appearance（三例皆 1）/StartOfWeek（三例低字皆
+    1、高字垃圾）無變異，未定位不寫入。"""
+    gi = b.find(_R11_FONT_GUID) if "_R11_FONT_GUID" in globals() \
+        else -1
+    if gi < 24:
+        # Font GUID 錨點缺失時退回已知偏移 +144/+148
+        if len(b) < 152:
+            return {}
+        gi = 168
+    # 顏色在 GUID 前 24/20（中間 16B 為旗標/指標區，未定案）
+    fore = _r11__i32(b, gi - 24)
+    back = _r11__i32(b, gi - 20)
+    out = {"ocx_family": "monthview_binary",
+           "ocx_summary": "MonthView 顏色/CurrentDate 已解"
+                          "（ShowToday/ShowWeekNumbers "
+                          "位元順序未分離）",
+           "ocx_confidence": "Fore/BackColor 與 CurrentDate/"
+                             "MaxDate/MinDate 三實例 GT "
+                             "全等；+36 bits1/2 為 ShowToday/"
+                             "ShowWeekNumbers 集合推定"
+                             "（順序未分離，candidate）；"
+                             "Appearance/StartOfWeek 未定位"}
+    # 系統色（0x800000xx）或合理 RGB 才寫入
+    for key, val in (("fore_color", fore), ("back_color", back)):
+        if val < 0 or 0 <= val <= 0xFFFFFF:
+            out[key] = val
+    # 日期區在表頭後固定偏移（三實例 blob 長
+    # 200/214/168，差異在 Font 有無/名長，偏移不浮動）
+    for key, off in (("current_date", 40), ("max_date", 56),
+                     ("min_date", 72)):
+        got = _r19_systemtime_date(b, off)
+        if got:
+            out[key] = got[0]
+            out[key + "_iso"] = got[1]
+    if len(b) >= 40:
+        flags = _r11__u32(b, 36)
+        out["monthview_flags_raw"] = flags
+        bits = ((flags >> 1) & 1, (flags >> 2) & 1)
+        if bits[0] == bits[1]:
+            # 兩位元一致時不論順序兩屬性同值（candidate）
+            out["show_today_candidate"] = bool(bits[0])
+            out["show_week_numbers_candidate"] = bool(bits[0])
+    if len(b) >= 124:
+        # +120 高字 7 三實例皆同，疑 MaxSelCount 預設 7，
+        # 無 GT 明示變異，列 candidate 不升解析值
+        out["max_sel_count_candidate"] = \
+            (_r11__u32(b, 120) >> 16) & 0xFFFF
+    f, _e = _r11_font_at(b, gi) if gi + 16 <= len(b) else (None, 0)
+    if f:
+        out["font"] = f
+    return out
+
+
+def _r18_parse_flatscrollbar(b):
+    """MSComCtl2.FlatScrollBar：+48 Min、+52 Max、+56
+    Value（ccube Max=360 GT 全等、borg 32767 預設）。
+    第十九輪 C（Pitch/Yaw/Borg 三實例差分）：+36
+    低半位元組為 Appearance（Pitch 未明示預設 1、
+    Yaw/Borg GT 2，值 1/2/2 全等）；bit4 僅橫向
+    Yaw 有（GT Orientation 低字 0/1/0 與幾何直/橫/
+    直全等，高字 18/127 疑未初始化垃圾），列
+    orientation_candidate 不升解析值——Yaw 同為
+    唯一 Arrows 明示者（GT 65536，低字 0），bit4
+    為 Arrows 的替代解釋未排除。+40/+44 皆 1，
+    疑 SmallChange/LargeChange 預設，順序未定案，
+    只回 candidate pair。第二十輪 C 全語料字串掃描
+    （samples/*.exe|dll|ocx）FlatScrollBar 僅 ccube/
+    Borg 兩支含實例（vbaListView5 為屬性名），無新
+    變異可分離 Orientation/Arrows，維持 candidate。"""
+    if len(b) < 60:
+        return {}
+    mn, mx, val = (_r11__i32(b, 48), _r11__i32(b, 52),
+                   _r11__i32(b, 56))
+    if not (0 <= mn <= mx <= 32767 and mn <= val <= mx):
+        return {}
+    flags = _r11__u32(b, 36)
+    out = {"min": mn, "max": mx, "value": val,
+           "flat_flags_candidate": _r11__i32(b, 36),
+           "orientation_candidate": 1 if flags & 0x10 else 0,
+           "small_large_change_candidate": [
+               _r11__i32(b, 40), _r11__i32(b, 44)],
+           "ocx_family": "flatscrollbar_binary",
+           "ocx_summary": f"FlatScrollBar Min={mn} Max={mx}"
+                          f" Value={val} Appearance="
+                          f"{flags & 0xF}（Orientation "
+                          "bit4 candidate）",
+           "ocx_confidence": "Min/Max/Value/Appearance "
+                             "三實例 GT 全等；Orientation "
+                             "bit4 candidate（Arrows 替代"
+                             "解釋未排除）；Small/LargeChange"
+                             "順序未定案"}
+    if 0 <= (flags & 0xF) <= 2:
+        out["appearance"] = flags & 0xF
+    return out
+
+
+def _r19_parse_updown(b):
+    """MSComCtl2/ComCtl2.UpDown（第二十輪 C，29 實例：
+    hwss×4＋ADC×9＋pcmania picture×2＋pcmania68×4＋
+    pcmania71×7＋VH×3 變異對帳）：
+    +32..44 OrigLeft/Top/Right/Bottom、+48 BuddyDispid、
+    +52 BuddyProperty（VH 65537、pcmania 0、無 buddy
+    -1，GT 全等）、+56 raw（低字 FFFF、高字樣本內恆定
+    195..375，未解）、+60 Value、+64 raw（29 例皆 0）、
+    +68 Increment、+72 Max、+76 Min。Value/Min 槽序
+    本輪定案：Value 0/5/8/10/50/250 與 +60 逐一全等、
+    Min 0/1/8/10 與 +76 逐一全等（第十九輪 C 推定
+    +60 Min/+64 Value 為誤，守衛 mn<=val 擋掉 12 例
+    非零 Value/Min 實例，本輪更正）。
+    Enabled/AutoBuddy/SyncBuddy/Wrap 未持久化（擴大
+    證據）：GT 四旗標皆有明示 -1/0 與未明示（預設）
+    兩態共存於 29 例（Enabled 0×5/-1 多例、AutoBuddy
+    -1×10/未明示、SyncBuddy -1 多例/未明示、Wrap
+    -1×4/未明示），TLV 皆僅 ProgID/Index/Geometry/
+    TabIndex/OleObjectBlob，blob 已對帳欄位外僅
+    +56（樣本恆定）/+64（恆 0）/+80/+84 指標垃圾，
+    皆不隨旗標變異，維持不寫入（extra.get 為 None，
+    繪製灰化 tag6 推定路徑保留）。Orientation/
+    Alignment 無變異實例，+64 只回 raw 不定案。"""
+    if len(b) < 80:
+        return {}
+    # _Version 高字 5/6（ComCtl2/MSComCtl2 世代守衛，
+    # 防同名 UserControl blob 誤解析；命名袋已在分派
+    # 入口先行處理）
+    if (_r11__u32(b, 28) >> 16) not in (5, 6):
+        return {}
+    val, inc, mx, mn = (_r11__i32(b, 60), _r11__i32(b, 68),
+                        _r11__i32(b, 72), _r11__i32(b, 76))
+    if not (-1000000 <= mn <= mx <= 1000000
+            and mn <= val <= mx and 0 < inc <= 100000):
+        return {}
+    out = {"min": mn, "value": val, "increment": inc,
+           "max": mx,
+           "header56_raw": _r11__u32(b, 56),
+           "unknown64_raw": _r11__u32(b, 64),
+           "ocx_family": "updown_binary",
+           "ocx_summary": f"UpDown Min={mn} Max={mx} "
+                          f"Value={val} Increment={inc}"
+                          "（Enabled/AutoBuddy/SyncBuddy/"
+                          "Wrap 未持久化）",
+           "ocx_confidence": "Value+60/Min+76/Increment+68/"
+                             "Max+72 變異定案（29 實例）；"
+                             "Enabled/AutoBuddy/SyncBuddy/"
+                             "Wrap 未持久化於 TLV/blob，"
+                             "維持 None；+56/+64 raw 未解"}
+    orig = [_r11__i32(b, o) for o in (32, 36, 40, 44)]
+    if any(orig):
+        for key, v in zip(("orig_left", "orig_top",
+                           "orig_right", "orig_bottom"), orig):
+            out[key] = v
+    dispid = _r11__i32(b, 48)
+    if dispid != -1:
+        out["buddy_dispid"] = dispid
+        out["buddy_property"] = _r11__i32(b, 52)
     return out
 
 
@@ -11316,7 +11851,12 @@ def _r11_parse_ocx_blob_v2(progid, blob):
           "TreeView": _r11_parse_treeview_flags,
           "DataCombo": _r12_parse_datacombo,
           "DataList": lambda b: _r12_parse_datacombo(b, "DataList"),
-          "MSHFlexGrid": _r12_parse_mshflexgrid}.get(cls)
+          "MSHFlexGrid": _r12_parse_mshflexgrid,
+          "PictureClip": _r18_parse_pictureclip,
+          "Animation": _r18_parse_animation,
+          "MonthView": _r18_parse_monthview,
+          "FlatScrollBar": _r18_parse_flatscrollbar,
+          "UpDown": _r19_parse_updown}.get(cls)
     if fn:
         got = fn(b)
         if got:
@@ -11934,7 +12474,9 @@ def parse_ocx_blob(progid, blob):
             if k in ("ocx_family", "ocx_summary") and out.get(k) \
                     and not (k == "ocx_summary" and _cls12 in
                              ("DataCombo", "DataList",
-                              "MSHFlexGrid")):
+                              "MSHFlexGrid", "PictureClip",
+                              "Animation", "MonthView",
+                              "FlatScrollBar", "UpDown")):
                 continue
             if v is not None and v != "" and v != []:
                 out[k] = v
@@ -14105,7 +14647,7 @@ def parse_form_property_bag(
                        "default", "cancel", "sorted", "columns",
                        "integral_height", "clip_controls", "has_dc",
                        "ole_drop_mode", "ole_drag_mode", "use_mask_color",
-                       "scale_mode", "interval"):
+                       "scale_mode", "interval", "word_wrap"):
                 _ex.pop(_k, None)
             if "Caption" in _entries:
                 _cap = _tlv_str(_entries["Caption"]["value"])
@@ -14230,7 +14772,7 @@ def parse_form_property_bag(
                     if int(_val) == 0:
                         _ex[_nm.lower()] = False
                 elif _nm in ("Checked", "Default", "Cancel", "AutoSize",
-                             "CausesValidation",
+                             "CausesValidation", "WordWrap",
                              "TabStop", "ClipControls", "HasDC",
                              "UseMnemonic", "Stretch", "Sorted",
                              "IntegralHeight", "MultiLine", "Locked"):
@@ -14239,6 +14781,7 @@ def parse_form_property_bag(
                             "HasDC": "has_dc",
                             "UseMnemonic": "use_mnemonic",
                             "IntegralHeight": "integral_height",
+                            "WordWrap": "word_wrap",
                             "MultiLine": "multiline"}.get(_nm, _nm.lower())
                     _ex[_key] = bool(int(_val))
                 elif _nm == "Value":
@@ -14254,9 +14797,15 @@ def parse_form_property_bag(
                 elif _nm in ("X1", "Y1", "X2", "Y2"):
                     _ex[_nm.lower()] = int(_val)
                 elif _nm == "Left":
-                    _ctrl.left = int(_val)
+                    # "d" 為 u32；座標為有號（Mailfix MAPI
+                    # GT Left=-120，第十八輪 B）
+                    _v18 = int(_val)
+                    _ctrl.left = _v18 - 0x100000000 \
+                        if _v18 >= 0x80000000 else _v18
                 elif _nm == "Top":
-                    _ctrl.top = int(_val)
+                    _v18 = int(_val)
+                    _ctrl.top = _v18 - 0x100000000 \
+                        if _v18 >= 0x80000000 else _v18
                 elif _nm == "Interval":
                     _ex["interval"] = int(_val)
                 else:
@@ -14312,10 +14861,21 @@ def parse_form_property_bag(
                                 _e["bindings_dispid"])
                     elif _nm == "DataFormat":
                         _ex["data_format_raw"] = bytes(_val).hex()
-            if _cls == 255 and "Geometry" not in _entries:
-                # 不可見 OCX：Left/Top 已由 39/3A 設定，清舊掃描垃圾寬高
-                _ctrl.width = 0
-                _ctrl.height = 0
+            _short18 = (_ctrl.class_name or "").split(".")[-1]
+            if _cls == 255 and ("Geometry" not in _entries
+                                or _short18 in ICON_ONLY_CLASSES):
+                # 不可見 OCX：Left/Top 已由 39/3A 設定，清舊掃描垃圾寬高；
+                # 第十八輪 B：設計期圖示類別寬高 = extent 換算
+                # （SysInfo/MAPI 38px、PictureClip 隨圖；Geometry
+                # 條目寬高為 0 亦同），.frm 仍不輸出
+                # Width/Height（ICON_ONLY 抑制）
+                if _short18 in ICON_ONLY_CLASSES:
+                    (_ctrl.width, _ctrl.height) = \
+                        icon_design_size_twips(_short18, _ex)
+                    _ex["design_size_from_extent"] = True
+                else:
+                    _ctrl.width = 0
+                    _ctrl.height = 0
             if _cls == 23 and all(k in _ex for k in ("x1", "y1", "x2", "y2")):
                 _ctrl.left = min(_ex["x1"], _ex["x2"])
                 _ctrl.top = min(_ex["y1"], _ex["y2"])
@@ -17366,7 +17926,8 @@ def generate_frm_source(
     # 僅 Frame/PictureBox 內的控制項陣列用 Index；頂層陣列用全域序號
     # Timer / Line / Shape / Image 不佔 TabIndex 序號
     tab_order = {}
-    _no_tab = {"Timer", "Line", "Shape", "Image"}
+    _no_tab = {"Timer", "Line", "Shape", "Image"} | \
+        set(ICON_ONLY_CLASSES)
     _container = {"Frame", "PictureBox"}
     _groups = {}
     for c in normals:
@@ -17381,7 +17942,7 @@ def generate_frm_source(
         parent_is_container = _cls.get(_parent, "") in _container
         seq = 0
         for c in members:
-            if c.class_name in _no_tab:
+            if (c.class_name or "").split(".")[-1] in _no_tab:
                 continue
             key = f"{c.name}:{c.index}" if (c.index is not None and c.index >= 0) else c.name
             is_array = c.index is not None and c.index >= 0 and len(by_name.get(c.name, [])) > 1
@@ -17517,7 +18078,8 @@ def generate_frm_source(
             if h:
                 lines.append(f"{ind2}Height          =   {h}")
             lines.append(f"{ind2}Left            =   {left}")
-            if cls not in ("Timer", "Shape", "Line", "Image"):
+            if cls not in ("Timer", "Shape", "Line", "Image") \
+                    and not _icon_only:
                 tkey = (
                     f"{c.name}:{c.index}"
                     if (c.index is not None and c.index >= 0)
@@ -17574,6 +18136,9 @@ def generate_frm_source(
             val = ex.get("value")
             if isinstance(val, int) and 1 <= val <= 32767:
                 lines.append(f"{ind2}Value           =   {val}")
+            # FlatScrollBar Appearance 由下方通用分支輸出
+            # （第十九輪 C 解析 +36 低半位元組）；Orientation
+            # 僅 candidate，不輸出
         if ex.get("enabled") is False:
             lines.append(f"{ind2}Enabled         =   0   'False")
         if ex.get("visible") is False:
@@ -17714,12 +18279,80 @@ def generate_frm_source(
             # TreeView Style
             if "TreeView" in cls and "style" in ex and isinstance(ex["style"], int):
                 lines.append(f"{ind2}Style           =   {int(ex['style'])}")
-            # UpDown Value / BuddyProperty
+            # 第十八輪 B：PictureClip Rows/Cols、Animation
+            # FullWidth/FullHeight（blob 解析 GT 全等）
+            if cls_short == "PictureClip":
+                if isinstance(ex.get("rows"), int):
+                    lines.append(f"{ind2}Rows            =   "
+                                 f"{int(ex['rows'])}")
+                if isinstance(ex.get("cols"), int):
+                    lines.append(f"{ind2}Cols            =   "
+                                 f"{int(ex['cols'])}")
+            if cls_short == "Animation":
+                # 第二十輪 C：AutoPlay/Center +44 bit0/bit1
+                # 定案；預設 False 省略（GT 慣例），True
+                # 明寫 -1 'True
+                if ex.get("autoplay") is True:
+                    lines.append(f"{ind2}AutoPlay        =   "
+                                 "-1  'True")
+                if ex.get("center") is True:
+                    lines.append(f"{ind2}Center          =   "
+                                 "-1  'True")
+                if isinstance(ex.get("full_width"), int):
+                    lines.append(f"{ind2}FullWidth       =   "
+                                 f"{int(ex['full_width'])}")
+                if isinstance(ex.get("full_height"), int):
+                    lines.append(f"{ind2}FullHeight      =   "
+                                 f"{int(ex['full_height'])}")
+            # UpDown（第二十輪 C blob 解析，29 實例 GT 對帳；
+            # 預設值省略：Increment 1/Max 10/Min 0/Value 0，
+            # Enabled/AutoBuddy/SyncBuddy/Wrap 未持久化
+            # 不輸出、不臆測）
             if "UpDown" in cls:
-                if "value" in ex and isinstance(ex["value"], int):
-                    lines.append(f"{ind2}Value           =   {int(ex['value'])}")
+                if isinstance(ex.get("buddy_dispid"), int):
+                    lines.append(f"{ind2}BuddyDispid     =   "
+                                 f"{int(ex['buddy_dispid'])}")
+                for _ok, _on in (("orig_left", "OrigLeft"),
+                                 ("orig_top", "OrigTop"),
+                                 ("orig_right", "OrigRight"),
+                                 ("orig_bottom", "OrigBottom")):
+                    if isinstance(ex.get(_ok), int):
+                        lines.append(f"{ind2}{_on:<16}=   "
+                                     f"{int(ex[_ok])}")
+                if isinstance(ex.get("increment"), int) \
+                        and ex["increment"] != 1:
+                    lines.append(f"{ind2}Increment       =   "
+                                 f"{int(ex['increment'])}")
+                if isinstance(ex.get("max"), int) \
+                        and ex["max"] != 10:
+                    lines.append(f"{ind2}Max             =   "
+                                 f"{int(ex['max'])}")
+                if isinstance(ex.get("min"), int) \
+                        and ex["min"] != 0:
+                    lines.append(f"{ind2}Min             =   "
+                                 f"{int(ex['min'])}")
+                if isinstance(ex.get("value"), int) \
+                        and ex["value"] != 0:
+                    lines.append(f"{ind2}Value           =   "
+                                 f"{int(ex['value'])}")
                 if "buddy_property" in ex and isinstance(ex["buddy_property"], int):
                     lines.append(f"{ind2}BuddyProperty   =   {int(ex['buddy_property'])}")
+            # MonthView 日期（SYSTEMTIME 解析，三實例 GT
+            # OLE 序號全等；Max/Min 預設哨兵 2958465/
+            # -53688 省略，VH 非預設明寫；ShowToday/
+            # ShowWeekNumbers 僅 candidate，不輸出）
+            if cls_short == "MonthView":
+                if isinstance(ex.get("current_date"), int):
+                    lines.append(f"{ind2}CurrentDate     =   "
+                                 f"{int(ex['current_date'])}")
+                if isinstance(ex.get("max_date"), int) \
+                        and ex["max_date"] != 2958465:
+                    lines.append(f"{ind2}MaxDate         =   "
+                                 f"{int(ex['max_date'])}")
+                if isinstance(ex.get("min_date"), int) \
+                        and ex["min_date"] != -53688:
+                    lines.append(f"{ind2}MinDate         =   "
+                                 f"{int(ex['min_date'])}")
             # 第十四輪 B：blob 內部屬性 .frm 輸出（GT 逐欄對帳）
             _short14 = cls.split(".")[-1]
             def _q14(v):
@@ -40760,14 +41393,14 @@ def trace_gui_add_controls(parent, state, info_var, render_cb):
     from tkinter import ttk, filedialog, messagebox
     bar = ttk.Frame(parent, padding=(4, 2))
     bar.pack(side=tk.BOTTOM, fill=tk.X)
-    ttk.Label(bar, text="斷點 offset[:條件]（; 分隔）:").pack(
+    ttk.Label(bar, text="斷點 offset[:條件]:").pack(
         side=tk.LEFT)
     break_var = tk.StringVar()
-    ttk.Entry(bar, textvariable=break_var, width=26).pack(
+    ttk.Entry(bar, textvariable=break_var, width=16).pack(
         side=tk.LEFT, padx=2)
-    ttk.Label(bar, text="監看槽（; 分隔）:").pack(side=tk.LEFT)
+    ttk.Label(bar, text="監看槽:").pack(side=tk.LEFT)
     watch_var = tk.StringVar()
-    ttk.Entry(bar, textvariable=watch_var, width=16).pack(
+    ttk.Entry(bar, textvariable=watch_var, width=10).pack(
         side=tk.LEFT, padx=2)
     watch_info = tk.StringVar(value="")
     state["break_var"] = break_var
@@ -40856,7 +41489,7 @@ def trace_gui_add_controls(parent, state, info_var, render_cb):
                command=show_watch).pack(side=tk.LEFT, padx=2)
     ttk.Button(bar, text="匯出軌跡",
                command=export_now).pack(side=tk.LEFT, padx=2)
-    ttk.Label(bar, textvariable=watch_info).pack(
+    ttk.Label(bar, textvariable=watch_info, wraplength=260).pack(
         side=tk.LEFT, padx=6)
     return bar
 
@@ -40939,6 +41572,383 @@ def gui_project_groups(a: "VBAnalysis") -> Dict[str, List[Tuple[str, Any]]]:
         else:
             groups[grp].append(("object", o))
     return groups
+
+
+# ── 第十九輪 icon 線：專案樹 icon（原版 assets 優先，缺檔重繪） ──
+# 原版 icon 來源：VB6.EXE RT_BITMAP 6000 imagelist（368x16，
+# 23 格 16x16）靜態提取，放在程式目錄 assets/tree_<key>.png
+# （本地專用，不上 GitHub、不進公開包；提取工具
+# tools/extract_vb6_icons.py 從使用者自己的 VB6.EXE 提取）。
+# 各格用途命名多為「推定」（外觀對照 VB6 專案總管，未在真
+# VB6 IDE 逐一驗證），與實機不符時以實機為準修正映射。
+# assets 缺檔/損壞時退回程式內重繪近似（像素圖，明標重繪、
+# 不冒充原版），載入失敗不崩潰（該節點無 icon）。
+# event/procedure 在 imagelist 與 icon group 中未辨識出原版
+# 圖示，恆為自繪（閃電/括號），不宣稱原版。
+
+GUI_TREE_ICON_KEYS = (
+    "unknown", "locked", "current", "check", "project", "form",
+    "form_disabled", "module", "class", "usercontrol",
+    "dataenvironment", "designer", "related_document",
+    "designer_grid", "form_controls", "resource", "folder_open",
+    "folder", "mdi_form", "document_stack", "property_page",
+    "data_report", "removed",
+)
+# 無原版圖示、恆自繪的節點 icon
+GUI_TREE_ICON_REDRAW_ONLY = ("event", "procedure")
+GUI_TREE_ICON_ALL_KEYS = GUI_TREE_ICON_KEYS + GUI_TREE_ICON_REDRAW_ONLY
+
+_GUI_TREE_GROUP_ICON = {
+    "Forms": "form", "UserControls": "usercontrol",
+    "PropertyPages": "property_page", "Designers": "designer",
+    "Modules": "module", "Classes": "class",
+}
+_GUI_TREE_ROOT_KIND_ICON = {
+    "Form": "form", "MDIForm": "mdi_form",
+    "UserControl": "usercontrol", "PropertyPage": "property_page",
+    "DataReport": "data_report", "DataEnvironment": "dataenvironment",
+    # UserDocument 無專用格，推定用相關文件圖
+    "UserDocument": "related_document",
+}
+_GUI_TREE_FILETYPE_ICON = {
+    ".vbp": "project", ".frm": "form", ".bas": "module",
+    ".cls": "class", ".ctl": "usercontrol", ".pag": "property_page",
+    ".dsr": "designer", ".res": "resource",
+    ".txt": "related_document", ".doc": "related_document",
+    ".md": "related_document", ".dob": "related_document",
+}
+
+
+def gui_tree_icon_key_for_group(group: str, is_open: bool = False) -> str:
+    """專案樹分組節點 icon：資料夾（開/關）。"""
+    return "folder_open" if is_open else "folder"
+
+
+def gui_tree_icon_key_for_form(form: Any, group: str = "") -> str:
+    """表單類節點 icon：root_kind 證據優先，分組次之。"""
+    root_kind = getattr(form, "root_kind", "") or ""
+    if root_kind in _GUI_TREE_ROOT_KIND_ICON:
+        return _GUI_TREE_ROOT_KIND_ICON[root_kind]
+    if is_designer_root(form):
+        return "designer"
+    if gui_is_usercontrol_name(getattr(form, "name", "") or ""):
+        return "usercontrol"
+    return _GUI_TREE_GROUP_ICON.get(group, "form")
+
+
+def gui_tree_icon_key_for_object(obj: Any, group: str = "") -> str:
+    """物件節點 icon：designer 種類/hint 優先，分組次之。"""
+    designer = designer_kind_from_type_flags(
+        getattr(obj, "type_flags", 0) or 0)
+    if designer == "DataReport":
+        return "data_report"
+    if designer == "DataEnvironment":
+        return "dataenvironment"
+    hint = (getattr(obj, "object_type_hint", "") or "").strip()
+    by_hint = {"Form": "form", "Module": "module", "Class": "class",
+               "Interface": "class", "UserControl": "usercontrol",
+               "PropertyPage": "property_page", "Designer": "designer"}
+    if hint in by_hint:
+        return by_hint[hint]
+    if gui_is_usercontrol_name(getattr(obj, "name", "") or ""):
+        return "usercontrol"
+    return _GUI_TREE_GROUP_ICON.get(group, "class")
+
+
+def gui_tree_icon_key_for_node(kind: str) -> Optional[str]:
+    """非表單/物件節點 icon key；lazy 佔位回 None（不顯示）。"""
+    return {"root": "project", "ctrl": "form_controls",
+            "event": "event", "method": "procedure",
+            "note": "unknown"}.get(kind)
+
+
+def gui_tree_icon_key_for_filetype(name_or_ext: str) -> str:
+    """副檔名 → icon key（資源/相關文件等無樹節點類型亦涵蓋）。"""
+    s = (name_or_ext or "").strip().lower()
+    ext = s if s.startswith(".") else os.path.splitext(s)[1]
+    return _GUI_TREE_FILETYPE_ICON.get(ext, "unknown")
+
+
+def gui_tree_icon_asset_name(key: str) -> Optional[str]:
+    """icon key → assets 檔名；自繪專用/未知 key 回 None。"""
+    if key in GUI_TREE_ICON_KEYS:
+        return f"tree_{key}.png"
+    return None
+
+
+def gui_tree_assets_dir(base: Optional[Any] = None) -> Path:
+    """assets 目錄：程式目錄旁 assets/（凍結執行時看執行檔旁）。
+
+    base 指定時回 base/assets（測試用）。兩候選皆不存在時回
+    程式目錄旁 assets/（載入端缺檔退回重繪，不崩潰）。
+    """
+    if base is not None:
+        return Path(base) / "assets"
+    here = Path(__file__).resolve().parent
+    candidates = [here / "assets"]
+    try:
+        exe_dir = Path(sys.argv[0]).resolve().parent
+        if exe_dir != here:
+            candidates.append(exe_dir / "assets")
+    except Exception:
+        pass
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[0]
+
+
+def gui_tree_icon_source(key: str,
+                         assets_dir: Optional[Any] = None) -> str:
+    """icon 來源判定：'asset'（原版檔存在且 PNG 簽名正確）或
+    'redrawn'（缺檔/損壞/自繪專用，退回重繪近似）。純函式。"""
+    name = gui_tree_icon_asset_name(key)
+    if name is None:
+        return "redrawn"
+    path = Path(assets_dir) / name if assets_dir is not None \
+        else gui_tree_assets_dir() / name
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(8)
+        return "asset" if head == b"\x89PNG\r\n\x1a\n" else "redrawn"
+    except Exception:
+        return "redrawn"
+
+
+# 重繪近似調色盤（字元 → 顏色；'.' 透明）。重繪圖僅求類型
+# 可辨識，不逐像素仿原版，不冒充原版 icon。
+GUI_TREE_ICON_PALETTE = {
+    ".": None, "K": "#000000", "W": "#ffffff", "B": "#0000c0",
+    "b": "#4080e0", "C": "#00c0c0", "c": "#a0e8e8", "Y": "#ffe040",
+    "y": "#fff8b0", "G": "#808080", "g": "#c0c0c0", "R": "#e00000",
+    "M": "#c000c0", "T": "#008060", "O": "#e08000",
+}
+
+
+def _icon_grid() -> List[List[str]]:
+    return [["."] * 16 for _ in range(16)]
+
+
+def _icon_px(g: List[List[str]], x: int, y: int, ch: str) -> None:
+    if 0 <= x < 16 and 0 <= y < 16:
+        g[y][x] = ch
+
+
+def _icon_rect(g: List[List[str]], x0: int, y0: int, x1: int, y1: int,
+               ch: str, fill: Optional[str] = None) -> None:
+    for y in range(y0, y1 + 1):
+        for x in range(x0, x1 + 1):
+            if fill is not None:
+                _icon_px(g, x, y, fill)
+            if x in (x0, x1) or y in (y0, y1):
+                _icon_px(g, x, y, ch)
+
+
+def _icon_line(g: List[List[str]], x0: int, y0: int, x1: int, y1: int,
+               ch: str) -> None:
+    steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+    for i in range(steps + 1):
+        _icon_px(g, round(x0 + (x1 - x0) * i / steps),
+                 round(y0 + (y1 - y0) * i / steps), ch)
+
+
+def _icon_doc(g: List[List[str]], title: str = "C",
+              body: str = "W") -> None:
+    """文件/視窗外框：黑框 + 標題列 + 本體。"""
+    _icon_rect(g, 3, 1, 12, 14, "K", body)
+    _icon_rect(g, 3, 1, 12, 4, "K", title)
+
+
+def gui_tree_icon_redraw_rows(key: str) -> Tuple[str, ...]:
+    """重繪近似像素圖：16 列 x 16 字元（調色盤字元）。純函式。
+
+    未知 key 退回 unknown 圖。明標：此為程式內重繪，非原版。
+    """
+    g = _icon_grid()
+    if key == "unknown":
+        for x, y in ((6, 2), (7, 1), (8, 1), (9, 2), (9, 3), (8, 4),
+                     (7, 5), (7, 7), (7, 10), (7, 11)):
+            _icon_px(g, x, y, "R")
+            _icon_px(g, x + 1, y, "R")
+    elif key == "locked":
+        _icon_rect(g, 4, 7, 11, 14, "K", "B")
+        _icon_line(g, 6, 7, 6, 4, "K")
+        _icon_line(g, 9, 7, 9, 4, "K")
+        _icon_line(g, 6, 4, 9, 4, "K")
+        _icon_px(g, 7, 10, "W")
+        _icon_px(g, 8, 10, "W")
+    elif key == "current":
+        _icon_rect(g, 2, 6, 9, 9, "K", "T")
+        for x, y in ((10, 5), (11, 6), (12, 7), (13, 8), (12, 9),
+                     (11, 10), (10, 11)):
+            _icon_px(g, x, y, "T")
+    elif key == "check":
+        _icon_line(g, 3, 9, 6, 12, "R")
+        _icon_line(g, 6, 12, 12, 3, "R")
+        _icon_line(g, 3, 10, 6, 13, "R")
+        _icon_line(g, 6, 13, 12, 4, "R")
+    elif key == "project":
+        _icon_doc(g)
+        _icon_px(g, 10, 8, "Y")
+        _icon_px(g, 11, 7, "Y")
+        _icon_px(g, 11, 9, "Y")
+        _icon_line(g, 5, 7, 8, 7, "G")
+        _icon_line(g, 5, 10, 8, 10, "G")
+    elif key in ("form", "form_disabled"):
+        grey = key == "form_disabled"
+        _icon_doc(g, "g" if grey else "C", "g" if grey else "W")
+        if not grey:
+            _icon_rect(g, 5, 7, 10, 11, "G")
+    elif key == "module":
+        _icon_doc(g, "g", "g")
+        for y in (7, 9, 11):
+            _icon_line(g, 5, y, 10, y, "K")
+    elif key == "class":
+        for cx, cy, ch in ((5, 5, "M"), (10, 10, "T")):
+            _icon_px(g, cx, cy - 2, ch)
+            _icon_px(g, cx - 2, cy, ch)
+            _icon_px(g, cx + 2, cy, ch)
+            _icon_px(g, cx, cy + 2, ch)
+            _icon_px(g, cx, cy, ch)
+        _icon_line(g, 6, 6, 9, 9, "K")
+    elif key == "usercontrol":
+        _icon_doc(g)
+        _icon_px(g, 7, 7, "M")
+        _icon_px(g, 6, 8, "M")
+        _icon_px(g, 8, 8, "M")
+        _icon_px(g, 7, 9, "M")
+        _icon_px(g, 10, 12, "Y")
+    elif key == "dataenvironment":
+        _icon_rect(g, 3, 3, 12, 13, "K", "T")
+        for x in (6, 9):
+            _icon_line(g, x, 3, x, 13, "K")
+        for y in (6, 9):
+            _icon_line(g, 3, y, 12, y, "K")
+    elif key in ("designer", "designer_grid"):
+        _icon_doc(g, "C" if key == "designer" else "W")
+        if key == "designer_grid":
+            for x in (6, 9):
+                _icon_line(g, x, 5, x, 14, "g")
+            for y in (8, 11):
+                _icon_line(g, 3, y, 12, y, "g")
+        _icon_line(g, 6, 12, 11, 6, "O")
+        _icon_line(g, 7, 12, 12, 6, "K")
+    elif key == "related_document":
+        _icon_doc(g, "b")
+        for y in (6, 8, 10, 12):
+            _icon_line(g, 5, y, 10, y, "B")
+    elif key == "form_controls":
+        _icon_doc(g, "B")
+        _icon_rect(g, 5, 6, 7, 8, "K", "g")
+        _icon_rect(g, 9, 6, 11, 8, "K", "W")
+        _icon_rect(g, 5, 10, 11, 12, "K", "W")
+    elif key == "resource":
+        _icon_doc(g, "g")
+        for x, y in ((7, 7), (8, 7), (6, 8), (9, 8), (6, 10), (9, 10),
+                     (7, 11), (8, 11), (7, 9), (8, 9)):
+            _icon_px(g, x, y, "T")
+    elif key in ("folder", "folder_open"):
+        _icon_rect(g, 2, 5, 7, 7, "K", "Y")
+        if key == "folder":
+            _icon_rect(g, 2, 7, 13, 13, "K", "Y")
+        else:
+            _icon_rect(g, 2, 7, 13, 10, "K", "y")
+            _icon_line(g, 2, 13, 5, 10, "K")
+            _icon_line(g, 5, 10, 13, 10, "K")
+            _icon_line(g, 13, 10, 13, 13, "K")
+            _icon_line(g, 2, 13, 13, 13, "K")
+    elif key == "mdi_form":
+        _icon_rect(g, 5, 2, 14, 11, "K", "c")
+        _icon_rect(g, 1, 5, 10, 14, "K", "W")
+        _icon_rect(g, 1, 5, 10, 7, "K", "C")
+    elif key == "document_stack":
+        _icon_rect(g, 5, 1, 13, 11, "K", "g")
+        _icon_rect(g, 2, 4, 10, 14, "K", "W")
+        _icon_rect(g, 2, 4, 10, 6, "K", "C")
+    elif key == "property_page":
+        _icon_doc(g, "g")
+        for x, y in ((7, 6), (6, 7), (8, 7), (5, 8), (9, 8), (6, 9),
+                     (8, 9), (7, 10), (7, 8)):
+            _icon_px(g, x, y, "Y")
+        _icon_px(g, 7, 8, "K")
+    elif key == "data_report":
+        _icon_doc(g, "B")
+        _icon_line(g, 7, 5, 7, 14, "K")
+        _icon_line(g, 3, 9, 12, 9, "K")
+    elif key == "removed":
+        _icon_rect(g, 4, 5, 11, 14, "K", "g")
+        _icon_line(g, 3, 4, 12, 4, "K")
+        _icon_line(g, 6, 7, 6, 12, "G")
+        _icon_line(g, 9, 7, 9, 12, "G")
+    elif key == "event":
+        # 自繪閃電（原版未辨識出事件圖示，不冒充原版）
+        for x, y in ((9, 1), (8, 2), (7, 3), (6, 4), (8, 4), (7, 5),
+                     (6, 6), (5, 7), (7, 7), (6, 8), (5, 10), (4, 12),
+                     (6, 9), (7, 8)):
+            _icon_px(g, x, y, "Y")
+            _icon_px(g, x + 1, y, "O")
+    elif key == "procedure":
+        # 自繪括號+程序行（原版未辨識出程序圖示，不冒充原版）
+        _icon_line(g, 4, 3, 2, 8, "B")
+        _icon_line(g, 2, 8, 4, 13, "B")
+        _icon_line(g, 11, 3, 13, 8, "B")
+        _icon_line(g, 13, 8, 11, 13, "B")
+        _icon_line(g, 6, 6, 9, 6, "K")
+        _icon_line(g, 6, 9, 9, 9, "K")
+    else:
+        return gui_tree_icon_redraw_rows("unknown")
+    return tuple("".join(row) for row in g)
+
+
+def gui_load_tree_icons(assets_dir: Optional[Any] = None,
+                        master: Any = None,
+                        photo_factory: Optional[Callable[..., Any]] = None
+                        ) -> Dict[str, Tuple[Any, str]]:
+    """載入全部專案樹 icon：{key: (PhotoImage, 'asset'|'redrawn')}。
+
+    assets 原版 PNG 優先；缺檔/損壞/載入失敗退回重繪像素圖；
+    重繪也失敗則該 key 缺席（節點無 icon），全程不拋例外。
+    photo_factory 供測試注入（簽名同 tkinter.PhotoImage）。
+    呼叫端須保留回傳 dict 參照，否則 PhotoImage 會被回收。
+    """
+    if photo_factory is None:
+        try:
+            import tkinter as _tk
+            photo_factory = _tk.PhotoImage
+        except Exception:
+            return {}
+    adir = Path(assets_dir) if assets_dir is not None \
+        else gui_tree_assets_dir()
+    icons: Dict[str, Tuple[Any, str]] = {}
+    for key in GUI_TREE_ICON_ALL_KEYS:
+        photo = None
+        source = gui_tree_icon_source(key, adir)
+        if source == "asset":
+            try:
+                photo = photo_factory(
+                    master=master,
+                    file=str(adir / gui_tree_icon_asset_name(key)))
+            except Exception:
+                photo, source = None, "redrawn"
+        if photo is None:
+            try:
+                rows = gui_tree_icon_redraw_rows(key)
+                photo = photo_factory(master=master, width=16, height=16)
+                for y, row in enumerate(rows):
+                    colors = [GUI_TREE_ICON_PALETTE[ch] or "#ffffff"
+                              for ch in row]
+                    photo.put("{" + " ".join(colors) + "}", to=(0, y))
+                set_trans = getattr(photo, "transparency_set", None)
+                if callable(set_trans):
+                    for y, row in enumerate(rows):
+                        for x, ch in enumerate(row):
+                            if ch == ".":
+                                set_trans(x, y, True)
+                source = "redrawn"
+            except Exception:
+                continue
+        icons[key] = (photo, source)
+    return icons
 
 
 def gui_all_procedures(a: "VBAnalysis") -> List[Dict[str, Any]]:
@@ -43056,12 +44066,18 @@ def _parse_hiew_impl(text: str) -> List[Dict[str, Any]]:
 #  第四輪公開 API 包裝層（GUI 與 CLI 共用同一邏輯）
 # ════════════════════════════════════════════════════════════════════
 
-def build_string_xrefs(a: "VBAnalysis") -> Dict[str, Any]:
+def build_string_xrefs(a: "VBAnalysis",
+                       force_rebuild: bool = False) -> Dict[str, Any]:
     """字串→引用點索引：{strings:[{id,value,va,offset,encoding,refs}], stats}。
 
     stats 另附別名鍵：total_refs / referenced_strings / pcode_refs /
     native_refs / unresolved_litstr / methods_scanned（與詳細 stats 同源）。
-    """
+
+    第十六輪 C：結果快取於 analysis 物件（_string_xrefs_cache）。
+    全掃所有程序線性解碼對大型 Native 專案（PhotoDemon）耗時
+    數十秒級，GUI/行為分析/CLI 重複呼叫不應重掃；analysis
+    內容靜態不變，快取安全。回傳淺拷貝（strings 清單共用，
+    呼叫端唯讀）；force_rebuild=True 強制重建。"""
     if a is None or getattr(a, "pe", None) is None:
         return {"strings": [], "stats": {
             "mode": "未知", "decoder": "-", "pool_total": 0,
@@ -43069,6 +44085,11 @@ def build_string_xrefs(a: "VBAnalysis") -> Dict[str, Any]:
             "native_refs": 0, "unresolved_litstr": 0, "methods_scanned": 0,
             "pool_entries_matched_by_offset": 0,
             "pool_coverage_by_offset": None}}
+    if not force_rebuild:
+        _cached = getattr(a, "_string_xrefs_cache", None)
+        if _cached is not None:
+            return {"strings": _cached["strings"],
+                    "stats": dict(_cached["stats"])}
     result = _build_string_xrefs_impl(a)
     for i, e in enumerate(result.get("strings") or []):
         e.setdefault("id", i)
@@ -43085,7 +44106,11 @@ def build_string_xrefs(a: "VBAnalysis") -> Dict[str, Any]:
         - int(pcode.get("assumed_empty") or 0))
     st["methods_scanned"] = int(pcode.get("methods_decoded") or 0) + int(
         native.get("methods_decoded") or 0)
-    return result
+    try:
+        a._string_xrefs_cache = result  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    return {"strings": result["strings"], "stats": dict(result["stats"])}
 
 
 def build_analytic_evidence(a: "VBAnalysis", xref: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -45233,6 +46258,14 @@ def ancestor_clip_twips(ctrl, by_name, by_key, sstab_pages=None,
         return None, own
     clip = None
     for par in chain:
+        # 第十八輪整合：SSTab/TabStrip 子控件座標相對其父容器
+        # （表單相對），標題 Label 可位於 SSTab 上方（hwss
+        # Top 495 < SSTab 720，GT 證實）；以 SSTab 矩形裁切
+        # 會丟棄此類文字，故裁切鏈排除 SSTab/TabStrip
+        # （偏移仍為 0，停放頁由切頁邏輯處理）。
+        if (par.class_name or "").split(".")[-1] in (
+                "SSTab", "TabStrip"):
+            continue
         px_, py_ = _abs(par)
         ins = _inset(par)
         r = (px_ + ins, py_ + ins,
@@ -45559,8 +46592,10 @@ class ClipCanvasProxy:
             kw["width"] = cap
             changed = True
         # width 夾取後換行可能垂直溢出 clip：以字寬估計行數，
-        # 超出可用高時截斷加省略號（估計近似，tag 標 clipped；
-        # 量測 caption_state 對截斷前綴計 approx）
+        # 超出可用高時硬裁切不加省略號（第十八輪 C：VB Label
+        # WordWrap=0 原版即硬裁切；pd* PaintCaptionManually_
+        # Clipped 亦為裁切繪製，省略號行為無原始碼證據）。
+        # tag 標 clipped；量測 caption_state 依類別認可見前綴。
         txt = str(kw.get("text") or "")
         if "autosize_nowrap" in (kw.get("tags") or ()):
             # AutoSize 單行：移除換行寬、跳過省略號截斷
@@ -45636,7 +46671,8 @@ class ClipCanvasProxy:
                         _est_w14(txt[:cut + 1]) <= budget:
                     cut += 1
                 if 0 < cut < len(txt):
-                    kw["text"] = txt[:cut].rstrip() + "…"
+                    # 硬裁切：只留可見前綴，不加省略號
+                    kw["text"] = txt[:cut].rstrip()
                     changed = True
                     self.stats["text_truncated"] += 1
         if changed:
@@ -45795,18 +46831,74 @@ _VB_LINE_HEIGHT_EM = {"cjk": 1.00, "mono": 1.33, "sans": 1.18,
 # round14_c_diag.md §字體）；裝飾/標題字型（Titling 類全大寫
 # 寬字面、Sitka 大行高）與類別預設差異大，逐族給值，皆 approx。
 # 順序重要：具體名稱在泛用 "titling" 之前。
+# 第十六輪 C：serif 文字字型（Times/Goudy/Sitka）改用 Times
+# AFM 字寬表（PostScript core font 公開度量，Roman/Bold 兩表，
+# 粗體表已含粗體 advance 故 bold_scale=1.0），profile 係數
+# 依 GT 語料同口徑重校（approx）：Times 3.45->2.52px（n=31）、
+# Goudy 2.83->1.48px（n=23）、Sitka 2.65->2.09px（n=43）。
+# Titling/Georgia/Palatino 字面寬、Times 表形狀不合（模擬
+# 最佳係數下仍劣於現行），維持 Helvetica 表+係數。Sitka 行高
+# 1.47->1.46em：GT 12pt 高 23px、14.25pt 高 28px 兩者同時
+# 滿足的區間 [1.447,1.469)，1.47 使 12pt 誤捨入 24px。
+_VB_TIMES_ROMAN_EM = {
+    " ": 0.250, "!": 0.333, '"': 0.408, "#": 0.500, "$": 0.500,
+    "%": 0.833, "&": 0.778, "'": 0.180, "(": 0.333, ")": 0.333,
+    "*": 0.500, "+": 0.564, ",": 0.250, "-": 0.333, ".": 0.250,
+    "/": 0.278, ":": 0.278, ";": 0.278, "<": 0.564, "=": 0.564,
+    ">": 0.564, "?": 0.444, "@": 0.921, "[": 0.333, "\\": 0.278,
+    "]": 0.333, "^": 0.469, "_": 0.500, "`": 0.333, "{": 0.480,
+    "|": 0.200, "}": 0.480, "~": 0.541,
+    "A": 0.722, "B": 0.667, "C": 0.667, "D": 0.722, "E": 0.611,
+    "F": 0.556, "G": 0.722, "H": 0.722, "I": 0.333, "J": 0.389,
+    "K": 0.722, "L": 0.611, "M": 0.889, "N": 0.722, "O": 0.722,
+    "P": 0.556, "Q": 0.722, "R": 0.667, "S": 0.556, "T": 0.611,
+    "U": 0.722, "V": 0.722, "W": 0.944, "X": 0.722, "Y": 0.722,
+    "Z": 0.611,
+    "a": 0.444, "b": 0.500, "c": 0.444, "d": 0.500, "e": 0.444,
+    "f": 0.333, "g": 0.500, "h": 0.500, "i": 0.278, "j": 0.278,
+    "k": 0.500, "l": 0.278, "m": 0.778, "n": 0.500, "o": 0.500,
+    "p": 0.500, "q": 0.500, "r": 0.333, "s": 0.389, "t": 0.278,
+    "u": 0.500, "v": 0.500, "w": 0.722, "x": 0.500, "y": 0.500,
+    "z": 0.444,
+}
+_VB_TIMES_BOLD_EM = {
+    " ": 0.250, "!": 0.333, '"': 0.555, "#": 0.500, "$": 0.500,
+    "%": 1.000, "&": 0.833, "'": 0.278, "(": 0.333, ")": 0.333,
+    "*": 0.570, "+": 0.570, ",": 0.250, "-": 0.333, ".": 0.250,
+    "/": 0.278, ":": 0.333, ";": 0.333, "<": 0.570, "=": 0.570,
+    ">": 0.570, "?": 0.556, "@": 0.930, "[": 0.333, "\\": 0.278,
+    "]": 0.333, "^": 0.474, "_": 0.500, "`": 0.333, "{": 0.394,
+    "|": 0.220, "}": 0.394, "~": 0.520,
+    "A": 0.722, "B": 0.722, "C": 0.722, "D": 0.722, "E": 0.667,
+    "F": 0.611, "G": 0.778, "H": 0.722, "I": 0.389, "J": 0.500,
+    "K": 0.778, "L": 0.667, "M": 0.944, "N": 0.722, "O": 0.778,
+    "P": 0.611, "Q": 0.778, "R": 0.722, "S": 0.556, "T": 0.667,
+    "U": 0.722, "V": 0.722, "W": 1.000, "X": 0.722, "Y": 0.722,
+    "Z": 0.667,
+    "a": 0.556, "b": 0.556, "c": 0.500, "d": 0.556, "e": 0.556,
+    "f": 0.333, "g": 0.556, "h": 0.556, "i": 0.278, "j": 0.333,
+    "k": 0.556, "l": 0.278, "m": 0.889, "n": 0.556, "o": 0.556,
+    "p": 0.556, "q": 0.556, "r": 0.389, "s": 0.500, "t": 0.333,
+    "u": 0.556, "v": 0.500, "w": 0.722, "x": 0.500, "y": 0.500,
+    "z": 0.500,
+}
+for _d in "0123456789":
+    _VB_TIMES_ROMAN_EM[_d] = 0.500
+    _VB_TIMES_BOLD_EM[_d] = 0.500
+# 採 Times 字寬表的字型族（profile 名子字串）
+_VB_TIMES_TABLE_FAMILIES = ("times", "goudy", "sitka")
 _VB_FAMILY_PROFILES = (
-    ("sitka", 0.99, 1.47, None),
+    ("sitka", 1.06, 1.46, 1.0),
     ("felix titling", 1.26, 1.19, None),
     ("perpetua titling", 1.31, 1.19, None),
     ("titling", 1.285, 1.19, None),
-    ("goudy", 0.92, 1.21, None),
+    ("goudy", 1.00, 1.21, 1.0),
     ("georgia", 1.02, 1.13, None),
     ("palatino", 0.96, 1.35, None),
     ("ms sans serif", 0.97, 1.22, 1.16),
     ("tahoma", 1.00, 1.18, None),
     ("arial", 1.00, 1.18, None),
-    ("times", 0.92, 1.17, None),
+    ("times", 1.01, 1.17, 1.0),
     ("segoe", 0.99, 1.33, None),
     # 第十五輪 A：Consolas advance 0.55em（AFM WX 550），
     # 非 mono 類別預設 0.6em；係數 0.55/0.6=0.917，
@@ -45896,6 +46988,10 @@ def _vb_char_em(ch, fclass):
     if base is None:
         # Latin-1/其他半形：以小寫平均近似
         base = 0.556 if ch.isalnum() else 0.333
+    if fclass == "cjk" and 0x2460 <= o <= 0x24FF:
+        # 第十六輪 C：圈號字元（①-⓿/Ⓐ-ⓩ）在 CJK 字型為
+        # 全形 1.0em（GT '弊模/華⑹:' 寬 60px 佐證，approx）
+        return 1.0
     if fclass == "cjk":
         # 第十四輪 GT 校正：宋体/新細明 ASCII 半形一律約 0.5em
         # （含空格：'--  在线用户  --'、' 点击… ' 逐筆反推空格
@@ -45960,9 +47056,22 @@ def vb_font_metrics(family=None, size_pt=8.25, bold=False,
                     _VB_FAMILY_SCALE[fclass]) * strike_ratio
     small_t = max(0.0, min(1.0, (10.0 - size_pt) / 1.75))
     if fclass not in ("cjk", "mono"):
-        family_scale *= 1.0 - 0.02 * small_t
-        if italic:
-            family_scale *= 1.02
+        # 第十六輪 C：小字級 hinting 收縮 2%->3%（Tahoma
+        # 8.25 非粗體 MAE 1.27->1.11px n=103；全語料模擬
+        # 3.576->3.559px，approx）
+        family_scale *= 1.0 - 0.03 * small_t
+    # 第十六輪 C：MS Sans Serif 點陣大 strike 尺寸斜坡
+    # （approx）：profile 0.97 以 8.25pt 校正，大字級 strike
+    # advance/em 相對較寬（GT >=12pt bias -5.36px n=14，
+    # 含 4 筆疑似手動寬）；每 pt +0.7%、上限 +4%，8.25pt
+    # 不變。模擬 >=12pt MAE 5.50->5.07px、bias ->-4.93px；
+    # 離群筆不靠係數硬追（證據不足，見第十五輪診斷）。
+    if "ms sans serif" in str(family or "").strip().lower():
+        family_scale *= 1.0 + min(0.04, 0.007 * max(0.0, size_pt - 8.25))
+    # italic 西文 +2%（通用，非僅 MS Sans Serif；第十六輪
+    # 回歸發現 C 線 patch 誤將此段巢狀進上列條件，已還原）
+    if italic:
+        family_scale *= 1.02
     if not bold:
         bold_scale = 1.0
     elif fclass == "mono":
@@ -45989,6 +47098,8 @@ def vb_font_metrics(family=None, size_pt=8.25, bold=False,
         "profile": profile["name"] if profile else None,
         "bitmap_font": _vb_is_bitmap_family(family),
         "strike_ratio": strike_ratio,
+        "char_table": ("times" if profile and profile["name"]
+                       in _VB_TIMES_TABLE_FAMILIES else None),
         "evidence": "parsed" if fclass != "unknown" else "approx",
     }
 
@@ -46015,8 +47126,17 @@ def vb_text_width_px(text, family=None, size_pt=8.25, bold=False,
         return float(sum(
             coord_round_px(_vb_char_em(ch, m["class"]) * scale)
             for ch in s if ch not in "\r\n"))
-    total_em = sum(_vb_char_em(ch, m["class"]) for ch in s
-                   if ch not in "\r\n")
+    if m.get("char_table") == "times":
+        # 第十六輪 C：Times AFM 字寬表（粗體用 Bold 表；
+        # 表外字元退回類別近似）
+        _tbl = _VB_TIMES_BOLD_EM if bold else _VB_TIMES_ROMAN_EM
+        total_em = sum(
+            _tbl.get(ch, _vb_char_em(ch, m["class"]))
+            if ord(ch) < 0x1100 else _vb_char_em(ch, m["class"])
+            for ch in s if ch not in "\r\n")
+    else:
+        total_em = sum(_vb_char_em(ch, m["class"]) for ch in s
+                       if ch not in "\r\n")
     # GDI 文字寬為整數 px（GT AutoSize 寬 407/409 為
     # 15 twips 倍數）；總寬捨入使 MAE 3.63->3.61px、
     # <=2px 67.2%->74.3%（409 筆，第十五輪）。
@@ -46089,6 +47209,174 @@ def vb_autosize_stale_check(caption, width_twips, height_twips=None,
             "pred_width_twips": pred_w,
             "pred_height_twips": pred_h,
             "width_ratio": ratio, "evidence": "approx"}
+
+
+def vb_locale_default_font_evidence(forms, language_id):
+    """第十六輪 A 線：繁/簡中 VB 預設字體的專案級證據判定。
+
+    預設值本身（新細明體/宋体 9pt）無權威文件證據，維持
+    推定；但 AutoSize Label 的儲存寬/高由 VB IDE 以真 GDI
+    度量設定（第十四/十五輪 GT 證實：CJK 9pt 行高 180
+    twips、全形字 1.0em、ASCII 半形 0.5em）。若專案內
+    無明示/繼承字體的 AutoSize Label 儲存尺寸與 CJK 9pt
+    預測逐筆吻合（高全等 180、寬差 <=1px），即證明該
+    專案 ambient 預設字體的度量為 CJK 9pt，而非英文版
+    MS Sans Serif 8.25（行高 195 twips、寬系統性不同）。
+
+    轉正門檻（通用規則、非樣本模板，推定明標）：證據
+    控件 >=2、全等比例 >=80%、且至少 1 筆全等控件的
+    Caption 含 CJK 字或長度 >=4（寬度具鑑別力）。
+
+    第十九輪 A 線補高度鑑別（R19-M1）：單字元 '#' 寬在
+    兩種預設下同為 90 twips，但 AutoSize 高由 IDE 以真
+    行高設定，CJK 9pt 為 180、MS Sans Serif 8.25 為
+    195，高度本身具鑑別力（GT 語料 ambient AutoSize
+    高雙峰：英文專案 195、中文專案 180，見
+    reports/round19_a_diag.md）。故 (1) 寬高全等且高
+    全等 180 者計 discriminating_exact（不論 Caption
+    長度）；(2) 高度路徑：ambient AutoSize 控件 >=2、
+    高全等 180 者 >=2 且比例 >=80% 即 proven——寬度
+    模型對 CJK 字體 ASCII 比例寬系統性高估（0.5em
+    假設），寬不全等不推翻高度證據。ambient ComboBox
+    高（行高+120：CJK 300／MS 315）只作佐證計數，
+    不作門檻。自身/祖先/表單有明示字體者一律排除，
+    與既有 ambient 定義相同。
+
+    第二十輪 A 線補明示高度交叉路徑（R20-M1）：第十八輪
+    量測 R18-M2 路徑 (a) 以「明示 locale 9pt >=2＋
+    AutoSize 寬高全等交叉 >=1」轉正 ExtraFLV，但明示
+    AutoSize Label 的 Caption 為 ASCII 長字串時，寬度
+    模型（0.5em）對 CJK 字體比例寬系統性高估，寬不
+    全等而高全等 180（ExtraCPU 兩筆：寬差 135/630
+    twips、高皆 180）。依 R19-M1 高度鑑別邏輯，明示
+    AutoSize 高全等 180 本身即 IDE 以 CJK 9pt 行高
+    設定之證據，不以寬不全等推翻；門檻較 R18-M2
+    寬高交叉（>=1）更嚴：明示 locale 9pt 控件 >=2、
+    其中明示 AutoSize Label >=2、高全等 180 >=2 且
+    比例 >=80% 才 proven（path="explicit_height"）。
+    推論同 R18-M2：作者明示選用 locale 9pt 而其餘
+    控件留 ambient，ambient 預設即該字體；仍屬推定
+    明標的通用規則，非樣本模板。字族別名 PMingLiU／
+    SimSun 同 R18-M2 接受為明示證據。
+    回傳 dict：proven/family/size/evidence_controls/
+    exact/discriminating_exact/explicit_family/
+    height_exact/combo_controls/combo_height_exact/
+    explicit_locale9/explicit_autosize/
+    explicit_autosize_height_exact/
+    path（"width"/"height"/"explicit_height"/None）。"""
+    fam = {0x404: "新細明體", 0x804: "宋体"}.get(
+        int(language_id or 0))
+    _aliases = {"新細明體": ("新細明體", "PMingLiU"),
+                "宋体": ("宋体", "SimSun")}.get(fam, ())
+    out = {"proven": False, "family": fam, "size": 9.0,
+           "evidence_controls": 0, "exact": 0,
+           "discriminating_exact": 0, "explicit_family": 0,
+           "height_exact": 0, "combo_controls": 0,
+           "combo_height_exact": 0,
+           "explicit_locale9": 0, "explicit_autosize": 0,
+           "explicit_autosize_height_exact": 0, "path": None}
+    _lh_cjk = int(vb_font_metrics(fam, 9.0)["line_height_twips"])
+    _lh_ms = int(vb_font_metrics(
+        "MS Sans Serif", 8.25)["line_height_twips"])
+    if not fam:
+        return out
+    for form in forms or []:
+        controls = getattr(form, "controls", None) or []
+        by_name = {c.name: c for c in controls if c.name}
+        by_key = {(c.name, c.index): c for c in controls if c.name}
+        if getattr(form, "font_name", None) == fam:
+            out["explicit_family"] += 1
+        for c in controls:
+            ex = getattr(c, "extra", None) or {}
+            if ex.get("font_name") == fam:
+                out["explicit_family"] += 1
+            cls = (getattr(c, "class_name", "") or "").split(".")[-1]
+            # R20-M1 明示 locale 9pt 計數（別名同 R18-M2）
+            try:
+                _explicit9 = ex.get("font_name") in _aliases \
+                    and abs(float(ex.get("font_size") or 0)
+                            - 9.0) < 0.01
+            except (TypeError, ValueError):
+                _explicit9 = False
+            if _explicit9:
+                out["explicit_locale9"] += 1
+                _cap20 = str(getattr(c, "caption", "") or "")
+                if cls == "Label" and ex.get("auto_size") \
+                        and not ex.get("word_wrap") \
+                        and _cap20.strip() \
+                        and "\n" not in _cap20 \
+                        and "\r" not in _cap20:
+                    out["explicit_autosize"] += 1
+                    if int(c.height or 0) == _lh_cjk:
+                        out["explicit_autosize_height_exact"] += 1
+            if cls == "ComboBox" and not ex.get("font_name") \
+                    and not getattr(form, "font_name", None):
+                # R19-M1 佐證：ComboBox 高=行高+120 twips
+                # （GT：MS 8.25->315、CJK 9->300），只計數
+                out["combo_controls"] += 1
+                if int(c.height or 0) == _lh_cjk + 120:
+                    out["combo_height_exact"] += 1
+                continue
+            if cls != "Label" or not ex.get("auto_size") or \
+                    ex.get("word_wrap"):
+                continue
+            cap = str(getattr(c, "caption", "") or "")
+            if not cap.strip() or "\n" in cap or "\r" in cap:
+                continue
+            # 自身/祖先/表單有明示字體者不是 ambient 證據
+            if ex.get("font_name"):
+                continue
+            inherited = False
+            cur, seen = c, set()
+            while getattr(cur, "parent", None) and \
+                    id(cur) not in seen:
+                seen.add(id(cur))
+                pidx = (getattr(cur, "extra", None) or {}).get(
+                    "parent_index", -1)
+                parent = by_key.get((cur.parent, pidx)) or \
+                    by_name.get(cur.parent)
+                if parent is None or parent is cur:
+                    break
+                if (getattr(parent, "extra", None) or {}).get(
+                        "font_name"):
+                    inherited = True
+                    break
+                cur = parent
+            if inherited or getattr(form, "font_name", None):
+                continue
+            pred_w, pred_h = vb_autosize_label_twips(cap, fam, 9.0)
+            out["evidence_controls"] += 1
+            if int(c.height or 0) == _lh_cjk:
+                out["height_exact"] += 1
+            if int(c.height or 0) == int(pred_h) and \
+                    abs(int(c.width or 0) - pred_w) <= 15:
+                out["exact"] += 1
+                if len(cap) >= 4 or any(
+                        ord(ch) >= 0x2E80 for ch in cap) or \
+                        _lh_cjk != _lh_ms:
+                    # R19-M1：高 180 vs 195 本身即鑑別，
+                    # '#' 等短 Caption 亦計（寬同、高異）
+                    out["discriminating_exact"] += 1
+    n = out["evidence_controls"]
+    if n >= 2 and out["exact"] >= 2 \
+            and out["discriminating_exact"] >= 1 \
+            and out["exact"] >= 0.8 * n:
+        out["proven"], out["path"] = True, "width"
+    elif n >= 2 and out["height_exact"] >= 2 \
+            and out["height_exact"] >= 0.8 * n:
+        # R19-M1 高度路徑：寬模型對 ASCII 比例寬高估，
+        # 不以寬不全等推翻 IDE 行高證據
+        out["proven"], out["path"] = True, "height"
+    elif out["explicit_locale9"] >= 2 \
+            and out["explicit_autosize"] >= 2 \
+            and out["explicit_autosize_height_exact"] >= 2 \
+            and out["explicit_autosize_height_exact"] \
+            >= 0.8 * out["explicit_autosize"]:
+        # R20-M1 明示高度交叉：明示 locale 9pt >=2 且其
+        # AutoSize 高全等 180 >=2（比例 >=80%）；寬不
+        # 全等為 ASCII 比例寬模型誤差，不推翻高度證據
+        out["proven"], out["path"] = True, "explicit_height"
+    return out
 
 
 def vb_wrap_text(text, max_width_px, family=None, size_pt=8.25,
@@ -46190,18 +47478,22 @@ def _ocx_sunken(plan, x, y, w, h, fill, role="client",
     外圈 shadow/highlight、內圈 dkshadow/face。邊框型式
     （BorderStyle/Appearance）已解析時 border_evidence=
     parsed；主題色本身仍為經典近似（見診斷揭露）。"""
+    # 第二十輪 B：零/負尺寸（如 SSTab 內容區高 0）內圈
+    # bevel 線會溢出 extent，夾取並跳過內圈
+    w, h = max(w, 0), max(h, 0)
     plan.append(_ocx_prim("rect", (x, y, x + w, y + h), role,
                           evidence, fill=fill, outline=_OCX_SHADOW))
     plan.append(_ocx_prim("line", (x, y, x + w, y), "border_sunken",
                           border_evidence, fill=_OCX_SHADOW))
     plan.append(_ocx_prim("line", (x, y, x, y + h), "border_sunken",
                           border_evidence, fill=_OCX_SHADOW))
-    plan.append(_ocx_prim("line", (x + 1, y + 1, x + w - 1, y + 1),
-                          "border_sunken", border_evidence,
-                          fill=_OCX_DKSHADOW))
-    plan.append(_ocx_prim("line", (x + 1, y + 1, x + 1, y + h - 1),
-                          "border_sunken", border_evidence,
-                          fill=_OCX_DKSHADOW))
+    if w >= 4 and h >= 4:
+        plan.append(_ocx_prim("line", (x + 1, y + 1, x + w - 1, y + 1),
+                              "border_sunken", border_evidence,
+                              fill=_OCX_DKSHADOW))
+        plan.append(_ocx_prim("line", (x + 1, y + 1, x + 1, y + h - 1),
+                              "border_sunken", border_evidence,
+                              fill=_OCX_DKSHADOW))
     plan.append(_ocx_prim("line", (x, y + h - 1, x + w, y + h - 1),
                           "border_sunken", border_evidence,
                           fill=_OCX_HIGHLIGHT))
@@ -46211,6 +47503,8 @@ def _ocx_sunken(plan, x, y, w, h, fill, role="client",
 
 
 def _ocx_raised(plan, x, y, w, h, fill, role, evidence="default"):
+    # 第二十輪 B：零/負尺寸內圈 bevel 溢出 extent，夾取跳過
+    w, h = max(w, 0), max(h, 0)
     plan.append(_ocx_prim("rect", (x, y, x + w, y + h), role,
                           evidence, fill=fill, outline=""))
     plan.append(_ocx_prim("line", (x, y, x + w, y), "border_raised",
@@ -46223,12 +47517,13 @@ def _ocx_raised(plan, x, y, w, h, fill, role, evidence="default"):
     plan.append(_ocx_prim("line", (x + w - 1, y, x + w - 1, y + h),
                           "border_raised", "approx",
                           fill=_OCX_DKSHADOW))
-    plan.append(_ocx_prim("line", (x + 1, y + h - 2, x + w - 1,
-                                   y + h - 2), "border_raised",
-                          "approx", fill=_OCX_SHADOW))
-    plan.append(_ocx_prim("line", (x + w - 2, y + 1, x + w - 2,
-                                   y + h - 1), "border_raised",
-                          "approx", fill=_OCX_SHADOW))
+    if w >= 4 and h >= 4:
+        plan.append(_ocx_prim("line", (x + 1, y + h - 2, x + w - 1,
+                                       y + h - 2), "border_raised",
+                              "approx", fill=_OCX_SHADOW))
+        plan.append(_ocx_prim("line", (x + w - 2, y + 1, x + w - 2,
+                                       y + h - 1), "border_raised",
+                              "approx", fill=_OCX_SHADOW))
 
 
 def _ocx_scrollbar(plan, x, y, w, h, vertical=True,
@@ -46318,6 +47613,16 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
     plan = []
     face_bg = bg or _OCX_FACE
     win_bg = bg or _OCX_WINDOW
+    # 第二十輪 A：OLE_XSIZE_HIMETRIC 單位換算。Toolbar
+    # ButtonWidth/ButtonHeight、StatusBar Panel Object.Width、
+    # ListView ColumnHeader Object.Width 在 .frm/屬性袋中
+    # 為 HIMETRIC（2540/inch），非 twips（1440/inch）；
+    # GT 證據：Edwina ButtonWidth=487（HIMETRIC=18px，
+    # 誤作 twips=32px 致 21 鈕溢出畫假 overflow chevron）、
+    # Panel Width 合計=_ExtentX、Othello 欄寬 2540=1inch。
+    # twip 為每預覽 px 的 twips 數（15/zoom），故每預覽
+    # px 的 HIMETRIC 數 = twip*2540/1440。
+    _him = twip * 2540.0 / 1440.0
 
     def col(key, default):
         v = extra.get(key)
@@ -46455,7 +47760,7 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
             cx = body_x
             if cols:
                 for c in cols:
-                    cw = max(16.0, (c.get("width") or 0) / twip)
+                    cw = max(16.0, (c.get("width") or 0) / _him)  # HIMETRIC
                     cw = min(cw, x + body_w + 2 - cx) \
                         if cx < x + body_w + 2 else 0
                     if cw <= 0:
@@ -46468,7 +47773,7 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
                               max_w=cw - 8)
                     cx += cw
                 total_w = sum(max(16.0, (c.get("width") or 0)
-                                  / twip) for c in cols)
+                                  / _him) for c in cols)
             else:
                 total_w = body_w
             if cx < x + w - 2 - sb_w:
@@ -46476,7 +47781,7 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
                             hdr_h, _OCX_FACE, "header_cell",
                             "default")
         else:
-            total_w = sum(max(16.0, (c.get("width") or 0) / twip)
+            total_w = sum(max(16.0, (c.get("width") or 0) / _him)
                           for c in cols) or body_w
         # 格線：GridLines 位元未定案（bit3/16 成對），有候選
         # 才畫、證據 approx；欄分隔線依欄寬真值 parsed。
@@ -46485,7 +47790,7 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
         if extra.get("arrange_or_gridlines_candidate_bits"):
             cx = body_x
             for c in cols:
-                cx += max(16.0, (c.get("width") or 0) / twip)
+                cx += max(16.0, (c.get("width") or 0) / _him)
                 if cx < x + w - 2 - sb_w:
                     plan.append(_ocx_prim(
                         "line", (cx, top, cx, y + h - 2),
@@ -46581,8 +47886,8 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
                               "default", fill=face_bg,
                               outline=_OCX_SHADOW))
         btns = extra.get("buttons") or []
-        bw_true = (extra.get("button_width") or 0) / twip
-        bh_true = (extra.get("button_height") or 0) / twip
+        bw_true = (extra.get("button_width") or 0) / _him  # HIMETRIC
+        bh_true = (extra.get("button_height") or 0) / _him
         bx = x + 3
         by = y + 2
         bh = min(h - 4, bh_true) if bh_true else h - 4
@@ -46603,7 +47908,7 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
                 bx += 8
                 continue
             if style == 4 and b.get("width"):
-                bw = b["width"] / twip
+                bw = b["width"] / _him  # Placeholder Object.Width HIMETRIC
             elif bw_true:
                 bw = bw_true
             else:
@@ -46682,7 +47987,7 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
         panels = extra.get("panels") or []
         px = x
         for p in panels:
-            pw = (p.get("width") or 0) / twip if isinstance(p, dict) \
+            pw = (p.get("width") or 0) / _him if isinstance(p, dict) \
                 else 0
             ev = "parsed" if pw else "approx"
             if not pw:
@@ -46779,6 +48084,12 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
         if cls == "SSTab" and per_row > 0:
             per = max(1, min(per_row, tabs))
             rows = (tabs + per - 1) // per
+            # 第二十輪 B：TabHeight 可大於控件高（StealthBot
+            # ListviewTabs 高 375、TabHeight 520 twips，
+            # TabOrientation=1/style=1）；VB 設計器以控件
+            # extent 裁切頁籤，繪製不得溢出控件框。
+            if h > 0:
+                tab_h = min(tab_h, h / rows)
             content_y = y + rows * tab_h
             _ocx_raised(plan, x, content_y, w, y + h - content_y,
                         face_bg, "tab_page", "parsed")
@@ -46807,6 +48118,8 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
                           anchor="center", max_w=tx1 - tx0 - 8)
             return plan
         # TabStrip/TabOne：頁籤寬依文字度量（舊版 len*8+14）
+        if h > 0:
+            tab_h = min(tab_h, h)  # 第二十輪 B：extent 裁切
         _ocx_raised(plan, x, y + tab_h, w, h - tab_h, face_bg,
                     "tab_page", "default")
         tx = x
@@ -46939,8 +48252,16 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
         known = sum(v for v in widths if v)
         unknown_n = sum(1 for v in widths if not v)
         if unknown_n:
-            each = max(28.0, (body_w - known) / unknown_n) \
-                if body_w > known else 28.0
+            if cls == "MSFlexGrid" and extra.get(
+                    "default_col_width_candidate"):
+                # 第十六輪 B：設計期預設欄寬候選 960 twips
+                # （外部單一回報），不均分撐滿；證據維持
+                # approx（fixed_cell 不升 parsed）。
+                each = float(
+                    extra["default_col_width_candidate"]) / twip
+            else:
+                each = max(28.0, (body_w - known) / unknown_n) \
+                    if body_w > known else 28.0
             widths = [v or each for v in widths]
         # DataGrid/DBGrid 左側記錄選取欄
         sel_w = 14.0 if cls in ("DataGrid", "DBGrid") else 0.0
@@ -47137,24 +48458,32 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
         return plan
 
     if cls == "UpDown":
+        # 第十八輪 C：Enabled=0 灰化 spin 箭頭（extra.enabled
+        # 來自 TLV tag6 推定路徑；第十九輪 C 證實 15 實例
+        # Enabled 未持久化於 TLV/blob，未解出時不灰化、
+        # 不臆測。Value/Min/Max/Increment 已解析但不影響
+        # spin 外觀；Orientation 無橫向實例，維持直式。）
+        _ud_dis = extra.get("enabled") is False
+        _ud_face = _OCX_FACE_LIGHT if _ud_dis else face_bg
+        _ud_glyph = _OCX_SHADOW if _ud_dis else "#000000"
         plan.append(_ocx_prim("rect", (x, y, x + w, y + h), "client",
-                              "default", fill=face_bg,
+                              "default", fill=_ud_face,
                               outline=_OCX_SHADOW))
         half = h / 2
-        _ocx_raised(plan, x + 1, y + 1, w - 2, half - 1, face_bg,
+        _ocx_raised(plan, x + 1, y + 1, w - 2, half - 1, _ud_face,
                     "spin_up", "default")
-        _ocx_raised(plan, x + 1, y + half, w - 2, half - 1, face_bg,
+        _ocx_raised(plan, x + 1, y + half, w - 2, half - 1, _ud_face,
                     "spin_down", "default")
         cx = x + w / 2
         plan.append(_ocx_prim(
             "polygon", (cx - 3, y + half / 2 + 2, cx + 3,
                         y + half / 2 + 2, cx, y + half / 2 - 2),
-            "spin_glyph", "default", fill="#000000", outline=""))
+            "spin_glyph", "default", fill=_ud_glyph, outline=""))
         cy2 = y + half + half / 2
         plan.append(_ocx_prim(
             "polygon", (cx - 3, cy2 - 2, cx + 3, cy2 - 2, cx,
                         cy2 + 2), "spin_glyph", "default",
-            fill="#000000", outline=""))
+            fill=_ud_glyph, outline=""))
         return plan
 
     if cls == "ImageList":
@@ -47253,6 +48582,13 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
                               outline=_OCX_SHADOW))
         cap = str(extra.get("caption") or caption or "")
         nav_w = min(18.0, max(10.0, w / 8))
+        # 第二十輪 A：caption 先畫、導覽鈕後畫覆蓋兩端
+        # （原版長 Caption 居中、兩端被導覽鈕遮住；舊版
+        # caption 後畫溢出覆蓋導覽鈕）。文字全文保留，
+        # 不硬裁切前綴（量測 caption 全文 correct 不變）。
+        _ocx_text(plan, x + w / 2, y + h / 2, cap, "caption",
+                  "parsed" if cap else "approx", fg, font,
+                  anchor="center", max_w=None)
         for i, glyph in enumerate(("|◀", "◀", "▶", "▶|")):
             bx = x + 2 + i * nav_w if i < 2 else \
                 x + w - 2 - (4 - i) * nav_w
@@ -47261,12 +48597,313 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
             _ocx_text(plan, bx + (nav_w - 2) / 2, y + h / 2, glyph,
                       "nav_glyph", "approx", fg, font,
                       anchor="center")
-        _ocx_text(plan, x + w / 2, y + h / 2, cap, "caption",
-                  "parsed" if cap else "approx", fg, font,
-                  anchor="center", max_w=None)
+        return plan
+
+    # 第十八輪 B：七類 OCX 近似繪製（真樣本 GT 屬性對照；
+    # 內部外觀皆 approx，不宣稱 correct，量測維持 approx）
+    if cls == "Animation":
+        _ocx_sunken(plan, x, y, w, h, face_bg, "client",
+                    "default")
+        # 內框依 FullWidth/FullHeight 比例置中（解析真值），
+        # 播放三角為設計期近似 glyph
+        fw = extra.get("full_width") or w
+        fh = extra.get("full_height") or h
+        try:
+            scale = min((w - 8) / max(float(fw), 1.0),
+                        (h - 8) / max(float(fh), 1.0), 1.0)
+        except Exception:
+            scale = 1.0
+        iw, ih = max(8.0, fw * scale), max(8.0, fh * scale)
+        ix, iy = x + (w - iw) / 2, y + (h - ih) / 2
+        plan.append(_ocx_prim(
+            "rect", (ix, iy, ix + iw, iy + ih),
+            "animation_frame", "approx", fill=_OCX_WINDOW,
+            outline=_OCX_SHADOW))
+        cx, cy = x + w / 2, y + h / 2
+        plan.append(_ocx_prim(
+            "polygon",
+            (cx - 5, cy - 7, cx - 5, cy + 7, cx + 7, cy),
+            "animation_play_glyph", "approx",
+            fill=_OCX_SHADOW, outline=""))
+        return plan
+
+    if cls == "MonthView":
+        _ocx_sunken(plan, x, y, w, h, win_bg, "client",
+                    "default")
+        title_h = min(22.0, max(14.0, h * 0.14))
+        plan.append(_ocx_prim(
+            "rect", (x + 2, y + 2, x + w - 2, y + title_h),
+            "monthview_titlebar", "approx", fill=_OCX_SEL,
+            outline=""))
+        # 標題月份為執行期日期、靜態不可知，不造假文字；
+        # 左右切換三角為近似 glyph
+        cy = y + title_h / 2 + 1
+        plan.append(_ocx_prim(
+            "polygon", (x + 10, cy - 4, x + 10, cy + 4,
+                        x + 4, cy),
+            "monthview_prev_glyph", "approx",
+            fill=_OCX_HIGHLIGHT, outline=""))
+        plan.append(_ocx_prim(
+            "polygon", (x + w - 10, cy - 4, x + w - 10,
+                        cy + 4, x + w - 4, cy),
+            "monthview_next_glyph", "approx",
+            fill=_OCX_HIGHLIGHT, outline=""))
+        # 星期列 + 6x7 月曆格（格線近似；日期數字為執行期
+        # 狀態，不畫假日期）。第十九輪 C：ShowWeekNumbers
+        # candidate 為真時左加週數欄、ShowToday candidate
+        # 為真時底加今日列（位元順序未分離，evidence
+        # 維持 approx，不宣稱 correct）
+        gx, gy = x + 4, y + title_h + 4
+        gw, gh = w - 8, h - title_h - 8
+        _mv_week = extra.get("show_week_numbers_candidate") \
+            is True
+        _mv_today = extra.get("show_today_candidate") is True
+        if _mv_today and gh > 44:
+            gh -= 16
+        if gw > 28 and gh > 28:
+            cell_w, cell_h = gw / 7.0, gh / 7.0
+            if _mv_week and gw > 56:
+                plan.append(_ocx_prim(
+                    "rect", (gx, gy, gx + cell_w, gy + gh),
+                    "monthview_week_numbers", "approx",
+                    fill=face_bg, outline=""))
+                gx += cell_w
+                gw -= cell_w
+                cell_w = gw / 7.0
+            plan.append(_ocx_prim(
+                "rect", (gx, gy, gx + gw, gy + cell_h),
+                "monthview_weekday_row", "approx",
+                fill=face_bg, outline=""))
+            for i in range(8):
+                plan.append(_ocx_prim(
+                    "line", (gx + i * cell_w, gy,
+                             gx + i * cell_w, gy + gh),
+                    "monthview_grid", "approx",
+                    fill=_OCX_GRID))
+            for j in range(8):
+                plan.append(_ocx_prim(
+                    "line", (gx, gy + j * cell_h,
+                             gx + gw, gy + j * cell_h),
+                    "monthview_grid", "approx",
+                    fill=_OCX_GRID))
+            if _mv_today and gh > 44:
+                plan.append(_ocx_prim(
+                    "rect", (x + 4, gy + gh + 2,
+                             x + w - 4, gy + gh + 14),
+                    "monthview_today_footer", "approx",
+                    fill=face_bg, outline=_OCX_GRID))
+        return plan
+
+    if cls == "FlatScrollBar":
+        # 方向優先 orientation_candidate（第十九輪 C：
+        # +36 bit4，三實例與 GT Orientation 低字/幾何
+        # 全等，candidate 明標），無 candidate 時退回
+        # 幾何判定；thumb 位置依 Value/Max 近似
+        _oc = extra.get("orientation_candidate")
+        vertical = (_oc == 0) if _oc in (0, 1) else h >= w
+        _ocx_scrollbar(plan, x, y, w, h, vertical=vertical,
+                       evidence="approx",
+                       enabled=extra.get("enabled") is not False)
+        for prim in plan:
+            if prim["role"].startswith("scrollbar"):
+                prim["role"] = "flat_" + prim["role"]
+        return plan
+
+    if cls in ("SysInfo", "MAPISession", "MAPIMessages"):
+        plan.append(_ocx_prim(
+            "rect", (x, y, x + w, y + h), "iconbox",
+            "default", fill=face_bg, outline=_OCX_SHADOW))
+        cx, cy = x + w / 2, y + h / 2
+        if cls == "SysInfo":
+            # 螢幕 glyph 近似
+            plan.append(_ocx_prim(
+                "rect", (cx - 9, cy - 8, cx + 9, cy + 5),
+                "sysinfo_monitor_glyph", "approx",
+                fill=_OCX_WINDOW, outline=_OCX_DKSHADOW))
+            plan.append(_ocx_prim(
+                "line", (cx - 5, cy + 9, cx + 5, cy + 9),
+                "sysinfo_stand_glyph", "approx",
+                fill=_OCX_DKSHADOW))
+        else:
+            # 信封 glyph 近似（Session 單封、Messages 疊封）
+            off = 3 if cls == "MAPIMessages" else 0
+            if off:
+                plan.append(_ocx_prim(
+                    "rect", (cx - 10 + off, cy - 6 - off,
+                             cx + 10 + off, cy + 7 - off),
+                    "mapi_envelope_back", "approx",
+                    fill=_OCX_FACE_LIGHT,
+                    outline=_OCX_SHADOW))
+            plan.append(_ocx_prim(
+                "rect", (cx - 10, cy - 6, cx + 10, cy + 7),
+                "mapi_envelope_glyph", "approx",
+                fill=_OCX_WINDOW, outline=_OCX_DKSHADOW))
+            plan.append(_ocx_prim(
+                "line", (cx - 10, cy - 6, cx, cy + 2),
+                "mapi_envelope_flap", "approx",
+                fill=_OCX_SHADOW))
+            plan.append(_ocx_prim(
+                "line", (cx + 10, cy - 6, cx, cy + 2),
+                "mapi_envelope_flap", "approx",
+                fill=_OCX_SHADOW))
+        return plan
+
+    if cls == "PictureClip":
+        plan.append(_ocx_prim(
+            "rect", (x, y, x + w, y + h), "iconbox",
+            "default", fill=win_bg, outline=_OCX_SHADOW))
+        pic = extra.get("picture_blob")
+        if pic:
+            plan.append(_ocx_prim(
+                "image_ref", (x, y), "pictureclip_picture",
+                "parsed", size=(w, h), blob=pic))
+        rows = int(extra.get("rows") or 1)
+        cols = int(extra.get("cols") or 1)
+        # 切格線依 Rows/Cols 解析真值，線色/型式近似
+        for i in range(1, min(cols, 64)):
+            gx = x + w * i / cols
+            plan.append(_ocx_prim(
+                "line", (gx, y, gx, y + h),
+                "pictureclip_grid", "approx",
+                fill=_OCX_GRID, dash=(3, 3)))
+        for j in range(1, min(rows, 64)):
+            gy = y + h * j / rows
+            plan.append(_ocx_prim(
+                "line", (x, gy, x + w, gy),
+                "pictureclip_grid", "approx",
+                fill=_OCX_GRID, dash=(3, 3)))
+        if not pic and w <= 48 and h <= 48:
+            _ocx_text(plan, x + w / 2, y + h / 2, "PC",
+                      "pictureclip_glyph", "approx", fg, font,
+                      anchor="center")
         return plan
 
     return []
+
+
+def ocx_ceiling_instance_state(cls, extra, caption="",
+                               width_twips=None):
+    """第二十輪 A 線：ceiling 類逐實例依值驗證原型。
+
+    回傳 (state, reason)，state 為 "correct"/"approx"。
+    判定標準（與 intrinsic glyph 同等）：內部外觀的實質
+    內容（文字/欄位/面板/頁籤/值位置）由解析值或 VB
+    預設語意決定、繪製計畫確實使用該值，僅主題邊框/
+    度量近似者 correct；實質內容未解析、僅 candidate、
+    或繪製使用推定值者 approx。不整類轉正，逐實例驗證
+    （證據與逐類盤點見 reports/round20_a_diag.md）。
+
+    逐類條件：
+    - Adodc：Caption 已解析（extra.caption 非空）；導覽
+      鈕為固定 glyph，caption 依值居中硬裁切。
+    - DataGrid：grid_columns 非空、筆數與 column_count
+      全等（有該鍵時）、欄寬全 >0、至少一欄 Caption。
+    - ProgressBar：min/max 已解析；Value 缺席為 VB 預設
+      （0，低於 Min 時空條），Scrolling 不影響空條。
+    - Slider：min/max/value 三者皆已解析才 correct。
+      MSComctlLib Slider 解析不可靠（VH GT Value=50 而
+      解析缺席、TickFrequency 誤報 10），缺任一維持
+      approx；CCR Slider 三值全解析者（Sovereign）轉。
+    - SSTab：tab_captions 非空、tabs 與 captions 筆數
+      全等、tabs_per_row>=1、curr_tab 已解析、style=0
+      （style=1 PropertyPage 頁籤形狀未繪、維持 approx；
+      VB5 誤解析 captions 缺 tabs_per_row/curr_tab 者
+      維持 approx）。
+    - StatusBar：panels 非空且面板寬全 >0（HIMETRIC
+      依值，R20 修正單位）。
+    - Toolbar：buttons 非空、button_width/height 已
+      解析（HIMETRIC 依值），且 width_twips 有給時
+      按鈕總寬不溢出（溢出 chevron 為推定 glyph，
+      維持 approx）。
+    - TreeView：indentation/style 已解析且無設計期
+      nodes（節點為執行期資料，設計期真外觀為空白
+      凹陷框）。
+    - 其餘 ceiling 類維持 approx：TabStrip（頁籤寬
+      度量推定、tab_height 僅 candidate）、ListView
+      （View/GridLines 僅 candidate、捲軸慣例）、
+      MSFlexGrid（欄寬未解析、僅 default candidate）、
+      ImageCombo（Text 未解碼，缺席不等於預設空值）。
+    """
+    cls = (cls or "").split(".")[-1]
+    ex = extra or {}
+    if cls == "Adodc":
+        cap = str(ex.get("caption") or caption or "")
+        if cap:
+            return ("correct",
+                    "Adodc Caption 解析值依值繪製（R20）")
+        return ("approx", "Adodc Caption 未解析")
+    if cls == "DataGrid":
+        cols = ex.get("grid_columns") or []
+        n = ex.get("column_count")
+        if cols and (n is None or int(n) == len(cols)) \
+                and all((c.get("width") or 0) > 0
+                        for c in cols if isinstance(c, dict)) \
+                and any(str(c.get("caption") or "")
+                        for c in cols if isinstance(c, dict)):
+            return ("correct",
+                    "DataGrid 欄位 Caption/欄寬解析值依值繪製（R20）")
+        return ("approx", "DataGrid 欄位未完整解析")
+    if cls == "ProgressBar":
+        if "min" in ex and "max" in ex:
+            return ("correct",
+                    "ProgressBar Min/Max 解析值、Value 預設空條（R20）")
+        return ("approx", "ProgressBar Min/Max 未解析")
+    if cls == "Slider":
+        if all(k in ex for k in ("min", "max", "value")):
+            return ("correct",
+                    "Slider Min/Max/Value 解析值依值繪製（R20）")
+        return ("approx",
+                "Slider Min/Max/Value 未完整解析（MSComctlLib "
+                "解析不可靠，thumb 位置推定）")
+    if cls == "SSTab":
+        caps = ex.get("tab_captions") or []
+        if caps and int(ex.get("tabs") or 0) == len(caps) \
+                and int(ex.get("tabs_per_row") or 0) >= 1 \
+                and "curr_tab" in ex \
+                and int(ex.get("style") or 0) == 0:
+            return ("correct",
+                    "SSTab 頁籤 Caption/列數/選取頁解析值依值繪製（R20）")
+        return ("approx",
+                "SSTab 頁籤資料未完整解析或 style=1 未繪")
+    if cls == "StatusBar":
+        panels = ex.get("panels") or []
+        if panels and all(isinstance(p, dict)
+                          and (p.get("width") or 0) > 0
+                          for p in panels):
+            return ("correct",
+                    "StatusBar 面板寬/文字解析值依值繪製（R20）")
+        return ("approx", "StatusBar Panels 未完整解析")
+    if cls == "Toolbar":
+        btns = ex.get("buttons") or []
+        bw = ex.get("button_width") or 0
+        bh = ex.get("button_height") or 0
+        if not btns or not bw or not bh:
+            return ("approx", "Toolbar Buttons/按鈕尺寸未解析")
+        if width_twips:
+            # HIMETRIC 總寬 vs 控件寬（twips->HIMETRIC）
+            total = 0.0
+            for b in btns:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("style") == 3:
+                    total += 8 * 2540.0 / 96.0  # 分隔 8px
+                elif b.get("style") == 4 and b.get("width"):
+                    total += float(b["width"])
+                else:
+                    total += float(bw)
+            if total > float(width_twips) * 2540.0 / 1440.0:
+                return ("approx",
+                        "Toolbar 按鈕總寬溢出（overflow 呈現推定）")
+        return ("correct",
+                "Toolbar 按鈕 Caption/圖示/尺寸解析值依值繪製（R20）")
+    if cls == "TreeView":
+        if "indentation" in ex and "style" in ex \
+                and not ex.get("nodes"):
+            return ("correct",
+                    "TreeView 設計期空白凹陷框（節點為執行期資料，R20）")
+        return ("approx", "TreeView Indentation/Style 未解析")
+    return ("approx",
+            f"{cls} 內部外觀實質內容未完整解析（ceiling 未轉）")
 
 
 # ================================================================ TextBox
@@ -47479,6 +49116,38 @@ def caption_state(label, texts, ctrl, form=None):
     if any(t == label[:40] or t == label[:48] or t == label[:28]
            or t == label[:60] for t in texts):
         return ("fail", f"Caption 長 {len(label)} 被截斷繪製")
+    # 第十八輪 C：硬裁切可見前綴語意（與 A 線量測端介面約定）
+    # detail 語意：correct 僅限 VB Label 且 WordWrap 未明示
+    # （WordWrap=0 原版硬裁切不加省略號、可見前綴即原版呈現）；
+    # pd* 為 AutoFit 縮字+PaintCaptionManually_Clipped，
+    # pdCaption 實作不在樣本原始碼、省略號行為未證，維持
+    # approx；其餘類別裁切語意未證亦 approx，不灌分。
+    # 第十九輪 A 線：CheckBox/OptionButton 為 Win32 按鈕
+    # 類（BS_CHECKBOX/BS_RADIOBUTTON），VB 未設
+    # DT_END_ELLIPSIS，Caption 超出 glyph 右側文字區即
+    # 硬裁切前綴、無省略號，與 Label WordWrap=0 同語意
+    # （apuzzle Option1(4) 實例）；CommandButton 文字
+    # 置中裁切非前綴，不在此列。
+    _prefix = [t for t in texts
+               if t and len(t) < len(label)
+               and label.startswith(t)
+               and not (t.startswith("[") and t.endswith("]"))]
+    if _prefix:
+        _cls18 = (getattr(ctrl, "class_name", "") or "").split(".")[-1]
+        _ex18 = getattr(ctrl, "extra", None) or {}
+        if _cls18 == "Label" and not _ex18.get("word_wrap"):
+            return ("correct",
+                    "WordWrap=0 硬裁切、可見前綴與 Caption "
+                    "前綴全等（無省略號）")
+        if _cls18 in ("CheckBox", "OptionButton"):
+            return ("correct",
+                    "Win32 按鈕類硬裁切、可見前綴與 Caption "
+                    "前綴全等（無省略號，R19）")
+        if _cls18.startswith("pd"):
+            return ("approx",
+                    "pd* AutoFit/Clipped 硬裁切前綴、省略號"
+                    "行為無原始碼證據（pdCaption 缺）")
+        return ("approx", "硬裁切可見前綴、此類原版裁切語意未證")
     return None
 
 
@@ -47575,6 +49244,7 @@ def run_gui(
     initial_strings_query: Optional[str] = None,
     initial_control: Optional[str] = None,
     initial_zoom: Optional[int] = None,
+    initial_size: Optional[str] = None,
 ) -> None:
     """
     VB Decompiler Lite 參照版面（自行實作，繁體中文）：
@@ -47598,7 +49268,16 @@ def run_gui(
         print(f"無法開啟 GUI（{e}）。請改用 --dump / --decompile / --evidence 模式。")
         sys.exit(2)
     root.title("VB6 反編譯器")
-    root.geometry("1380x840")
+    # 第十七輪：--gui-size 供小視窗驗證/自動化；非法值忽略
+    _geo = "1380x840"
+    if initial_size:
+        try:
+            _w, _h = (int(x) for x in initial_size.lower().split("x", 1))
+            if 640 <= _w <= 3840 and 480 <= _h <= 2160:
+                _geo = f"{_w}x{_h}"
+        except Exception:
+            pass
+    root.geometry(_geo)
     root.minsize(960, 600)
 
     analysis: Dict[str, Optional[VBAnalysis]] = {"current": None}
@@ -47611,7 +49290,8 @@ def run_gui(
     prop_event_rows: Dict[str, Tuple[str, str]] = {}
     search_results: List[Dict[str, Any]] = []
     hex_state: Dict[str, Any] = {"offset": 0, "editor": None, "sel": 0}
-    xref_state: Dict[str, Any] = {"data": None, "rows": [], "refs": []}
+    xref_state: Dict[str, Any] = {"data": None, "rows": [], "refs": [],
+                                  "dirty": True}  # 第十六輪 C：延遲建立
     rename_state: Dict[str, Any] = {"renames": {}, "path": ""}
     tree_ids: Dict[str, Any] = {"group": {}, "form": {}, "object": {}}
 
@@ -47646,30 +49326,37 @@ def run_gui(
     status_var = tk.StringVar(value="就緒 — 請開啟 VB5/VB6 執行檔")
     status_bar = ttk.Label(root, textvariable=status_var, relief=tk.SUNKEN, anchor=tk.W, padding=(4, 2))
     status_bar.pack(side=tk.BOTTOM, fill=tk.X)
+    root.bind("<Configure>",
+              lambda e: status_bar.configure(
+                  wraplength=max(e.width - 12, 200))
+              if e.widget is root else None, add="+")
 
     # ── 主體：左(預覽+屬性) | 右(專案樹) ──
-    main_paned = ttk.Panedwindow(root, orient=tk.HORIZONTAL)
-    main_paned.pack(fill=tk.BOTH, expand=True, padx=4, pady=2)
+    main_paned = tk.PanedWindow(root, orient=tk.HORIZONTAL, sashwidth=6,
+                                sashrelief=tk.RAISED, opaqueresize=True)
+    main_paned.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
 
     left_area = ttk.Frame(main_paned)
-    right_area = ttk.Frame(main_paned, width=240)
-    main_paned.add(left_area, weight=4)
-    main_paned.add(right_area, weight=1)
+    right_area = ttk.Frame(main_paned, width=260)
+    # 第十七輪：minsize 保底，避免左分頁需求寬擠掉右專案面板
+    main_paned.add(left_area, minsize=500, stretch="always")
+    main_paned.add(right_area, minsize=240, stretch="never")
 
     # 左側：Form / Code 分頁
     left_nb = ttk.Notebook(left_area)
-    left_nb.pack(fill=tk.BOTH, expand=True)
+    left_nb.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
 
     # —— Form 頁：預覽 + 屬性 ——
     form_page = ttk.Frame(left_nb)
     left_nb.add(form_page, text="Form")
-    form_paned = ttk.Panedwindow(form_page, orient=tk.HORIZONTAL)
-    form_paned.pack(fill=tk.BOTH, expand=True)
+    form_paned = tk.PanedWindow(form_page, orient=tk.HORIZONTAL, sashwidth=6,
+                                sashrelief=tk.RAISED, opaqueresize=True)
+    form_paned.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
 
-    preview_frame = ttk.LabelFrame(form_paned, text="Designer (preview)", padding=2)
-    props_frame = ttk.LabelFrame(form_paned, text="Properties", padding=2)
-    form_paned.add(preview_frame, weight=3)
-    form_paned.add(props_frame, weight=2)
+    preview_frame = ttk.LabelFrame(form_paned, text="Designer (preview)", padding=4)
+    props_frame = ttk.LabelFrame(form_paned, text="Properties", padding=4)
+    form_paned.add(preview_frame, minsize=340, stretch="always")
+    form_paned.add(props_frame, minsize=250, stretch="never")
 
     # 第七輪：設計器縮放工具列
     preview_zoom: Dict[str, float] = {"z": 1.0}
@@ -47701,7 +49388,8 @@ def run_gui(
     zoom_box.bind("<<ComboboxSelected>>", _apply_zoom)
     # 預覽畫布（可捲動）
     preview_canvas = ClipCanvasProxy(
-        tk.Canvas(preview_frame, bg="#c0c0c0", highlightthickness=0),
+        tk.Canvas(preview_frame, bg="#c0c0c0", highlightthickness=0,
+                  width=320, height=200),
         mode="designer")  # 第十輪：容器座標裁切（設計器模式預設）
     preview_hs = ttk.Scrollbar(preview_frame, orient=tk.HORIZONTAL, command=preview_canvas.xview)
     preview_vs = ttk.Scrollbar(preview_frame, orient=tk.VERTICAL, command=preview_canvas.yview)
@@ -47714,10 +49402,13 @@ def run_gui(
     prop_tree = ttk.Treeview(props_frame, columns=("value",), show="tree headings", selectmode="browse")
     prop_tree.heading("#0", text="Property")
     prop_tree.heading("value", text="Value")
-    prop_tree.column("#0", width=165, stretch=False)
-    prop_tree.column("value", width=180)
+    prop_tree.column("#0", width=130, minwidth=80, stretch=True)
+    prop_tree.column("value", width=130, minwidth=80, stretch=True)
     prop_scroll = ttk.Scrollbar(props_frame, orient=tk.VERTICAL, command=prop_tree.yview)
-    prop_tree.configure(yscrollcommand=prop_scroll.set)
+    prop_hscroll = ttk.Scrollbar(props_frame, orient=tk.HORIZONTAL, command=prop_tree.xview)
+    prop_tree.configure(yscrollcommand=prop_scroll.set,
+                        xscrollcommand=prop_hscroll.set)
+    prop_hscroll.pack(side=tk.BOTTOM, fill=tk.X)
     prop_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
     prop_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
@@ -47735,19 +49426,21 @@ def run_gui(
             variable=code_view_var, command=lambda: on_code_view_change())
         _b.pack(side=tk.LEFT, padx=2)
         code_view_btns[_v] = _b
-    ttk.Label(code_bar, text="  搜尋:").pack(side=tk.LEFT)
+    code_bar2 = ttk.Frame(code_page, padding=(4, 0, 4, 3))
+    code_bar2.pack(side=tk.TOP, fill=tk.X)
+    ttk.Label(code_bar2, text="搜尋:").pack(side=tk.LEFT)
     code_find_var = tk.StringVar()
-    code_find_entry = ttk.Entry(code_bar, textvariable=code_find_var, width=22)
+    code_find_entry = ttk.Entry(code_bar2, textvariable=code_find_var, width=16)
     code_find_entry.pack(side=tk.LEFT, padx=2)
     code_find_entry.bind("<Return>", lambda e: find_in_code())
-    ttk.Button(code_bar, text="找下一個", command=lambda: find_in_code()).pack(side=tk.LEFT, padx=2)
-    ttk.Button(code_bar, text="跳到 HEX",
+    ttk.Button(code_bar2, text="找下一個", command=lambda: find_in_code()).pack(side=tk.LEFT, padx=2)
+    ttk.Button(code_bar2, text="跳到 HEX",
                command=lambda: code_jump_to_hex()).pack(side=tk.LEFT, padx=2)
-    ttk.Button(code_bar, text="跳到字串引用",
+    ttk.Button(code_bar2, text="跳到字串引用",
                command=lambda: code_jump_to_strings()).pack(side=tk.LEFT, padx=2)
     code_info_var = tk.StringVar(value="")
-    ttk.Label(code_bar, textvariable=code_info_var).pack(side=tk.LEFT, padx=6)
-    txt_code = scrolledtext.ScrolledText(code_page, wrap=tk.NONE, font=("Consolas", 10), bg="#1e1e1e", fg="#d4d4d4", insertbackground="#fff")
+    ttk.Label(code_bar2, textvariable=code_info_var).pack(side=tk.LEFT, padx=6)
+    txt_code = scrolledtext.ScrolledText(code_page, wrap=tk.NONE, font=("Consolas", 10), bg="#1e1e1e", fg="#d4d4d4", insertbackground="#fff", width=24, height=8)
     txt_code.pack(fill=tk.BOTH, expand=True)
     for _tag, _fg in (("keyword", "#569cd6"), ("string", "#ce9178"),
                       ("comment", "#6a9955"), ("number", "#b5cea8"),
@@ -47759,7 +49452,7 @@ def run_gui(
     # —— 摘要 / 字串 / 匯入 額外分頁 ——
     summary_page = ttk.Frame(left_nb)
     left_nb.add(summary_page, text="摘要")
-    txt_summary = scrolledtext.ScrolledText(summary_page, wrap=tk.WORD, font=("Consolas", 10))
+    txt_summary = scrolledtext.ScrolledText(summary_page, wrap=tk.WORD, font=("Consolas", 10), width=24, height=8)
     txt_summary.pack(fill=tk.BOTH, expand=True)
 
     strings_page = ttk.Frame(left_nb)
@@ -47768,7 +49461,7 @@ def run_gui(
     strings_bar.pack(side=tk.TOP, fill=tk.X)
     ttk.Label(strings_bar, text="搜尋字串:").pack(side=tk.LEFT)
     strings_query_var = tk.StringVar()
-    _se = ttk.Entry(strings_bar, textvariable=strings_query_var, width=30)
+    _se = ttk.Entry(strings_bar, textvariable=strings_query_var, width=16)
     _se.pack(side=tk.LEFT, padx=2)
     _se.bind("<Return>", lambda e: refresh_strings())
     ttk.Button(strings_bar, text="搜尋", command=lambda: refresh_strings()).pack(side=tk.LEFT, padx=2)
@@ -47777,27 +49470,31 @@ def run_gui(
                     command=lambda: refresh_strings()).pack(side=tk.LEFT, padx=2)
     strings_info_var = tk.StringVar(value="")
     ttk.Label(strings_bar, textvariable=strings_info_var).pack(side=tk.LEFT, padx=6)
-    strings_paned = ttk.Panedwindow(strings_page, orient=tk.HORIZONTAL)
+    strings_paned = tk.PanedWindow(strings_page, orient=tk.HORIZONTAL,
+                                   sashwidth=6, sashrelief=tk.RAISED,
+                                   opaqueresize=True)
     strings_paned.pack(fill=tk.BOTH, expand=True)
     strings_left = ttk.Frame(strings_paned)
     strings_right = ttk.Frame(strings_paned)
-    strings_paned.add(strings_left, weight=3)
-    strings_paned.add(strings_right, weight=2)
+    strings_paned.add(strings_left, minsize=300, stretch="always")
+    strings_paned.add(strings_right, minsize=200, stretch="never")
     ttk.Label(strings_left, text="字串（點選列出引用點）").pack(anchor=tk.W, padx=4)
     strings_tree = ttk.Treeview(strings_left, columns=("refs", "va"),
                                 show="tree headings", selectmode="browse")
     strings_tree.heading("#0", text="字串內容")
     strings_tree.heading("refs", text="引用")
     strings_tree.heading("va", text="VA")
-    strings_tree.column("#0", width=420)
+    strings_tree.column("#0", width=260, minwidth=120, stretch=True)
     strings_tree.column("refs", width=50, stretch=False)
     strings_tree.column("va", width=90, stretch=False)
     _ss = ttk.Scrollbar(strings_left, orient=tk.VERTICAL, command=strings_tree.yview)
-    strings_tree.configure(yscrollcommand=_ss.set)
+    _shs = ttk.Scrollbar(strings_left, orient=tk.HORIZONTAL, command=strings_tree.xview)
+    strings_tree.configure(yscrollcommand=_ss.set, xscrollcommand=_shs.set)
+    _shs.pack(side=tk.BOTTOM, fill=tk.X)
     strings_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
     _ss.pack(side=tk.RIGHT, fill=tk.Y)
     ttk.Label(strings_right, text="引用點（雙擊跳 Code，右鍵跳 HEX）").pack(anchor=tk.W, padx=4)
-    strings_refs = tk.Listbox(strings_right, font=("Consolas", 9))
+    strings_refs = tk.Listbox(strings_right, font=("Consolas", 9), width=24, height=8)
     strings_refs.pack(fill=tk.BOTH, expand=True)
     strings_tree.bind("<<TreeviewSelect>>", lambda e: on_string_select())
     strings_refs.bind("<Double-1>", lambda e: on_ref_jump_code())
@@ -47809,13 +49506,13 @@ def run_gui(
     imports_bar.pack(side=tk.TOP, fill=tk.X)
     ttk.Label(imports_bar, text="搜尋 DLL/API:").pack(side=tk.LEFT)
     imports_query_var = tk.StringVar()
-    _ie = ttk.Entry(imports_bar, textvariable=imports_query_var, width=30)
+    _ie = ttk.Entry(imports_bar, textvariable=imports_query_var, width=16)
     _ie.pack(side=tk.LEFT, padx=2)
     _ie.bind("<Return>", lambda e: refresh_imports())
     ttk.Button(imports_bar, text="搜尋", command=lambda: refresh_imports()).pack(side=tk.LEFT, padx=2)
     imports_info_var = tk.StringVar(value="")
     ttk.Label(imports_bar, textvariable=imports_info_var).pack(side=tk.LEFT, padx=6)
-    txt_imports = scrolledtext.ScrolledText(imports_page, wrap=tk.NONE, font=("Consolas", 9))
+    txt_imports = scrolledtext.ScrolledText(imports_page, wrap=tk.NONE, font=("Consolas", 9), width=24, height=8)
     txt_imports.pack(fill=tk.BOTH, expand=True)
 
     # —— HEX 頁（編輯記憶體副本，另存新檔，絕不改原檔） ——
@@ -47831,30 +49528,35 @@ def run_gui(
     ttk.Button(hex_bar, text="跳至", command=lambda: hex_goto()).pack(side=tk.LEFT, padx=2)
     ttk.Button(hex_bar, text="上一頁", command=lambda: hex_page_move(-1)).pack(side=tk.LEFT, padx=2)
     ttk.Button(hex_bar, text="下一頁", command=lambda: hex_page_move(1)).pack(side=tk.LEFT, padx=2)
-    ttk.Label(hex_bar, text="  搜尋 (hex 位元組或文字):").pack(side=tk.LEFT)
+    hex_bar2 = ttk.Frame(hex_page, padding=(4, 0))
+    hex_bar2.pack(side=tk.TOP, fill=tk.X)
+    ttk.Label(hex_bar2, text="搜尋 (hex 位元組或文字):").pack(side=tk.LEFT)
     hex_search_var = tk.StringVar()
-    _hs = ttk.Entry(hex_bar, textvariable=hex_search_var, width=20)
+    _hs = ttk.Entry(hex_bar2, textvariable=hex_search_var, width=16)
     _hs.pack(side=tk.LEFT, padx=2)
     _hs.bind("<Return>", lambda e: hex_do_search())
-    ttk.Button(hex_bar, text="搜尋", command=lambda: hex_do_search()).pack(side=tk.LEFT, padx=2)
+    ttk.Button(hex_bar2, text="搜尋", command=lambda: hex_do_search()).pack(side=tk.LEFT, padx=2)
     hex_info_var = tk.StringVar(value="編輯只動記憶體副本，另存新檔才寫出")
-    ttk.Label(hex_bar, textvariable=hex_info_var).pack(side=tk.LEFT, padx=6)
+    ttk.Label(hex_bar2, textvariable=hex_info_var).pack(side=tk.LEFT, padx=6)
     hex_edit_bar = ttk.Frame(hex_page, padding=(4, 2))
     hex_edit_bar.pack(side=tk.TOP, fill=tk.X)
     ttk.Label(hex_edit_bar, text="新位元組 (hex):").pack(side=tk.LEFT)
     hex_patch_var = tk.StringVar()
-    _hp = ttk.Entry(hex_edit_bar, textvariable=hex_patch_var, width=24)
+    _hp = ttk.Entry(hex_edit_bar, textvariable=hex_patch_var, width=16)
     _hp.pack(side=tk.LEFT, padx=2)
     _hp.bind("<Return>", lambda e: hex_apply_patch())
     ttk.Button(hex_edit_bar, text="套用編輯", command=lambda: hex_apply_patch()).pack(side=tk.LEFT, padx=2)
     ttk.Button(hex_edit_bar, text="Undo", command=lambda: hex_undo()).pack(side=tk.LEFT, padx=2)
     ttk.Button(hex_edit_bar, text="Redo", command=lambda: hex_redo()).pack(side=tk.LEFT, padx=2)
-    ttk.Button(hex_edit_bar, text="改動清單", command=lambda: hex_show_changes()).pack(side=tk.LEFT, padx=2)
-    ttk.Button(hex_edit_bar, text="另存新檔...", command=lambda: hex_save_as()).pack(side=tk.LEFT, padx=2)
-    ttk.Button(hex_edit_bar, text="跳到 Code", command=lambda: hex_jump_to_code()).pack(side=tk.LEFT, padx=2)
+    hex_edit_bar2 = ttk.Frame(hex_page, padding=(4, 0))
+    hex_edit_bar2.pack(side=tk.TOP, fill=tk.X)
+    ttk.Button(hex_edit_bar2, text="改動清單", command=lambda: hex_show_changes()).pack(side=tk.LEFT, padx=2)
+    ttk.Button(hex_edit_bar2, text="另存新檔...", command=lambda: hex_save_as()).pack(side=tk.LEFT, padx=2)
+    ttk.Button(hex_edit_bar2, text="跳到 Code", command=lambda: hex_jump_to_code()).pack(side=tk.LEFT, padx=2)
     hex_warn_var = tk.StringVar(value="警告: 改動落在 VBHeader/表單屬性袋等結構區可能使檔案無法載入；另存檔僅供分析比對")
-    ttk.Label(hex_edit_bar, textvariable=hex_warn_var).pack(side=tk.LEFT, padx=8)
-    txt_hex = scrolledtext.ScrolledText(hex_page, wrap=tk.NONE, font=("Consolas", 9))
+    ttk.Label(hex_page, textvariable=hex_warn_var, wraplength=640,
+              padding=(4, 2)).pack(side=tk.TOP, anchor=tk.W)
+    txt_hex = scrolledtext.ScrolledText(hex_page, wrap=tk.NONE, font=("Consolas", 9), width=24, height=8)
     txt_hex.pack(fill=tk.BOTH, expand=True)
     txt_hex.tag_configure("hex_changed", background="#7a3b00", foreground="#ffffff")
     txt_hex.tag_configure("hex_sel", background="#264f78", foreground="#ffffff")
@@ -47886,18 +49588,22 @@ def run_gui(
     ttk.Button(analytic_bar, text="匯出報告...",
                command=lambda: export_analytic_report()).pack(side=tk.LEFT, padx=2)
     analytic_info_var = tk.StringVar(value="切入本頁自動分析（靜態分類，推定非行為事實）")
-    ttk.Label(analytic_bar, textvariable=analytic_info_var).pack(side=tk.LEFT, padx=6)
+    ttk.Label(analytic_page, textvariable=analytic_info_var, padding=(4, 0)).pack(anchor=tk.W)
     analytic_tree = ttk.Treeview(
         analytic_page, columns=("conf", "sub", "api", "proc", "va"),
         show="tree headings", selectmode="browse")
-    for _col, _txt, _w in (("#0", "分類/發現", 260), ("conf", "信心", 52),
-                           ("sub", "子類", 110), ("api", "API", 170),
-                           ("proc", "程序", 220), ("va", "位址", 90)):
+    for _col, _txt, _w in (("#0", "分類/發現", 170), ("conf", "信心", 44),
+                           ("sub", "子類", 80), ("api", "API", 110),
+                           ("proc", "程序", 140), ("va", "位址", 76)):
         analytic_tree.heading(_col, text=_txt)
         analytic_tree.column(_col, width=_w, stretch=(_col == "#0"))
     _as = ttk.Scrollbar(analytic_page, orient=tk.VERTICAL,
                         command=analytic_tree.yview)
-    analytic_tree.configure(yscrollcommand=_as.set)
+    _ahs = ttk.Scrollbar(analytic_page, orient=tk.HORIZONTAL,
+                         command=analytic_tree.xview)
+    analytic_tree.configure(yscrollcommand=_as.set,
+                            xscrollcommand=_ahs.set)
+    _ahs.pack(side=tk.BOTTOM, fill=tk.X)
     analytic_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
     _as.pack(side=tk.RIGHT, fill=tk.Y)
     analytic_tree.bind("<Double-1>", lambda e: on_analytic_jump())
@@ -47984,15 +49690,15 @@ def run_gui(
                  values=["ollama", "openai", "mock"]).pack(side=tk.LEFT, padx=2)
     ttk.Label(ai_bar, text="endpoint:").pack(side=tk.LEFT)
     ai_endpoint_var = tk.StringVar(value="http://localhost:11434")
-    ttk.Entry(ai_bar, textvariable=ai_endpoint_var, width=28).pack(side=tk.LEFT, padx=2)
+    ttk.Entry(ai_bar, textvariable=ai_endpoint_var, width=18).pack(side=tk.LEFT, padx=2)
     ttk.Label(ai_bar, text="模型:").pack(side=tk.LEFT)
     ai_model_var = tk.StringVar(value="")
-    ttk.Entry(ai_bar, textvariable=ai_model_var, width=16).pack(side=tk.LEFT, padx=2)
+    ttk.Entry(ai_bar, textvariable=ai_model_var, width=12).pack(side=tk.LEFT, padx=2)
     ttk.Button(ai_bar, text="檢查後端",
                command=lambda: ai_check_backend()).pack(side=tk.LEFT, padx=2)
     ai_info_var = tk.StringVar(
         value="只送選取程序代碼至上方 endpoint；key 由環境變數/本機設定檔讀取，不在此輸入")
-    ttk.Label(ai_page, textvariable=ai_info_var, padding=(4, 2)).pack(anchor=tk.W)
+    ttk.Label(ai_page, textvariable=ai_info_var, padding=(4, 2), wraplength=640).pack(anchor=tk.W)
     ai_task_bar = ttk.Frame(ai_page, padding=(4, 2))
     ai_task_bar.pack(side=tk.TOP, fill=tk.X)
     ttk.Button(ai_task_bar, text="解釋目前程序",
@@ -48005,7 +49711,7 @@ def run_gui(
                command=lambda: ai_apply_renames()).pack(side=tk.LEFT, padx=2)
     ttk.Button(ai_task_bar, text="另存整理檔...",
                command=lambda: ai_save_cleanup()).pack(side=tk.LEFT, padx=2)
-    txt_ai = scrolledtext.ScrolledText(ai_page, wrap=tk.WORD, font=("微軟正黑體", 10))
+    txt_ai = scrolledtext.ScrolledText(ai_page, wrap=tk.WORD, font=("微軟正黑體", 10), width=24, height=8)
     txt_ai.pack(fill=tk.BOTH, expand=True)
     txt_ai.insert(tk.END, "AI 輸出（未驗證）將顯示於此。先在專案樹/Code 選取程序，"
                           "再按上方任務鈕。Mock 後端為離線示範，不呼叫真模型。\n")
@@ -48019,7 +49725,7 @@ def run_gui(
     ttk.Label(trace_bar, text="程序:").pack(side=tk.LEFT)
     trace_proc_var = tk.StringVar()
     trace_proc_box = ttk.Combobox(trace_bar, textvariable=trace_proc_var,
-                                  width=38)
+                                  width=22)
     trace_proc_box.pack(side=tk.LEFT, padx=2)
     ttk.Label(trace_bar, text="步數上限:").pack(side=tk.LEFT)
     trace_steps_var = tk.StringVar(value="10000")
@@ -48033,7 +49739,7 @@ def run_gui(
                command=lambda: trace_reset()).pack(side=tk.LEFT, padx=2)
     trace_info_var = tk.StringVar(
         value="模擬執行，非執行樣本；外部呼叫全 stub，回傳為模擬值")
-    ttk.Label(trace_bar, textvariable=trace_info_var).pack(side=tk.LEFT, padx=6)
+    ttk.Label(tracing_page, textvariable=trace_info_var, padding=(4, 0)).pack(anchor=tk.W)
     trace_stub_bar = ttk.Frame(tracing_page, padding=(4, 2))
     trace_stub_bar.pack(side=tk.TOP, fill=tk.X)
     ttk.Label(trace_stub_bar,
@@ -48045,21 +49751,27 @@ def run_gui(
         tracing_page,
         columns=("addr", "insn", "stack", "frame", "branch", "stub", "note"),
         show="tree headings", selectmode="browse")
-    for _col, _txt, _w in (("#0", "步", 34), ("addr", "位址", 104),
-                           ("insn", "指令", 148), ("stack", "堆疊（後）", 170),
-                           ("frame", "幀變化", 120), ("branch", "分支走向", 104),
-                           ("stub", "stub 呼叫", 278), ("note", "備註", 104)):
+    for _col, _txt, _w in (("#0", "步", 34), ("addr", "位址", 88),
+                           ("insn", "指令", 110), ("stack", "堆疊（後）", 110),
+                           ("frame", "幀變化", 90), ("branch", "分支走向", 76),
+                           ("stub", "stub 呼叫", 160), ("note", "備註", 76)):
         trace_tree.heading(_col, text=_txt)
-        trace_tree.column(_col, width=_w, stretch=False)
+        trace_tree.column(_col, width=_w, minwidth=40,
+                          stretch=(_col in ("insn", "stub")))
     _ts = ttk.Scrollbar(tracing_page, orient=tk.VERTICAL,
                         command=trace_tree.yview)
-    trace_tree.configure(yscrollcommand=_ts.set)
-    trace_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-    _ts.pack(side=tk.RIGHT, fill=tk.Y)
+    _ths = ttk.Scrollbar(tracing_page, orient=tk.HORIZONTAL,
+                         command=trace_tree.xview)
+    trace_tree.configure(yscrollcommand=_ts.set, xscrollcommand=_ths.set)
     trace_state: Dict[str, Any] = {"result": None, "shown": 0, "key": None}
+    # 第十七輪：底部控制列先 pack，再 pack Treeview，
+    # 避免 pack 需求寬把兩者相加撐大 Notebook
     trace_gui_add_controls(
         tracing_page, trace_state, trace_info_var,
         lambda shown: _trace_render(shown))
+    _ths.pack(side=tk.BOTTOM, fill=tk.X)
+    trace_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    _ts.pack(side=tk.RIGHT, fill=tk.Y)
 
     def refresh_trace_procs() -> None:
         a = analysis["current"]
@@ -48165,6 +49877,11 @@ def run_gui(
                 refresh_analytic()
             elif left_nb.select() == str(tracing_page):
                 refresh_trace_procs()
+            elif left_nb.select() == str(strings_page) \
+                    and xref_state.get("dirty"):
+                # 第十六輪 C：字串引用索引延遲到切入分頁才建，
+                # 載入大型專案時 designer 預覽先渲染
+                refresh_strings()
         except Exception:
             pass
     left_nb.bind("<<NotebookTabChanged>>", _on_left_tab_changed)
@@ -48260,7 +49977,7 @@ def run_gui(
     search_bar = ttk.Frame(right_area, padding=(4, 2))
     search_bar.pack(side=tk.TOP, fill=tk.X)
     proc_search_var = tk.StringVar()
-    proc_search_entry = ttk.Entry(search_bar, textvariable=proc_search_var)
+    proc_search_entry = ttk.Entry(search_bar, textvariable=proc_search_var, width=8)
     proc_search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
     proc_search_entry.bind("<Return>", lambda e: do_proc_search())
     ttk.Button(search_bar, text="搜尋程序", command=lambda: do_proc_search()).pack(side=tk.LEFT)
@@ -48268,14 +49985,35 @@ def run_gui(
     results_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=4, pady=(0, 4))
     search_info_var = tk.StringVar(value="搜尋結果（點選跳至 Code）")
     ttk.Label(results_frame, textvariable=search_info_var).pack(anchor=tk.W)
-    search_list = tk.Listbox(results_frame, height=6, font=("Consolas", 9))
+    search_list = tk.Listbox(results_frame, height=6, width=24, font=("Consolas", 9))
     search_list.pack(fill=tk.X)
     search_list.bind("<<ListboxSelect>>", lambda e: on_search_select())
     proj_tree = ttk.Treeview(right_area, show="tree", selectmode="browse")
+    proj_tree.column("#0", width=220, minwidth=140, stretch=True)
     proj_scroll = ttk.Scrollbar(right_area, orient=tk.VERTICAL, command=proj_tree.yview)
-    proj_tree.configure(yscrollcommand=proj_scroll.set)
+    proj_hscroll = ttk.Scrollbar(right_area, orient=tk.HORIZONTAL, command=proj_tree.xview)
+    proj_tree.configure(yscrollcommand=proj_scroll.set,
+                        xscrollcommand=proj_hscroll.set)
+    proj_hscroll.pack(side=tk.BOTTOM, fill=tk.X, padx=(4, 0))
     proj_scroll.pack(side=tk.RIGHT, fill=tk.Y)
     proj_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(4, 0), pady=4)
+    # 第十九輪 icon 線：專案樹 icon（assets 原版優先，缺檔重繪
+    # 近似並明標；載入失敗該節點無 icon，不崩潰）。dict 須保留
+    # 參照避免 PhotoImage 被回收。
+    tree_icons = gui_load_tree_icons(master=root)
+    _redrawn_icons = [k for k, (_ph, src) in tree_icons.items()
+                      if src == "redrawn"
+                      and k not in GUI_TREE_ICON_REDRAW_ONLY]
+    if _redrawn_icons:
+        status_var.set(
+            f"專案樹 icon：assets 原版未齊，{len(_redrawn_icons)} 個"
+            "為重繪近似（非原版；可用 tools/extract_vb6_icons.py "
+            "從自己的 VB6.EXE 提取）")
+
+    def _tree_image(key):
+        """insert 用的 image kwarg；無 icon 時回空 dict。"""
+        entry = tree_icons.get(key) if key else None
+        return {"image": entry[0]} if entry else {}
 
     # ── 繪製表單預覽 ──
     # VB twips → 像素（約 15 twips/px；預覽略縮小）
@@ -48340,7 +50078,7 @@ def run_gui(
             "DataList": ("#ffffff", "#000000", "list"),
             # 第十二輪 B：DBGrid/DBCombo/DBList 脫離 other 佔位框
             "DBGrid": ("#ffffff", "#000000", "grid"),
-            "UpDown": ("#d4d0c8", "#000000", "updown"),
+            "UpDown": ("#d4d0c8", "#000000", "updown"),  # 第十七輪真樣本；勿重複鍵覆寫
             "DBCombo": ("#ffffff", "#000000", "combo"),
             "DBList": ("#ffffff", "#000000", "list"),
             # 第十三輪 B 新樣本控件脫離 other 佔位框
@@ -48355,7 +50093,6 @@ def run_gui(
             "PictureClip": ("#e8e8f0", "#666666", "iconbox"),
             "MonthView": ("#ffffff", "#000000", "listview"),
             "Animation": ("#ffffff", "#000000", "pic"),
-            "UpDown": ("#d4d0c8", "#000000", "slider"),
             "FlatScrollBar": ("#d4d0c8", "#000000", "slider"),
             "RptLabel": ("#f0f0f0", "#000000", "label"),
             "RptTextBox": ("#ffffff", "#000000", "edit"),
@@ -48374,7 +50111,10 @@ def run_gui(
 
         VB 語意：控件 Font 未明示即用容器/表單 ambient font；
         表單 Font 未明示即 VB 預設（英文版 MS Sans Serif 8.25；
-        繁/簡中預設新細明體/宋体 9 為推定，量測維持 approx）。
+        繁/簡中預設新細明體/宋体 9 為推定，第十六輪起專案內
+        AutoSize 儲存尺寸證據成立時見
+        vb_locale_default_font_evidence、量測轉正，否則
+        維持 approx）。
         預設字體由 draw_form_preview 依 LangID 寫入
         preview_zoom["default_font"]=(family, size)。
         default_size 僅作無任何字體資訊時的最後 fallback，
@@ -48621,7 +50361,9 @@ def run_gui(
                 _fit = min(1.0, _vw / _tw1, _vh / _th1)
                 preview_zoom["z"] = max(0.25, _fit)
         TWIP = 15.0 / max(preview_zoom.get("z", 1.0), 0.1)
-        # 第十一輪：VB 預設字體依 LangID（0x404/0x804 為推定）
+        # 第十一輪：VB 預設字體依 LangID（0x404/0x804 為推定；
+        # 第十六輪：AutoSize 儲存尺寸證據成立的專案標 proven，
+        # 繪製字體不變、僅證據狀態供量測/顯示揭露）
         try:
             _lid = int(analysis["current"].vb_header.
                        language_id or 0)
@@ -48629,6 +50371,9 @@ def run_gui(
                 ("新細明體", 9.0) if _lid == 0x404 else
                 ("宋体", 9.0) if _lid == 0x804 else
                 ("MS Sans Serif", 8.25))
+            preview_zoom["default_font_evidence"] = \
+                vb_locale_default_font_evidence(
+                    analysis["current"].forms, _lid)
         except Exception:
             preview_zoom.setdefault(
                 "default_font", ("MS Sans Serif", 8.25))
@@ -48871,10 +50616,13 @@ def run_gui(
             extra = getattr(c, "extra", None) or {}
             is_popup = extra.get("is_popup")
             parent = (getattr(c, "parent", None) or "") or extra.get("parent") or ""
-            top = is_popup is True or (not parent and is_popup is not False)
-            # 若全部沒有 is_popup 標記，以 parent 空者為頂層
-            if is_popup is None and not parent:
-                top = True
+            # 第二十輪 B：parent 空即頂層，不論 is_popup
+            # （is_popup=has_children 啟發式；頂層葉選單
+            # 如 StealthBot mnuConnect/mnuDisconnect 無子項、
+            # mnuHelp 子項 parent 已回復但 has_children
+            # 誤判 False，舊判定漏列選單列）。has_children
+            # 者維持既有列法（子選單父項亦可點開 popup）。
+            top = is_popup is True or not parent
             if not top:
                 continue
             if extra.get("visible") is False:
@@ -49301,33 +51049,107 @@ def run_gui(
                     "commondialog" in (c.class_name or "").lower():
                 # 第十一輪：設計期圖示控件（無 Width/Height 屬性，
                 # .frm 僅 Left/Top；執行期不可見、設計器顯示圖示）。
-                # 固定 32px 圖示框；Enabled=False 灰化（預覽狀態
-                # 標示慣例，同 Visible=False 紅虛線）。
+                # 第十八輪 B：尺寸由 _ExtentX/Y HIMETRIC 換算
+                # （CommonDialog 847→32px、SysInfo/MAPI
+                # 1005→38px、PictureClip 隨圖）；無 extent
+                # （Timer）慣例 32px。Enabled=False 灰化。
                 ax, ay = _abs_pos(c, by_name, by_key)
                 x = client_x + _rpx(ax)
                 y = client_y + _rpx(ay)
-                _isz = max(16, int(round(480 / TWIP)))
+                _ex18 = c.extra or {}
+                _etw = _ex18.get("extent_x")
+                _eth = _ex18.get("extent_y")
+                if isinstance(_etw, int) and _etw > 0 and \
+                        isinstance(_eth, int) and _eth > 0:
+                    _isx = max(8, int(round(
+                        _etw * 1440 / 2540 / TWIP)))
+                    _isy = max(8, int(round(
+                        _eth * 1440 / 2540 / TWIP)))
+                else:
+                    _isx = _isy = max(16, int(round(480 / TWIP)))
+                _isz = _isx
                 _ttag = ("ctrl", str(id(c)))
                 _dis = (c.extra or {}).get("enabled") is False
                 _ifill = "#e8e8e8" if _dis else "#fff8dc"
                 _iout = "#808080" if _dis else "#888888"
                 _itxt = "#808080" if _dis else "#000000"
                 preview_canvas.create_rectangle(
-                    x, y, x + _isz, y + _isz, fill=_ifill,
+                    x, y, x + _isx, y + _isy, fill=_ifill,
                     outline=_iout, tags=_ttag)
+                # PictureClip：真圖 + Rows/Cols 切格線（近似）
+                _pc_pic = _ex18.get("picture_blob") \
+                    if cls == "PictureClip" else None
+                if _pc_pic:
+                    _ph18, _ = _photoimage_from_blob(
+                        bytes(_pc_pic), exact=(_isx, _isy))
+                    if _ph18 is not None:
+                        preview_canvas._photos.append(_ph18)
+                        preview_canvas.create_image(
+                            x, y, anchor=tk.NW, image=_ph18,
+                            tags=_ttag)
+                    _rows18 = int(_ex18.get("rows") or 1)
+                    _cols18 = int(_ex18.get("cols") or 1)
+                    for _i18 in range(1, min(_cols18, 64)):
+                        _gx18 = x + _isx * _i18 / _cols18
+                        preview_canvas.create_line(
+                            _gx18, y, _gx18, y + _isy,
+                            fill="#c0c0c0", dash=(3, 3),
+                            tags=_ttag)
+                    for _j18 in range(1, min(_rows18, 64)):
+                        _gy18 = y + _isy * _j18 / _rows18
+                        preview_canvas.create_line(
+                            x, _gy18, x + _isx, _gy18,
+                            fill="#c0c0c0", dash=(3, 3),
+                            tags=_ttag)
+                # 第二十輪 B：ImageList 已解出 ocx_pictures
+                # （MSComctlLib lt 區逐圖 BMP/ICO）時畫首圖
+                # 縮圖＋尺寸/數量（同 ocx_internal_draw_plan
+                # ImageList 呈現；早期圖示分支攔截使計畫路徑
+                # 到不了，picture_blob 存在卻無影像指令）。
+                _il_drawn = False
+                if cls == "ImageList":
+                    _il_pics = _ex18.get("ocx_pictures") or []
+                    if _il_pics:
+                        _il_sz = min(_isx - 6, _isy - 12, 32)
+                        if _il_sz >= 10:
+                            _il_ph, _ = _photoimage_from_blob(
+                                bytes(_il_pics[0]),
+                                exact=(int(_il_sz), int(_il_sz)))
+                            if _il_ph is not None:
+                                preview_canvas._photos.append(_il_ph)
+                                preview_canvas.create_image(
+                                    x + (_isx - _il_sz) / 2, y + 3,
+                                    anchor=tk.NW, image=_il_ph,
+                                    tags=_ttag)
+                                _il_drawn = True
+                        if _il_drawn:
+                            _il_n = _ex18.get("num_images") \
+                                or len(_il_pics)
+                            preview_canvas.create_text(
+                                x + _isx / 2, y + _isy - 6,
+                                anchor=tk.CENTER,
+                                text=f"{_ex18.get('image_width')}"
+                                     f"×{_ex18.get('image_height')}"
+                                     f" · {_il_n}",
+                                fill=_itxt,
+                                font=_ctrl_font(c, 7, form, by_name,
+                                                by_key),
+                                tags=_ttag)
                 _abbr = {"Timer": "T", "CommonDialog": "CD",
                          "ImageList": "IL", "Inet": "IN",
                          "Winsock": "WS", "MSComm": "MC",
                          "SysInfo": "SI", "MAPISession": "MS",
                          "MAPIMessages": "MM",
                          "PictureClip": "PC"}.get(cls, "CD")
-                preview_canvas.create_oval(
-                    x + 2, y + 2, x + 18, y + 18, fill=_ifill,
-                    outline=_iout, tags=_ttag)
-                preview_canvas.create_text(
-                    x + 10, y + 10, text=_abbr, fill=_itxt,
-                    font=_ctrl_font(c, 7, form, by_name, by_key),
-                    tags=_ttag)
+                if not _pc_pic and not _il_drawn:
+                    preview_canvas.create_oval(
+                        x + 2, y + 2, x + 18, y + 18,
+                        fill=_ifill, outline=_iout, tags=_ttag)
+                    preview_canvas.create_text(
+                        x + 10, y + 10, text=_abbr, fill=_itxt,
+                        font=_ctrl_font(c, 7, form, by_name,
+                                        by_key),
+                        tags=_ttag)
                 _iv = (c.extra or {}).get("interval")
                 if cls == "Timer" and _iv:
                     preview_canvas.create_text(
@@ -49336,8 +51158,9 @@ def run_gui(
                         font=("微軟正黑體", 7, "normal"), tags=_ttag)
                 if (c.extra or {}).get("visible") is False:
                     preview_canvas.create_rectangle(
-                        x, y, x + _isz, y + _isz, outline="#c00000",
-                        dash=(3, 3), tags=_ttag)
+                        x, y, x + _isx, y + _isy,
+                        outline="#c00000", dash=(3, 3),
+                        tags=_ttag)
                 item_map[str(id(c))] = c
                 continue
 
@@ -49481,8 +51304,9 @@ def run_gui(
                     x - 2, y - 2, x + w + 2, y + h + 2,
                     outline="#808080", dash=(4, 3), tags=tag)
 
-            # 圖片控制項（第十一輪 VB 語意）
-            if kind == "pic":
+            # 圖片控制項（第十一輪 VB 語意）；Animation 走
+            # OCX 繪製計畫（第十八輪 B），不走圖片分支
+            if kind == "pic" and cls != "Animation":
                 extra = getattr(c, "extra", None) or {}
                 blob = extra.get("picture_blob") or getattr(c, "picture_blob", None)
                 stretch = bool(extra.get("stretch") or extra.get("Stretch"))
@@ -49713,7 +51537,8 @@ def run_gui(
             _plan_kinds = ("toolbar", "statusbar", "tab",
                            "listview", "treeview", "progress",
                            "slider", "grid", "richtext", "updown",
-                           "adodc", "iconbox", "combo", "edit")
+                           "adodc", "iconbox", "combo", "edit",
+                           "pic")
             _plan_classes = ("ListView", "TreeView", "Toolbar",
                              "ActiveBar2", "StatusBar", "SSTab",
                              "TabStrip", "TabOne", "ExtraTab",
@@ -49725,7 +51550,9 @@ def run_gui(
                              "ImageCombo", "DataCombo", "DBCombo",
                              "CoolBar", "MMControl",
                              "MaskEdBox", "DataRepeater",
-                             "ActiveCombo", "Adodc", "Data")
+                             "ActiveCombo", "Adodc", "Data",
+                             "Animation", "MonthView",
+                             "FlatScrollBar")
             if _plan_fn is not None and kind in _plan_kinds \
                     and cls in _plan_classes:
                 # 同表單 ImageList 真圖（Toolbar 圖示依
@@ -49965,6 +51792,11 @@ def run_gui(
                     if cls == "SSTab" and _per_row > 0:
                         _per = max(1, min(_per_row, _tabs))
                         _rows = (_tabs + _per - 1) // _per
+                        # 第二十輪 B：TabHeight>控件高時以
+                        # extent 裁切（同 plan 路徑）
+                        if h > 0:
+                            _tab_h = min(_tab_h,
+                                         max(1, h // _rows))
                         _content_y = y + _rows * _tab_h
                         preview_canvas.create_rectangle(
                             x, _content_y, x + w, y + h, fill=bg,
@@ -50016,6 +51848,8 @@ def run_gui(
                                     tags=tag + (f"sstab_tab_{_ti}",),
                                     width=max(_tx1 - _tx0 - 8, 10))
                     else:
+                        if h > 0:
+                            _tab_h = min(_tab_h, h)
                         preview_canvas.create_rectangle(
                             x, y + _tab_h, x + w, y + h, fill=bg,
                             outline="#808080", tags=tag)
@@ -50147,6 +51981,17 @@ def run_gui(
                                     and (k.height or 0) > 0
                                     and (k.extra or {}).get("visible")
                                     is not False]
+                    # 第十九輪 B 整合：設計期圖示類構成控件
+                    # （Inet/Timer/MSComm 等 InvisibleAtRuntime）
+                    # 不構成 UC 表面；零尺寸實例（_Extent
+                    # 847 HIMETRIC=480 twips=32px，VH DownLoad
+                    # GT InvisibleAtRuntime=-1）即使含 Inet
+                    # 子控件，設計期仍為圖示框，舊版誤走容器
+                    # 分支畫出 0x0（size fail）。
+                    _uc_surface_kids = [
+                        k for k in _uc_kids
+                        if (k.class_name or "").split(".")[-1]
+                        not in ICON_ONLY_CLASSES]
                     _uc_cap = str(_uc_props.get("caption")
                                   or label or "")
                     _uc_txt = str(_uc_props.get("text")
@@ -50741,10 +52586,12 @@ def run_gui(
                                          max(_w - 8 - _reserve, 1),
                                          6, _p)
 
-                    if w == 0 and h == 0 and not _uc_kids \
+                    if w == 0 and h == 0 \
+                            and not _uc_surface_kids \
                             and not _uc_cap and not _uc_txt:
                         # 零尺寸非視覺 UC：設計期圖示框（同 Timer
-                        # 語意，32px；名稱僅選取時顯示）
+                        # 語意，32px；名稱僅選取時顯示）。構成
+                        # 控件全為圖示類者同此（第十九輪 B）。
                         preview_canvas.create_rectangle(
                             x, y, x + 32, y + 32, fill=bg,
                             outline="#707070", tags=tag)
@@ -50898,6 +52745,27 @@ def run_gui(
                                                 _rk in _parent_props:
                                             _kp[_rk] = \
                                                 _parent_props[_rk]
+                                # 第十九輪 B 整合：VB ambient
+                                # Font 語意——構成控件無明示字體
+                                # 時繼承 UC 實例 Font 屬性（屬性
+                                # 袋 font 物件真值）；舊版只用定義
+                                # root 字級，實例 11.25pt 時子控件
+                                # 文字仍畫 root 9pt（BottoGrid
+                                # font fail x3）。子控件明示
+                                # font/fontname/fontsize* 或
+                                # font_name 者不覆寫。
+                                if not any(_fk in _kp for _fk in
+                                           ("font", "fontname",
+                                            "fontsize",
+                                            "fontsizecaption")) \
+                                        and not _kex.get("font_name") \
+                                        and isinstance(
+                                            _parent_props.get("font")
+                                            if isinstance(
+                                                _parent_props, dict)
+                                            else None, dict):
+                                    _kp["font"] = \
+                                        _parent_props["font"]
                                 _kcap = str(_kp.get("caption")
                                             or _k.caption or "")
                                 _ktxt = str(_kp.get("text")
@@ -51416,6 +53284,7 @@ def run_gui(
         xref_state["data"] = None
         xref_state["rows"] = []
         xref_state["refs"] = []
+        xref_state["dirty"] = True
         analytic_state["data"] = None
         analytic_state["rows"] = {}
         trace_state["result"] = None
@@ -51447,6 +53316,7 @@ def run_gui(
         return xref_state["data"]
 
     def refresh_strings() -> None:
+        xref_state["dirty"] = False
         a = analysis.get("current")
         for item in strings_tree.get_children():
             strings_tree.delete(item)
@@ -51980,7 +53850,8 @@ def run_gui(
         groups = gui_project_groups(a)
         n_proc = len(gui_all_procedures(a))
         root_id = proj_tree.insert("", tk.END, text=a.project_name or "Project1",
-                                   values=("root",), open=True)
+                                   values=("root",), open=True,
+                                   **_tree_image("project"))
         labels = {"Forms": "Forms 表單", "Designers": "Designers 設計器",
                   "UserControls": "UserControls 使用者控件",
                   "PropertyPages": "PropertyPages 屬性頁",
@@ -51988,8 +53859,11 @@ def run_gui(
                   "Procedures": "Procedures 程序"}
         for grp in GUI_PROJECT_GROUPS:
             count = n_proc if grp == "Procedures" else len(groups[grp])
-            gid = proj_tree.insert(root_id, tk.END, text=f"{labels[grp]} ({count})",
-                                   values=("group", grp), open=(grp == "Forms"))
+            gid = proj_tree.insert(
+                root_id, tk.END, text=f"{labels[grp]} ({count})",
+                values=("group", grp), open=(grp == "Forms"),
+                **_tree_image(gui_tree_icon_key_for_group(
+                    grp, is_open=(grp == "Forms"))))
             tree_ids["group"][grp] = gid
             if grp == "Procedures":
                 if count:
@@ -51998,13 +53872,17 @@ def run_gui(
             for kind, item in groups[grp]:
                 if kind == "form":
                     fid = proj_tree.insert(
-                        gid, tk.END, text=item.name, values=("form", item.name))
+                        gid, tk.END, text=item.name,
+                        values=("form", item.name),
+                        **_tree_image(gui_tree_icon_key_for_form(item, grp)))
                     tree_ids["form"][item.name] = fid
                     if item.controls or item.event_handlers:
                         _tree_dummy(fid, "form", item.name)
                 else:
                     oid = proj_tree.insert(
-                        gid, tk.END, text=item.name, values=("object", item.name))
+                        gid, tk.END, text=item.name,
+                        values=("object", item.name),
+                        **_tree_image(gui_tree_icon_key_for_object(item, grp)))
                     tree_ids["object"][item.name] = oid
                     if item.method_names:
                         _tree_dummy(oid, "object", item.name)
@@ -52032,13 +53910,17 @@ def run_gui(
                     break
                 cls = (c.class_name or "").split(".")[-1]
                 proj_tree.insert(item, tk.END, text=f"{c.name}  ({cls})",
-                                 values=("ctrl", name, c.name))
+                                 values=("ctrl", name, c.name),
+                                 **_tree_image(
+                                     gui_tree_icon_key_for_node("ctrl")))
                 shown += 1
             for h in form.event_handlers or []:
                 if shown >= GUI_TREE_CHILD_LIMIT:
                     break
                 proj_tree.insert(item, tk.END, text=f"⚡ {h}",
-                                 values=("event", name, h))
+                                 values=("event", name, h),
+                                 **_tree_image(
+                                     gui_tree_icon_key_for_node("event")))
                 shown += 1
             total = len(form.controls) + len(form.event_handlers or [])
         elif kind == "object":
@@ -52049,7 +53931,9 @@ def run_gui(
                 if shown >= GUI_TREE_CHILD_LIMIT:
                     break
                 proj_tree.insert(item, tk.END, text=mn,
-                                 values=("method", name, mn))
+                                 values=("method", name, mn),
+                                 **_tree_image(
+                                     gui_tree_icon_key_for_node("method")))
                 shown += 1
             total = len(obj.method_names or [])
         else:  # procedures
@@ -52059,18 +53943,36 @@ def run_gui(
                     break
                 proj_tree.insert(item, tk.END,
                                  text=f"{p['object']}.{p['method']}",
-                                 values=("method", p["object"], p["method"]))
+                                 values=("method", p["object"], p["method"]),
+                                 **_tree_image(
+                                     gui_tree_icon_key_for_node("method")))
                 shown += 1
             total = len(procs)
         if total > shown:
             proj_tree.insert(item, tk.END,
                              text=f"（僅顯示前 {shown} / 共 {total}，請用程序搜尋）",
-                             values=("note",))
+                             values=("note",),
+                             **_tree_image(
+                                 gui_tree_icon_key_for_node("note")))
+
+    def _tree_group_folder_icon(item: str, is_open: bool) -> None:
+        vals = proj_tree.item(item, "values")
+        if vals and vals[0] == "group":
+            img = _tree_image(gui_tree_icon_key_for_group(
+                vals[1] if len(vals) > 1 else "", is_open=is_open))
+            if img:
+                proj_tree.item(item, **img)
 
     def on_tree_open(event=None) -> None:
         item = proj_tree.focus()
         if item:
+            _tree_group_folder_icon(item, True)
             populate_tree_children(item)
+
+    def on_tree_close(event=None) -> None:
+        item = proj_tree.focus()
+        if item:
+            _tree_group_folder_icon(item, False)
 
     # ── 程序搜尋 ──
     def do_proc_search() -> None:
@@ -52149,7 +54051,12 @@ def run_gui(
         hex_state["editor"] = HexEditorCore.from_analysis(a)
         rename_state["path"] = default_rename_notes_path(path)
         rename_state["renames"] = load_rename_notes(rename_state["path"])
-        refresh_strings()
+        # 第十六輪 C：字串引用索引改延遲建立（切字串分頁或
+        # 明確搜尋時）。原同步呼叫在 designer 預覽繪製前，
+        # PhotoDemon 等大型專案卡在「建立字串引用索引」數十
+        # 秒、表單預覽不渲染（第十五輪截圖兩次未渲染根因）。
+        xref_state["dirty"] = True
+        strings_info_var.set("字串引用索引尚未建立（切到本分頁時建立）")
         refresh_imports()
         refresh_hex()
         # 依編譯模式啟用/停用檢視（不適用明示，不放假內容）
@@ -52265,6 +54172,8 @@ def run_gui(
             "· 專案樹分組、程序搜尋、字串引用、HEX 編輯（副本另存）\n"
             "· MAP/IDA/HIEW 符號匯出、單檔匯出、改名註記、同步檢視\n"
             "· 輸出 .vbp / .frm / .bas / .cls 原始碼與證據報告\n\n"
+            "專案樹 icon：assets/ 有原版檔時用原版（本地專用），\n"
+            "缺檔退回重繪近似（非原版）；事件/程序圖示為自繪。\n"
             "版面參照 VB Decompiler Lite 的面板分工自行實作；\n"
             "禁止特徵硬套；以 ObjectTable / 屬性袋 / IAT 為主。",
         )
@@ -52474,6 +54383,7 @@ def run_gui(
 
     proj_tree.bind("<<TreeviewSelect>>", on_proj_select)
     proj_tree.bind("<<TreeviewOpen>>", on_tree_open)
+    proj_tree.bind("<<TreeviewClose>>", on_tree_close)
     prop_tree.bind("<Double-1>", on_prop_double_click)
 
     # ── 檔案列按鈕 + 工具列（文字圖示，自繪/文字符號） ──
@@ -52581,6 +54491,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--gui-object", help="GUI 啟動時定位的物件/表單名")
     parser.add_argument("--gui-method", help="GUI 啟動時定位的方法名（需 --gui-object）")
     parser.add_argument("--gui-control", help="GUI 啟動時在設計器選取的控件名（需 --gui-object 表單）")
+    parser.add_argument("--gui-size", metavar="WxH",
+                        help="GUI 視窗大小，如 960x700（小視窗版面驗證）")
     parser.add_argument("--gui-zoom", type=int, choices=[50, 75, 100, 150, 200, 300],
                         help="GUI 設計器預覽縮放百分比")
     parser.add_argument("--gui-tab", choices=["form", "code", "summary", "strings", "imports", "hex", "export", "analytic", "ai", "tracing", "designer"],
@@ -52881,7 +54793,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             initial_tab=args.gui_tab,
             initial_hex_patch=args.gui_hex_patch,
             initial_strings_query=args.gui_strings_query,
-            initial_control=args.gui_control, initial_zoom=args.gui_zoom)
+            initial_control=args.gui_control, initial_zoom=args.gui_zoom,
+            initial_size=args.gui_size)
     return 0
 
 

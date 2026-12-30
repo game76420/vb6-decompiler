@@ -104,7 +104,10 @@ class TestCoordHelpers(unittest.TestCase):
                                            by_key)
         # 子座標表單相對：own 不加 SSTab 偏移
         self.assertEqual(own, (2400, 840, 8895, 1575))
-        self.assertEqual(clip, (120, 120, 9375, 6540))
+        # 第十八輪：裁切鏈排除 SSTab（子座標相對 SSTab 之父、
+        # 標題可位於 SSTab 上方，hwss GT 證實），無其他祖先
+        # 時 clip=None（舊斷言 SSTab 矩形已作廢）
+        self.assertIsNone(clip)
 
     def test_frm_scale_emission_pixel_and_user(self):
         f = vt.VBForm(name="frmAbout", client_width=5730,
