@@ -121,6 +121,9 @@ def _tabstrip_blob(flags, tabs, header44=0):
     struct.pack_into("<i", b, 36, flags)
     struct.pack_into("<i", b, 44, header44)
     struct.pack_into("<i", b, 48, 1000)
+    # 第二十一輪定案：+88 NumTabs（6 實例 GT 全等），
+    # 合成 blob 須寫入真值，否則 tabs 依 +88 為 0
+    struct.pack_into("<i", b, 88, len(tabs))
     for mask, caption, key, tooltip in tabs:
         b += struct.pack("<I", mask)
         b += _len_utf16(caption) + _len_utf16(key)

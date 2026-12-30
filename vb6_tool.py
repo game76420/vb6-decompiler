@@ -3556,32 +3556,23 @@ def structured_control_from_stream(
                                                     extra["align"] = 2
                                                 break
                                 break
-                        if "Slider" in pid:
-                            for j in range(k, scan_end - 3):
-                                if u32(data, j) == 100:
-                                    extra["max"] = 100
-                                    break
-                            for j in range(k, scan_end - 1):
-                                if u16(data, j) == 10 and j > k + 10:
-                                    extra["tick_frequency"] = 10
-                                    break
+                        # 第二十一輪 A：舊 Slider 掃描啟發式
+                        # （掃到 100 即 Max、u16 10 即
+                        # TickFrequency）證實誤報（VH
+                        # Tick 5/50/250 全誤報 10），移除；
+                        # 真值由 _r21_parse_slider blob 欄位
+                        # 解析，無 blob 不臆測。
                         if "TreeView" in pid:
                             for j in range(k + 20, scan_end - 1):
                                 if data[j] == 7 and (j + 1 >= len(data) or data[j + 1] in (0, 1)):
                                     extra["style"] = 7
                                     break
-                        if "ListView" in pid:
-                            # View often as byte after geometry: 0F [view] or bare view 0..4
-                            for j in range(k, min(k + 30, scan_end)):
-                                if data[j] == 0x0F and j + 1 < scan_end and data[j + 1] <= 4:
-                                    extra["view"] = int(data[j + 1])
-                                    break
-                                if data[j] <= 4 and j > k + 8 and data[j - 1] in (0x0C, 0x0E, 0x0F):
-                                    extra["view"] = int(data[j])
-                                    break
-                            if extra.get("view") == 3:
-                                extra["full_row_select"] = True
-                                extra["grid_lines"] = True
+                        # 第二十一輪 A：舊 ListView byte 掃描
+                        # View 證實誤報（View=3 實例多誤報
+                        # 0/1，連帶誤設 GridLines/
+                        # FullRowSelect=True），移除；真值
+                        # 由 _r11_parse_listview_flags +44
+                        # flags 解析（16 實例 GT 對照）。
                         continue
 
             # PictureBox BackColor white: 01 FF FF FF 00
@@ -10862,7 +10853,13 @@ def _r11_parse_tabstrip_v2(b):
     （Othello）與 False（ProficiencyTest）低 2 bit 無差異，
     不在低 2 bit，+44 一乾淨實例為 4、其餘 0 或未初始化
     垃圾 -> HotTracking 候選在 +44 bit2（單例推定明標）。
-    +48 =1000（TabHeight 推定）。上位垃圾值不可靠明標。"""
+    +48 舊推定 TabHeight 為誤：第二十一輪 A pdfcreator
+    GT TabMinWidth=884 與 +48 全等、其餘 5 例 +48=1000
+    為預設值（GT 未明示），定案 TabMinWidth（twips）。
+    +88 NumTabs（6 實例 GT 全等，含 Caption 缺席的
+    TabStrip1 NumTabs=1）。MultiRow bit0 六實例 GT
+    逐一吻合（True 4/False 2，含 flags 上位垃圾一例
+    低位元仍吻合）升解析值。上位垃圾值不可靠明標。"""
     tabs = []
     i = 0
     while i + 8 <= len(b):
@@ -10905,19 +10902,41 @@ def _r11_parse_tabstrip_v2(b):
     if len(b) < 52:
         return None
     _fl = _r11__i32(b, 36) & 0xFFFFFFFF
+    _num_tabs = _r11__i32(b, 88) if len(b) >= 92 else None
+    if _num_tabs is not None and not (0 <= _num_tabs <= 256):
+        _num_tabs = None
+    # 第二十一輪 C（6 實例含 PDFCreator 新增）：bit0
+    # MultiRow 三正三負逐例全等升解析值；+48 為
+    # TabMinWidth（PDFCreator GT 明示 884 逐值全等、
+    # 餘 5 例 1000 為預設），舊 tab_height_candidate
+    # 誤標更正（別名保留相容，繪製不再作頁籤高）。
+    # +40 恆 0（TabFixedWidth 候選）、TabWidthStyle/
+    # TabFixedHeight 唯一 GT 實例（TemplateType
+    # tabFile）dll 無表單 blob、.frx 無 LB chunk，
+    # 無證據不定位；HotTracking +44=4 單正例維持
+    # candidate。
     return {"tab_items": tabs,
             "tab_captions": [t["caption"] for t in tabs],
-            "tabs": len(tabs),
+            "tabs": _num_tabs if _num_tabs is not None
+                    else len(tabs),
+            "num_tabs": _num_tabs,
             "flags_raw": _r11__i32(b, 36),
+            "multi_row": bool(_fl & 1),
             "multirow_candidate": bool(_fl & 1),
             "flags_bit1_candidate": bool(_fl & 2),
             "multirow_hottracking_candidate": _fl & 3,
             "flags_upper_unreliable": bool(_fl >> 2),
+            "header40_raw": _r11__i32(b, 40),
             "header44_raw": _r11__i32(b, 44),
             "hot_tracking_candidate": bool(
                 _r11__i32(b, 44) == 4),
-            "flags_confidence": "bit0=MultiRow 候選（5 實例）；"
-                                "HotTracking +44 單例推定",
+            "flags_confidence": "bit0=MultiRow（6 實例 GT "
+                                "吻合，R21）；HotTracking "
+                                "+44 單例推定；+48="
+                                "TabMinWidth、+88=NumTabs"
+                                "（R21 定案）",
+            "tab_min_width": _r11__i32(b, 48),
+            # 相容別名（舊誤名，繪製不得再作高度使用）
             "tab_height_candidate": _r11__i32(b, 48)}
 
 
@@ -11105,6 +11124,12 @@ def _r11_parse_msflexgrid(b):
         # 設計期預設欄寬 960 twips 為外部單一回報值，
         # 列候選供繪製，證據維持 approx 不升 parsed。
         out["default_col_width_candidate"] = 960
+        # 第二十一輪 C（24 GT 實例＋WinPick4 4 例）：
+        # blob 長 213-222 與 Cols 0-4/Rows 無關，尾段
+        # 為字型區，無欄寬陣列；GT .frm 無 ColWidth
+        # 設計期屬性（mwtwin 於程式碼執行期設定），
+        # 欄寬未持久化定案，維持 candidate 不升值。
+        out["col_width_persisted"] = False
         out["ocx_confidence"] = (
             "表頭欄序與 VB6 持久化屬性序+預設值 15/15 "
             "吻合，變異錨點 6 類落在對應欄位；"
@@ -11225,7 +11250,9 @@ def _r11_parse_adodc(b):
     9 個 [char_len u32][utf16] 字串槽（槽名依 GT 屬性序推定，
     Caption 槽證據：Rincian/Penjualan 末槽=Adodc1/Transaksi；
     LibApps Caption 槽空、連接字串在前兩槽，現行把連接字串
-    誤作 Caption）。Caption 空時設計器顯示控制項名（推定）。"""
+    誤作 Caption）。第二十一輪 A：LibApps GT Caption=""
+    明示，空槽為解析到的空值（caption_slot_present 標記），
+    設計器空白繪製，不再推定顯示控制項名。"""
     if len(b) < 108:
         return None
     keys = ["connect_mode", "cursor_location", "isolation_level",
@@ -11244,6 +11271,7 @@ def _r11_parse_adodc(b):
         slots[name], pos = got
     out["string_slots"] = slots
     out["caption"] = slots.get("caption", "")
+    out["caption_slot_present"] = "caption" in slots
     out["connection_string"] = slots.get("connect") or \
         slots.get("oledb_string", "")
     out["record_source"] = slots.get("record_source", "")
@@ -11315,27 +11343,56 @@ def _r11_parse_listview_flags(b):
     # Arrange 僅 lvwSound），升為解析值（候選別名保留相容）。
     # GridLines/Arrange 仍成對未定案（TemplateType 第二樣本
     # dll 無表單可抽 blob，未能分離 bit3/4/6/16）。
+    # 第二十一輪 C（15 實例：Othello 4＋VH 1＋StealthBot
+    # 10，GT 逐例對帳）：View=bits0-1（3/1/0 三值）、
+    # Arrange=bits2-3（0/1/2 三值，lvwChars=1 僅 bit2、
+    # Arrange=2 三例僅 bit3）、LabelEdit=bit5（13 正
+    # 2 負）、Sorted=bit7/SortOrder=bit6（lvClanList 雙
+    # True 雙位元、lvFriendList Sorted True/SortOrder
+    # 預設 False 僅 bit7 分離）、LabelWrap=bit9、HideSelection=bit10
+    # （Othello False 對 VH/StealthBot True）、
+    # HideColumnHeaders=bit11、FullRowSelect=bit15
+    # （8 正 7 負；第十六輪 bit5 誤標 FullRowSelect、
+    # bit15 誤標 BorderStyle，本輪更正，別名保留相容）、
+    # GridLines=bit16（lvwSound/VH 雙正、餘 13 負，與
+    # Arrange 分離定案）。+36=SortKey（2/2/餘 0）、
+    # +40=OLEDragMode（1×4/餘預設 0）逐例全等。
+    # bit17/18 HotTracking/HoverSelection 兩例仍同向，
+    # 順序未分離維持 candidate；高位垃圾不採信。
     return {"flags_raw": _r11__i32(b, 44),
+            "view": _fl & 3,
             "view_candidate": _fl & 3,
+            "arrange": (_fl >> 2) & 3,
+            "label_edit": (_fl >> 5) & 1,
+            "sorted": bool(_fl >> 7 & 1),
+            "sort_order": bool(_fl >> 6 & 1),
             "label_wrap": bool(_fl >> 9 & 1),
             "label_wrap_candidate": bool(_fl >> 9 & 1),
+            "hide_selection": bool(_fl >> 10 & 1),
             "hide_column_headers": bool(_fl >> 11 & 1),
             "hide_column_headers_candidate": bool(_fl >> 11 & 1),
+            "full_row_select": bool(_fl >> 15 & 1),
+            "grid_lines": bool(_fl >> 16 & 1),
+            "sort_key": _r11__i32(b, 36),
+            "ole_drag_mode": _r11__i32(b, 40),
             "arrange_or_gridlines_candidate_bits":
                 [i for i in (3, 16) if _fl >> i & 1],
-            # 第十六輪 B：bit5 四實例全有（GT FullRowSelect
-            # 全 True）、bit15 全有（BorderStyle/Appearance
-            # 皆 1/預設 1）；無對照變異，列候選不升解析值，
-            # 邊框/捲軸證據維持 approx。
-            "full_row_select_candidate": bool(_fl >> 5 & 1),
+            "full_row_select_candidate": bool(_fl >> 15 & 1),
             "border_appearance_candidate_bit15":
                 bool(_fl >> 15 & 1),
             "hot_tracking_or_hover_candidate_bits":
                 [i for i in (17, 18) if _fl >> i & 1],
-            "flags_confidence": "bit9=LabelWrap/bit11="
-                                "HideColumnHeaders（4 實例 GT "
-                                "吻合）；bit3/4/6/16 GridLines/"
-                                "Arrange、bit17/18 成對未定案"}
+            "flags_confidence": "第二十一輪 C 15 實例定案："
+                                "View bits0-1/Arrange bits2-3/"
+                                "LabelEdit bit5/Sorted bit7/"
+                                "SortOrder bit6/LabelWrap bit9/"
+                                "HideSelection bit10/"
+                                "HideColumnHeaders bit11/"
+                                "FullRowSelect bit15/GridLines "
+                                "bit16；+36 SortKey/+40 "
+                                "OLEDragMode；bit17/18 "
+                                "HotTracking/HoverSelection "
+                                "順序未分離 candidate"}
 
 
 def _r11_parse_treeview_flags(b):
@@ -11754,6 +11811,63 @@ def _r18_parse_flatscrollbar(b):
     return out
 
 
+def _r21_parse_slider(b):
+    """MSComctlLib/ComctlLib.Slider blob（第二十一輪整合裁決）。
+
+    證據：VH 43＋hwss 3（v6，124B）＋vcepack 1（ComctlLib
+    v5，120B）＝47 實例 GT 對帳。槽序：+32 恆 28、+36 恆 0
+    （Orientation 候選，無直式實例不升值）、+40 LargeChange、
+    +44 SmallChange、+48 Min、+52 Max、+56 未初始化垃圾
+    （65536/16711680 等，不採用）、+60/+76 為 Value/SelStart
+    成對（47 例兩槽恆等、GT Value=SelStart 恆等，順序不可
+    分離；採 C 線命名 +60 Value/+76 SelStart，值不受影響，
+    明標未分離）、+64 恆 0（SelLength 候選，無變異不升值）、
+    +68 TickStyle、+72 TickFrequency、v6 +80 TextPosition
+    （VH 4 例 GT=1、餘預設 0，C 線定案）、哨兵 0xABCDEF01
+    在 v6 +84／v5 +80（v5 槽序至 +76 與 v6 相同、無
+    TextPosition 欄；C 線 v5 映射經真 blob 查證錯誤，
+    整合採 A 線版式）。舊 TLV 掃描啟發式（掃到 100 即 Max、
+    u16 10 即 TickFrequency）證實誤報，已移除。
+    """
+    if len(b) < 84:
+        return {}
+    ver = (_r11__u32(b, 28) >> 16) & 0xFFFF
+    if ver not in (5, 6) or _r11__i32(b, 32) != 28:
+        return {}
+    if _r11__u32(b, 84 if ver == 6 else 80) != 0xABCDEF01:
+        return {}
+    out = {"large_change": _r11__i32(b, 40),
+           "small_change": _r11__i32(b, 44),
+           "min": _r11__i32(b, 48), "max": _r11__i32(b, 52),
+           "value": _r11__i32(b, 60),
+           "tick_style": _r11__i32(b, 68),
+           "tick_frequency": _r11__i32(b, 72),
+           "sel_start": _r11__i32(b, 76)}
+    if ver == 6:
+        out["text_position"] = _r11__i32(b, 80)
+    if not (-1000000 <= out["min"] <= out["value"] <= out["max"]
+            <= 1000000 and out["min"] < out["max"]
+            and out["min"] <= out["sel_start"] <= out["max"]
+            and 0 <= out["tick_style"] <= 3
+            and 1 <= out["tick_frequency"] <= 100000
+            and 0 <= out["small_change"] <= 100000
+            and 0 <= out["large_change"] <= 100000):
+        return {}
+    out["orientation_candidate"] = _r11__i32(b, 36)
+    out["sel_length_candidate"] = _r11__i32(b, 64)
+    out["ocx_family"] = "slider_binary"
+    out["ocx_summary"] = (
+        f"Slider Min={out['min']} Max={out['max']} "
+        f"Value={out['value']} "
+        f"TickFrequency={out['tick_frequency']}")
+    out["ocx_confidence"] = (
+        "第二十一輪整合：47 實例 GT 全等；+60/+76 "
+        "Value/SelStart 成對恆等順序未分離（採 C 命名）；"
+        "+36 Orientation/+64 SelLength candidate；"
+        "v6 +80 TextPosition 定案、v5 無此欄")
+    return out
+
+
 def _r19_parse_updown(b):
     """MSComCtl2/ComCtl2.UpDown（第二十輪 C，29 實例：
     hwss×4＋ADC×9＋pcmania picture×2＋pcmania68×4＋
@@ -11797,12 +11911,19 @@ def _r19_parse_updown(b):
            "ocx_summary": f"UpDown Min={mn} Max={mx} "
                           f"Value={val} Increment={inc}"
                           "（Enabled/AutoBuddy/SyncBuddy/"
-                          "Wrap 未持久化）",
+                          "Wrap/Orientation/Alignment "
+                          "未持久化）",
            "ocx_confidence": "Value+60/Min+76/Increment+68/"
                              "Max+72 變異定案（29 實例）；"
                              "Enabled/AutoBuddy/SyncBuddy/"
                              "Wrap 未持久化於 TLV/blob，"
-                             "維持 None；+56/+64 raw 未解"}
+                             "維持 None；第二十一輪 C "
+                             "Tapit Orientation=1/"
+                             "Alignment=0 單例 blob +64 "
+                             "仍 0、+56 高字為樣本恆定"
+                             "垃圾，Orientation/Alignment "
+                             "同未持久化維持 None（橫向"
+                             "僅依幾何繪製 approx）"}
     orig = [_r11__i32(b, o) for o in (32, 36, 40, 44)]
     if any(orig):
         for key, v in zip(("orig_left", "orig_top",
@@ -11813,6 +11934,8 @@ def _r19_parse_updown(b):
         out["buddy_dispid"] = dispid
         out["buddy_property"] = _r11__i32(b, 52)
     return out
+
+
 
 
 def _r11_parse_ocx_blob_v2(progid, blob):
@@ -11856,6 +11979,7 @@ def _r11_parse_ocx_blob_v2(progid, blob):
           "Animation": _r18_parse_animation,
           "MonthView": _r18_parse_monthview,
           "FlatScrollBar": _r18_parse_flatscrollbar,
+          "Slider": _r21_parse_slider,
           "UpDown": _r19_parse_updown}.get(cls)
     if fn:
         got = fn(b)
@@ -12476,7 +12600,8 @@ def parse_ocx_blob(progid, blob):
                              ("DataCombo", "DataList",
                               "MSHFlexGrid", "PictureClip",
                               "Animation", "MonthView",
-                              "FlatScrollBar", "UpDown")):
+                              "FlatScrollBar", "UpDown",
+                              "Slider")):
                 continue
             if v is not None and v != "" and v != []:
                 out[k] = v
@@ -14243,8 +14368,10 @@ def parse_form_property_bag(
                         if len(dwords) > 15 and dwords[15] == 0:
                             extra.setdefault("allow_user_resizing", 0)
                     break
-                # —— FlatScrollBar / Slider Max/Value ——
-                if ("scrollbar" in pid_l or "slider" in pid_l) and len(dwords) >= 4:
+                # —— FlatScrollBar Max/Value ——
+                # 第二十一輪 A：Slider 移出此掃描（誤報
+                # Max=29 等），真值走 _r21_parse_slider。
+                if "scrollbar" in pid_l and len(dwords) >= 4:
                     for i in range(2, len(dwords) - 1):
                         if not all(d <= 1 for d in dwords[max(0, i - 2):i]):
                             continue
@@ -18654,18 +18781,81 @@ def generate_frm_source(
                 al = int(ex["align"])
                 al_n = {0: "None", 1: "Align Top", 2: "Align Bottom", 3: "Align Left", 4: "Align Right"}.get(al, str(al))
                 lines.append(f"{ind2}Align           =   {al}  '{al_n}")
-            if "max" in ex and "Slider" in cls:
-                lines.append(f"{ind2}Max             =   {int(ex['max'])}")
-            if "tick_frequency" in ex:
+            if "Slider" in cls:
+                # 第二十一輪 A：blob 真值輸出，非預設才寫
+                # （Min0/Max10/Value0/Small1/Large5/
+                # TickStyle0/TickFrequency1 為 VB 預設，
+                # GT .frm 省略；SelStart 與 Value 同值
+                # 時 GT 明示，照寫非零者）
+                for _k, _pn, _def in (
+                        ("large_change", "LargeChange", 5),
+                        ("small_change", "SmallChange", 1),
+                        ("min", "Min", 0), ("max", "Max", 10),
+                        ("sel_start", "SelStart", 0),
+                        ("tick_style", "TickStyle", 0),
+                        ("text_position", "TextPosition", 0),
+                        ("tick_frequency", "TickFrequency", 1),
+                        ("value", "Value", 0)):
+                    if _k in ex and int(ex[_k]) != _def:
+                        lines.append(
+                            f"{ind2}{_pn:<16}=   {int(ex[_k])}")
+            elif "tick_frequency" in ex:
                 lines.append(f"{ind2}TickFrequency   =   {int(ex['tick_frequency'])}")
             if "style" in ex and "TreeView" in cls:
                 lines.append(f"{ind2}Style           =   {int(ex['style'])}")
-            if "view" in ex:
+            if "ListView" in cls:
+                # 第二十一輪 A：flags 解析真值，非預設才寫
+                if int(ex.get("view") or 0) != 0:
+                    lines.append(f"{ind2}View            =   {int(ex['view'])}")
+                if int(ex.get("arrange") or 0) != 0:
+                    lines.append(f"{ind2}Arrange         =   {int(ex['arrange'])}")
+                # LabelWrap/HideSelection 預設 True，
+                # False 必須寫出；其餘預設 False 只寫 True
+                for _k, _pn in (("label_wrap", "LabelWrap"),
+                                ("hide_selection",
+                                 "HideSelection")):
+                    if _k in ex:
+                        _v = -1 if ex[_k] else 0
+                        _s = "True" if ex[_k] else "False"
+                        lines.append(
+                            f"{ind2}{_pn:<16}=   {_v}  '{_s}")
+                for _k, _pn in (("hide_column_headers",
+                                 "HideColumnHeaders"),
+                                ("grid_lines", "GridLines")):
+                    if ex.get(_k):
+                        lines.append(
+                            f"{ind2}{_pn:<16}=   -1  'True")
+            elif "view" in ex:
                 lines.append(f"{ind2}View            =   {int(ex['view'])}")
             if ex.get("full_row_select"):
                 lines.append(f"{ind2}FullRowSelect   =   -1  'True")
             if ex.get("grid_lines"):
                 lines.append(f"{ind2}GridLines       =   -1  'True")
+            if "ListView" in cls:
+                # 第二十一輪 C 獨有欄（A 段已輸出 View/
+                # Arrange/LabelWrap/HideSelection/
+                # HideColumnHeaders/GridLines，去重）
+                for _k, _n, _d in (
+                        ("label_edit", "LabelEdit", 0),
+                        ("sort_key", "SortKey", 0),
+                        ("ole_drag_mode", "OLEDragMode", 0)):
+                    if _k in ex and ex[_k] != _d:
+                        lines.append(
+                            f"{ind2}{_n:<16}=   {int(ex[_k])}")
+                for _k, _n in (("sorted", "Sorted"),
+                               ("sort_order", "SortOrder")):
+                    if ex.get(_k):
+                        lines.append(
+                            f"{ind2}{_n:<16}=   -1  'True")
+            if "TabStrip" in cls:
+                if ex.get("multi_row"):
+                    lines.append(
+                        f"{ind2}MultiRow        =   -1  'True")
+                if "tab_min_width" in ex and \
+                        ex["tab_min_width"] != 1000:
+                    lines.append(
+                        f"{ind2}TabMinWidth     =   "
+                        f"{int(ex['tab_min_width'])}")
         # Nested children (Frame / PictureBox，陣列容器以 Index 區分)
         kids = by_parent.get((c.name, c.index), []) \
             or by_parent.get((c.name, -1), [])
@@ -47237,10 +47427,23 @@ def vb_locale_default_font_evidence(forms, language_id):
     長度）；(2) 高度路徑：ambient AutoSize 控件 >=2、
     高全等 180 者 >=2 且比例 >=80% 即 proven——寬度
     模型對 CJK 字體 ASCII 比例寬系統性高估（0.5em
-    假設），寬不全等不推翻高度證據。ambient ComboBox
-    高（行高+120：CJK 300／MS 315）只作佐證計數，
-    不作門檻。自身/祖先/表單有明示字體者一律排除，
-    與既有 ambient 定義相同。
+    假設），寬不全等不推翻高度證據。自身/祖先/表單
+    有明示字體者一律排除，與既有 ambient 定義相同。
+
+    第二十一輪 A 補 ComboBox 高度路徑（R21-M1）：
+    Style 0/2 ComboBox 高由字體行高決定、IDE 不可
+    自由調整（Style 1 Simple Combo 高為清單高、作者
+    可調，排除）；ambient 高=行高+120（CJK 9pt
+    300／MS 8.25 315）。GT 語料 ambient ComboBox
+    高 315 者 78 筆、高 300 者僅表單明示 CJK 字體
+    （Othello）與表單明示 MS 粗體（Editor）等已排除
+    型，無 ambient 反例。WinPick4 ambient Style2
+    ComboBox 18 筆高全 300、AutoSize Label 高全等
+    2/4（另 2 筆寬 360=2 全形字全等、高 255 異常
+    不推翻）。門檻較 Label 高度路徑更嚴：ambient
+    Style0/2 ComboBox >=4、高全等 300 >=4 且比例
+    >=80%、高 315（MS）者 0 筆，才 proven
+    （path="combo_height"）。
 
     第二十輪 A 線補明示高度交叉路徑（R20-M1）：第十八輪
     量測 R18-M2 路徑 (a) 以「明示 locale 9pt >=2＋
@@ -47263,7 +47466,8 @@ def vb_locale_default_font_evidence(forms, language_id):
     height_exact/combo_controls/combo_height_exact/
     explicit_locale9/explicit_autosize/
     explicit_autosize_height_exact/
-    path（"width"/"height"/"explicit_height"/None）。"""
+    path（"width"/"height"/"explicit_height"/
+    "combo_height"/None）。"""
     fam = {0x404: "新細明體", 0x804: "宋体"}.get(
         int(language_id or 0))
     _aliases = {"新細明體": ("新細明體", "PMingLiU"),
@@ -47272,7 +47476,7 @@ def vb_locale_default_font_evidence(forms, language_id):
            "evidence_controls": 0, "exact": 0,
            "discriminating_exact": 0, "explicit_family": 0,
            "height_exact": 0, "combo_controls": 0,
-           "combo_height_exact": 0,
+           "combo_height_exact": 0, "combo_height_ms": 0,
            "explicit_locale9": 0, "explicit_autosize": 0,
            "explicit_autosize_height_exact": 0, "path": None}
     _lh_cjk = int(vb_font_metrics(fam, 9.0)["line_height_twips"])
@@ -47310,12 +47514,33 @@ def vb_locale_default_font_evidence(forms, language_id):
                     if int(c.height or 0) == _lh_cjk:
                         out["explicit_autosize_height_exact"] += 1
             if cls == "ComboBox" and not ex.get("font_name") \
-                    and not getattr(form, "font_name", None):
-                # R19-M1 佐證：ComboBox 高=行高+120 twips
-                # （GT：MS 8.25->315、CJK 9->300），只計數
-                out["combo_controls"] += 1
-                if int(c.height or 0) == _lh_cjk + 120:
-                    out["combo_height_exact"] += 1
+                    and not getattr(form, "font_name", None) \
+                    and int(ex.get("style") or 0) in (0, 2):
+                # R21-M1：Style0/2 ComboBox 高=行高+120
+                # twips（GT：MS 8.25->315、CJK 9->300）；
+                # 祖先明示字體者排除（ambient 定義）
+                _inh = False
+                _cur, _seen = c, set()
+                while getattr(_cur, "parent", None) and \
+                        id(_cur) not in _seen:
+                    _seen.add(id(_cur))
+                    _pidx = (getattr(_cur, "extra", None)
+                             or {}).get("parent_index", -1)
+                    _par = by_key.get((_cur.parent, _pidx)) \
+                        or by_name.get(_cur.parent)
+                    if _par is None or _par is _cur:
+                        break
+                    if (getattr(_par, "extra", None)
+                            or {}).get("font_name"):
+                        _inh = True
+                        break
+                    _cur = _par
+                if not _inh:
+                    out["combo_controls"] += 1
+                    if int(c.height or 0) == _lh_cjk + 120:
+                        out["combo_height_exact"] += 1
+                    if int(c.height or 0) == _lh_ms + 120:
+                        out["combo_height_ms"] += 1
                 continue
             if cls != "Label" or not ex.get("auto_size") or \
                     ex.get("word_wrap"):
@@ -47376,6 +47601,13 @@ def vb_locale_default_font_evidence(forms, language_id):
         # AutoSize 高全等 180 >=2（比例 >=80%）；寬不
         # 全等為 ASCII 比例寬模型誤差，不推翻高度證據
         out["proven"], out["path"] = True, "explicit_height"
+    elif out["combo_controls"] >= 4 \
+            and out["combo_height_exact"] >= 4 \
+            and out["combo_height_exact"] \
+            >= 0.8 * out["combo_controls"] \
+            and out["combo_height_ms"] == 0:
+        # R21-M1 ComboBox 高度路徑（見 docstring）
+        out["proven"], out["path"] = True, "combo_height"
     return out
 
 
@@ -47744,6 +47976,13 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
         hide_hdr = bool(extra.get(
             "hide_column_headers",
             extra.get("hide_column_headers_candidate")))
+        # 第二十一輪 A：View 解析真值（bits0-1，15 GT
+        # 實例）；僅 Report（3）有欄位表頭，Icon/Small
+        # Icon/List 設計期為空白圖示區不畫表頭。無解析
+        # 值維持舊慣例畫表頭。
+        _lv_view = extra.get("view", extra.get("view_candidate"))
+        if _lv_view is not None and int(_lv_view) != 3:
+            hide_hdr = True
         hdr_h = 0.0 if hide_hdr else min(h - 4, lh + 5)
         sb_w = 16.0 if w > 60 else 0.0
         body_x, body_w = x + 2, w - 4 - sb_w
@@ -47760,20 +47999,32 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
             cx = body_x
             if cols:
                 for c in cols:
-                    cw = max(16.0, (c.get("width") or 0) / _him)  # HIMETRIC
-                    cw = min(cw, x + body_w + 2 - cx) \
+                    # 第二十一輪 A：欄寬照真值（HIMETRIC），
+                    # Width=0 為隱藏欄（StealthBot GT），
+                    # 舊 max(16px) 把隱藏/窄欄畫寬。
+                    cw_true = (c.get("width") or 0) / _him
+                    cw = min(cw_true, x + body_w + 2 - cx) \
                         if cx < x + body_w + 2 else 0
-                    if cw <= 0:
-                        break
-                    _ocx_raised(plan, cx, y + 2, cw, hdr_h,
-                                _OCX_FACE, "header_cell", "parsed")
-                    _ocx_text(plan, cx + 4, y + 2 + hdr_h / 2,
-                              str(c.get("text") or c.get("key") or ""),
-                              "header_text", "parsed", fg, font,
-                              max_w=cw - 8)
-                    cx += cw
-                total_w = sum(max(16.0, (c.get("width") or 0)
-                                  / _him) for c in cols)
+                    if cw > 0:
+                        _ocx_raised(plan, cx, y + 2, cw, hdr_h,
+                                    _OCX_FACE, "header_cell",
+                                    "parsed")
+                        # 表頭文字為 Text 真值（Key 不顯示，
+                        # lvwSound GT Text 缺席為空表頭）；
+                        # Alignment 0左/1右/2中
+                        _al = c.get("alignment_raw") or 0
+                        _tx, _anch = (cx + cw - 4, "e") \
+                            if _al == 1 else \
+                            (cx + cw / 2, "center") \
+                            if _al == 2 else (cx + 4, "w")
+                        _ocx_text(plan, _tx, y + 2 + hdr_h / 2,
+                                  str(c.get("text") or ""),
+                                  "header_text", "parsed", fg,
+                                  font, anchor=_anch,
+                                  max_w=max(cw - 8, 0))
+                    cx += cw_true
+                total_w = sum((c.get("width") or 0) / _him
+                              for c in cols)
             else:
                 total_w = body_w
             if cx < x + w - 2 - sb_w:
@@ -47781,25 +48032,32 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
                             hdr_h, _OCX_FACE, "header_cell",
                             "default")
         else:
-            total_w = sum(max(16.0, (c.get("width") or 0) / _him)
+            total_w = sum((c.get("width") or 0) / _him
                           for c in cols) or body_w
-        # 格線：GridLines 位元未定案（bit3/16 成對），有候選
-        # 才畫、證據 approx；欄分隔線依欄寬真值 parsed。
+        # 格線：第二十一輪 C GridLines=bit16 定案，解析值
+        # True 才畫（證據 parsed）；僅舊 candidate bits
+        # （合成/舊 extra）時維持 approx。Arrange=2 不再
+        # 誤畫格線。
         top = y + 2 + hdr_h
         row_h = lh + 3
-        if extra.get("arrange_or_gridlines_candidate_bits"):
+        _gl = extra.get("grid_lines")
+        _gl_ev = "parsed" if _gl is not None else "approx"
+        if _gl is None:
+            _gl = bool(extra.get(
+                "arrange_or_gridlines_candidate_bits"))
+        if _gl and (_lv_view is None or int(_lv_view) == 3):
             cx = body_x
             for c in cols:
-                cx += max(16.0, (c.get("width") or 0) / _him)
+                cx += (c.get("width") or 0) / _him
                 if cx < x + w - 2 - sb_w:
                     plan.append(_ocx_prim(
                         "line", (cx, top, cx, y + h - 2),
-                        "gridline_v", "approx", fill=_OCX_GRID))
+                        "gridline_v", _gl_ev, fill=_OCX_GRID))
             ry = top + row_h
             while ry < y + h - 2:
                 plan.append(_ocx_prim(
                     "line", (x + 2, ry, x + w - 2 - sb_w, ry),
-                    "gridline_h", "approx", fill=_OCX_GRID))
+                    "gridline_h", _gl_ev, fill=_OCX_GRID))
                 ry += row_h
         if sb_w:
             _ocx_scrollbar(plan, x + w - 2 - sb_w, y + 2, sb_w,
@@ -48076,9 +48334,16 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
             curr = int(curr or 0)
         except Exception:
             curr = 0
-        tab_h = max(12.0, (extra.get("tab_height") or
-                           extra.get("tab_height_candidate") or
-                           240) / twip)
+        # 第二十一輪 A：TabStrip tab_height_candidate 實為
+        # TabMinWidth（誤名相容別名），不得作高度；TabStrip
+        # 頁籤高依字體行高+內距。SSTab TabHeight 照舊。
+        if cls == "TabStrip":
+            tab_h = max(12.0, lh + 6)
+        else:
+            tab_h = max(12.0, (extra.get("tab_height") or
+                               extra.get(
+                                   "tab_height_candidate") or
+                               240) / twip)
         per_row = int(extra.get("tabs_per_row") or
                       extra.get("tabs_per_row_raw") or 0)
         if cls == "SSTab" and per_row > 0:
@@ -48117,35 +48382,62 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
                           "tab_text", "parsed", fg, font,
                           anchor="center", max_w=tx1 - tx0 - 8)
             return plan
-        # TabStrip/TabOne：頁籤寬依文字度量（舊版 len*8+14）
+        # TabStrip/TabOne：頁籤寬依文字度量；TabStrip
+        # 另受 TabMinWidth 下限（R21 解析真值，twips）
+        # 與 MultiRow 換列約束。
         if h > 0:
             tab_h = min(tab_h, h)  # 第二十輪 B：extent 裁切
-        _ocx_raised(plan, x, y + tab_h, w, h - tab_h, face_bg,
-                    "tab_page", "default")
-        tx = x
+        _min_w = (extra.get("tab_min_width") or 0) / twip \
+            if cls == "TabStrip" else 0
+        _widths = []
         for ti in range(tabs):
             cap = str(caps[ti]) if ti < len(caps) else ""
             tw = vb_text_width_px(cap, font[0], font[1],
                                   font[2] if len(font) > 2 else False)
-            twid = max(36.0, tw + 16)
-            if tx >= x + w:
-                break
-            twid = min(twid, x + w - tx)
-            sel = ti == curr
-            th = tab_h if sel else tab_h - 2
-            ty = y + (tab_h - th)
-            plan.append(_ocx_prim(
-                "polygon",
-                (tx, ty + th, tx + 3, ty, tx + twid - 3, ty,
-                 tx + twid, ty + th),
-                "tab_selected" if sel else "tab",
-                "approx" if cls == "TabStrip" else "default",
-                fill=face_bg if sel else "#c8c4bc",
-                outline=_OCX_SHADOW))
-            _ocx_text(plan, tx + twid / 2, ty + th / 2, cap,
-                      "tab_text", "parsed", fg, font,
-                      anchor="center", max_w=twid - 8)
-            tx += twid + 1
+            _widths.append(max(36.0, _min_w, tw + 16))
+        _multi = bool(extra.get("multi_row",
+                                extra.get("multirow_candidate"))) \
+            if cls == "TabStrip" else False
+        # 先排版決定列數，內容區在頁籤列下方
+        _rows = [[]]
+        _rx = 0.0
+        for ti, twid in enumerate(_widths):
+            if _multi and _rx > 0 and _rx + twid > w:
+                _rows.append([])
+                _rx = 0.0
+            _rows[-1].append(ti)
+            _rx += twid + 1
+        _nrows = len(_rows)
+        if h > 0:
+            tab_h = min(tab_h, h / _nrows)
+        _ocx_raised(plan, x, y + _nrows * tab_h, w,
+                    h - _nrows * tab_h, face_bg,
+                    "tab_page", "default")
+        for _ri, _row in enumerate(_rows):
+            tx = x
+            for ti in _row:
+                cap = str(caps[ti]) if ti < len(caps) else ""
+                twid = _widths[ti]
+                if tx >= x + w:
+                    break
+                twid = min(twid, x + w - tx)
+                sel = ti == curr
+                th = tab_h if sel else tab_h - 2
+                ty = y + _ri * tab_h + (tab_h - th)
+                plan.append(_ocx_prim(
+                    "polygon",
+                    (tx, ty + th, tx + 3, ty, tx + twid - 3, ty,
+                     tx + twid, ty + th),
+                    "tab_selected" if sel else "tab",
+                    "parsed" if cls == "TabStrip"
+                    and "tab_min_width" in extra else
+                    "approx" if cls == "TabStrip" else "default",
+                    fill=face_bg if sel else "#c8c4bc",
+                    outline=_OCX_SHADOW))
+                _ocx_text(plan, tx + twid / 2, ty + th / 2, cap,
+                          "tab_text", "parsed", fg, font,
+                          anchor="center", max_w=twid - 8)
+                tx += twid + 1
         return plan
 
     if cls in ("MSFlexGrid", "MSHFlexGrid", "DataGrid", "DBGrid"):
@@ -48406,16 +48698,26 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
                 "rect", (x + 8, ty - 2, x + w - 8, ty + 2),
                 "track", "default", fill=_OCX_SHADOW,
                 outline=_OCX_DKSHADOW))
-            if tick_freq:
+            # 第二十一輪 A：TickStyle 解析真值決定刻度
+            # 位置（0=下/1=上/2=雙側/3=無，VH GT
+            # TickStyle=3 實例舊版誤畫刻度）；無解析值
+            # 維持舊慣例下刻度。
+            tick_style = extra.get("tick_style")
+            if tick_freq and tick_style != 3:
                 try:
                     n_ticks = int((mx - mn) / float(tick_freq))
                 except Exception:
                     n_ticks = 0
                 for i in range(min(n_ticks, 50) + 1):
                     tx = x + 8 + (w - 16) * i / max(n_ticks, 1)
-                    plan.append(_ocx_prim(
-                        "line", (tx, ty + 5, tx, ty + 9), "tick",
-                        "parsed", fill=_OCX_DKSHADOW))
+                    if tick_style in (1, 2):
+                        plan.append(_ocx_prim(
+                            "line", (tx, ty - 9, tx, ty - 5),
+                            "tick", "parsed", fill=_OCX_DKSHADOW))
+                    if tick_style != 1:
+                        plan.append(_ocx_prim(
+                            "line", (tx, ty + 5, tx, ty + 9),
+                            "tick", "parsed", fill=_OCX_DKSHADOW))
             tx = x + 8 + (w - 16) * frac
             plan.append(_ocx_prim(
                 "polygon",
@@ -48462,13 +48764,35 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
         # 來自 TLV tag6 推定路徑；第十九輪 C 證實 15 實例
         # Enabled 未持久化於 TLV/blob，未解出時不灰化、
         # 不臆測。Value/Min/Max/Increment 已解析但不影響
-        # spin 外觀；Orientation 無橫向實例，維持直式。）
+        # spin 外觀；第二十一輪 C Tapit Orientation=1
+        # 橫向實例幾何 1200x300，Orientation 未持久化，
+        # 寬>=2*高時依幾何畫左右箭頭，證據 approx。）
         _ud_dis = extra.get("enabled") is False
         _ud_face = _OCX_FACE_LIGHT if _ud_dis else face_bg
         _ud_glyph = _OCX_SHADOW if _ud_dis else "#000000"
         plan.append(_ocx_prim("rect", (x, y, x + w, y + h), "client",
                               "default", fill=_ud_face,
                               outline=_OCX_SHADOW))
+        if w >= 2 * h:
+            half_w = w / 2
+            _ocx_raised(plan, x + 1, y + 1, half_w - 1, h - 2,
+                        _ud_face, "spin_left", "approx")
+            _ocx_raised(plan, x + half_w, y + 1, half_w - 1,
+                        h - 2, _ud_face, "spin_right", "approx")
+            cy = y + h / 2
+            plan.append(_ocx_prim(
+                "polygon", (x + half_w / 2 + 2, cy - 3,
+                            x + half_w / 2 + 2, cy + 3,
+                            x + half_w / 2 - 2, cy),
+                "spin_glyph", "approx", fill=_ud_glyph,
+                outline=""))
+            cx2 = x + half_w + half_w / 2
+            plan.append(_ocx_prim(
+                "polygon", (cx2 - 2, cy - 3, cx2 - 2, cy + 3,
+                            cx2 + 2, cy),
+                "spin_glyph", "approx", fill=_ud_glyph,
+                outline=""))
+            return plan
         half = h / 2
         _ocx_raised(plan, x + 1, y + 1, w - 2, half - 1, _ud_face,
                     "spin_up", "default")
@@ -48580,15 +48904,22 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
         plan.append(_ocx_prim("rect", (x, y, x + w, y + h), "client",
                               "default", fill=face_bg,
                               outline=_OCX_SHADOW))
-        cap = str(extra.get("caption") or caption or "")
+        # R21：Adodc Caption 空槽已解析（GT Caption=""）
+        # 時空白繪製，不回退控制項名/caption 參數。
+        if cls == "Adodc" and extra.get("caption_slot_present") \
+                and not extra.get("caption"):
+            cap = ""
+        else:
+            cap = str(extra.get("caption") or caption or "")
         nav_w = min(18.0, max(10.0, w / 8))
         # 第二十輪 A：caption 先畫、導覽鈕後畫覆蓋兩端
         # （原版長 Caption 居中、兩端被導覽鈕遮住；舊版
         # caption 後畫溢出覆蓋導覽鈕）。文字全文保留，
         # 不硬裁切前綴（量測 caption 全文 correct 不變）。
         _ocx_text(plan, x + w / 2, y + h / 2, cap, "caption",
-                  "parsed" if cap else "approx", fg, font,
-                  anchor="center", max_w=None)
+                  "parsed" if cap or extra.get(
+                      "caption_slot_present") else "approx",
+                  fg, font, anchor="center", max_w=None)
         for i, glyph in enumerate(("|◀", "◀", "▶", "▶|")):
             bx = x + 2 + i * nav_w if i < 2 else \
                 x + w - 2 - (4 - i) * nav_w
@@ -48781,6 +49112,30 @@ def ocx_internal_draw_plan(cls, extra, x, y, w, h, caption="",
     return []
 
 
+def menu_context_roots(controls):
+    """第二十一輪 A 線：不可見右鍵選單根判定（純函式）。
+
+    根的證據有兩種：鏈式解碼給出 menu_depth=0，或未鏈式
+    解碼時 parent 為空（第二十輪 B 頂層判定同理：parent
+    空即頂層）。舊 GUI 只認 menu_depth=0，StealthBot
+    frmChat 選單未鏈式解碼（menu_depth 全缺席、parent
+    鏈完整）時不可見根無 ctx chips 入口，42 筆子項
+    menu_popup approx。depth 明示 >0 者不作根（即使
+    parent 缺席，鏈式證據優先）；visible 非 False 者
+    走選單列、不重複作 ctx 根。"""
+    roots = []
+    for c in controls or []:
+        ex = getattr(c, "extra", None) or {}
+        if ex.get("visible") is not False:
+            continue
+        depth = ex.get("menu_depth")
+        parent = (getattr(c, "parent", None) or "") \
+            or ex.get("parent") or ""
+        if depth == 0 or (depth is None and not parent):
+            roots.append(c)
+    return roots
+
+
 def ocx_ceiling_instance_state(cls, extra, caption="",
                                width_twips=None):
     """第二十輪 A 線：ceiling 類逐實例依值驗證原型。
@@ -48794,16 +49149,17 @@ def ocx_ceiling_instance_state(cls, extra, caption="",
     （證據與逐類盤點見 reports/round20_a_diag.md）。
 
     逐類條件：
-    - Adodc：Caption 已解析（extra.caption 非空）；導覽
+    - Adodc：Caption 已解析（含空槽標記，R21）；導覽
       鈕為固定 glyph，caption 依值居中硬裁切。
     - DataGrid：grid_columns 非空、筆數與 column_count
       全等（有該鍵時）、欄寬全 >0、至少一欄 Caption。
     - ProgressBar：min/max 已解析；Value 缺席為 VB 預設
       （0，低於 Min 時空條），Scrolling 不影響空條。
     - Slider：min/max/value 三者皆已解析才 correct。
-      MSComctlLib Slider 解析不可靠（VH GT Value=50 而
-      解析缺席、TickFrequency 誤報 10），缺任一維持
-      approx；CCR Slider 三值全解析者（Sovereign）轉。
+      第二十一輪 A blob 欄位解析定案（47 實例 GT 全等，
+      _r21_parse_slider），MSComctlLib/ComctlLib 實例
+      三值齊全轉正；缺任一（無 blob/命名袋不全）維持
+      approx。
     - SSTab：tab_captions 非空、tabs 與 captions 筆數
       全等、tabs_per_row>=1、curr_tab 已解析、style=0
       （style=1 PropertyPage 頁籤形狀未繪、維持 approx；
@@ -48818,9 +49174,13 @@ def ocx_ceiling_instance_state(cls, extra, caption="",
     - TreeView：indentation/style 已解析且無設計期
       nodes（節點為執行期資料，設計期真外觀為空白
       凹陷框）。
-    - 其餘 ceiling 類維持 approx：TabStrip（頁籤寬
-      度量推定、tab_height 僅 candidate）、ListView
-      （View/GridLines 僅 candidate、捲軸慣例）、
+    - ListView：View=3（Report）且 lv_columns 完整、
+      HideColumnHeaders/GridLines 已解析（R21 flags
+      定案）才 correct；View!=3/無欄位維持 approx。
+    - TabStrip：NumTabs 與 Caption 筆數全等（或單一
+      空頁籤）、TabMinWidth/MultiRow 已解析（R21 定案）
+      才 correct。
+    - 其餘 ceiling 類維持 approx：
       MSFlexGrid（欄寬未解析、僅 default candidate）、
       ImageCombo（Text 未解碼，缺席不等於預設空值）。
     """
@@ -48828,9 +49188,10 @@ def ocx_ceiling_instance_state(cls, extra, caption="",
     ex = extra or {}
     if cls == "Adodc":
         cap = str(ex.get("caption") or caption or "")
-        if cap:
+        if cap or ex.get("caption_slot_present"):
             return ("correct",
-                    "Adodc Caption 解析值依值繪製（R20）")
+                    "Adodc Caption 解析值（含空槽，R21）"
+                    "依值繪製")
         return ("approx", "Adodc Caption 未解析")
     if cls == "DataGrid":
         cols = ex.get("grid_columns") or []
@@ -48842,6 +49203,16 @@ def ocx_ceiling_instance_state(cls, extra, caption="",
                         for c in cols if isinstance(c, dict)):
             return ("correct",
                     "DataGrid 欄位 Caption/欄寬解析值依值繪製（R20）")
+        # 第二十一輪 A：Caption/DataField 全空欄位（5 GT
+        # 實例 abhoym3/MobileShop/Coba 逐一驗證）：字串
+        # 掃描無 Caption/DataField 配對、ColumnCount 與
+        # Split 欄寬筆數全等且全 >0，空白表頭依值繪製。
+        widths = ex.get("column_widths") or []
+        if not cols and n and int(n) == len(widths) \
+                and all((w or 0) > 0 for w in widths):
+            return ("correct",
+                    "DataGrid 空 Caption 欄位/欄寬解析值"
+                    "依值繪製（R21）")
         return ("approx", "DataGrid 欄位未完整解析")
     if cls == "ProgressBar":
         if "min" in ex and "max" in ex:
@@ -48853,8 +49224,45 @@ def ocx_ceiling_instance_state(cls, extra, caption="",
             return ("correct",
                     "Slider Min/Max/Value 解析值依值繪製（R20）")
         return ("approx",
-                "Slider Min/Max/Value 未完整解析（MSComctlLib "
-                "解析不可靠，thumb 位置推定）")
+                "Slider Min/Max/Value 未完整解析"
+                "（thumb 位置推定）")
+    if cls == "ListView":
+        # 第二十一輪 A：View/Arrange/GridLines/HideSelection
+        # flags 定案（15 GT 實例）；Report（View=3）且
+        # 欄位完整（筆數與 num_columns 全等、欄寬全
+        # >=0 含 Width=0 隱藏欄）、HideColumnHeaders/
+        # GridLines 已解析者，實質內容（表頭文字/欄寬/
+        # 格線/隱藏表頭）依值繪製。View!=3 圖示區版面
+        # 與無欄位者維持 approx。
+        cols = ex.get("lv_columns") or []
+        n = ex.get("num_columns")
+        if int(ex.get("view", -1)) == 3 and cols \
+                and (n is None or int(n) == len(cols)) \
+                and all(isinstance(c, dict)
+                        and (c.get("width") or 0) >= 0
+                        for c in cols) \
+                and "hide_column_headers" in ex \
+                and "grid_lines" in ex:
+            return ("correct",
+                    "ListView Report 欄位/欄寬/GridLines/"
+                    "HideColumnHeaders 解析值依值繪製（R21）")
+        return ("approx",
+                "ListView 非 Report 或欄位/flags 未完整解析")
+    if cls == "TabStrip":
+        # 第二十一輪 A：NumTabs/TabMinWidth/MultiRow 定案
+        # （6 GT 實例）；頁籤 Caption 筆數與 NumTabs 全等
+        # （或 NumTabs=1 且 Caption 缺席為空頁籤）者，
+        # 實質內容依值繪製，頁籤高/文字度量為主題近似。
+        caps = ex.get("tab_captions") or []
+        n = ex.get("num_tabs")
+        if n is not None and "tab_min_width" in ex \
+                and "multi_row" in ex \
+                and (int(n) == len(caps)
+                     or (int(n) == 1 and not caps)):
+            return ("correct",
+                    "TabStrip 頁籤 Caption/NumTabs/"
+                    "TabMinWidth/MultiRow 解析值依值繪製（R21）")
+        return ("approx", "TabStrip 頁籤資料未完整解析")
     if cls == "SSTab":
         caps = ex.get("tab_captions") or []
         if caps and int(ex.get("tabs") or 0) == len(caps) \
@@ -50801,7 +51209,16 @@ def run_gui(
             preview_canvas._menu_expanded = None  # type: ignore[attr-defined]
 
         def _draw_menu_popup(mctrl, x0, y0=None):
-            """在選單列下方（或 ctx chip 下方）畫子選單面板。"""
+            """在選單列下方（或 ctx chip 下方）畫子選單面板。
+
+            第二十一輪整合修正：未鏈式解碼時 _children_of
+            僅以 parent 名稱配對，同名選單使子樹重複展開
+            呈指數爆炸（StealthBot ctx 根點擊量化逾時
+            實證，faulthandler 堆疊在 _draw_submenu 遞迴）。
+            同一 popup 樹內每控件只展開一次（標籤照畫、
+            不重複展開子選單），真樹狀選單不受影響。
+            """
+            _seen = {id(mctrl)}
             _py0 = 8 + title_h + menu_h if y0 is None else y0
             preview_canvas.delete("menu_popup")
             kids = _children_of(mctrl)
@@ -50870,7 +51287,8 @@ def run_gui(
                             x0 + max_w - 8, y + row_h // 2, anchor=tk.E,
                             text=str(_sc), fill=_fg, font=_font_sm,
                             tags=("menu_popup",))
-                    if _children_of(k):
+                    if _children_of(k) and id(k) not in _seen:
+                        _seen.add(id(k))
                         preview_canvas.create_text(
                             x0 + max_w - 8, y + row_h // 2, anchor=tk.E,
                             text="▶", fill=_fg, font=_font_sm,
@@ -50879,9 +51297,11 @@ def run_gui(
                 y += row_h
             # 第九輪：二層以上子選單遞迴展開（舊版僅箭頭）
             for _sk, _sx, _sy in _submenus:
-                _draw_submenu(_sk, _sx, _sy)
+                _draw_submenu(_sk, _sx, _sy, _seen)
 
-        def _draw_submenu(mctrl, x0, y0):
+        def _draw_submenu(mctrl, x0, y0, _seen=None):
+            if _seen is None:
+                _seen = {id(mctrl)}
             kids = _children_of(mctrl)
             if not kids:
                 return
@@ -50917,7 +51337,8 @@ def run_gui(
                     preview_canvas.create_text(
                         x0 + 20, y + row_h // 2, anchor=tk.W, text=lab,
                         fill=_fg, font=_font_ui, tags=("menu_popup",))
-                    if _children_of(k):
+                    if _children_of(k) and id(k) not in _seen:
+                        _seen.add(id(k))
                         preview_canvas.create_text(
                             x0 + max_w - 8, y + row_h // 2, anchor=tk.E,
                             text="▶", fill=_fg, font=_font_sm,
@@ -50925,15 +51346,16 @@ def run_gui(
                         subs.append((k, x0 + max_w, y))
                 y += row_h
             for _sk, _sx, _sy in subs:
-                _draw_submenu(_sk, _sx, _sy)
+                _draw_submenu(_sk, _sx, _sy, _seen)
 
 
         # 第十一輪：不可見右鍵選單根入口 chips（表單下方灰區，
         # 不移位客戶區）；點擊展開 popup（遞迴子選單同頂層選單）
         _ctx_menus = []
-        _ctx_roots = [c for c in menu_ctrls
-                      if (c.extra or {}).get("menu_depth") == 0
-                      and (c.extra or {}).get("visible") is False]
+        # 第二十一輪 A：根判定抽 menu_context_roots——
+        # 未鏈式解碼（menu_depth 缺席）時 parent 空即根，
+        # 修 StealthBot frmChat 不可見根無入口（42 筆）
+        _ctx_roots = menu_context_roots(menu_ctrls)
         if _ctx_roots:
             _cy = 8 + total_h + 10
             _cx = 8
@@ -51764,10 +52186,14 @@ def run_gui(
                     # TabStrip/TabOne 依 Caption 寬、單列裁切。
                     # TabPicture 有真圖時畫在 Caption 左側
                     # （樣本皆空圖，版面為推定）。
+                    # 第二十一輪 C：TabStrip tab_height_
+                    # candidate 實為 TabMinWidth，不得作高
                     _tab_h = max(12, int((extra.get("tab_height")
-                                          or extra.get(
-                                              "tab_height_candidate")
-                                          or 240) / TWIP))
+                                          or (None if "tab_min_width"
+                                              in extra else
+                                              extra.get(
+                                                  "tab_height_candidate"))
+                                          or 300) / TWIP))
                     _caps = extra.get("tab_captions") or []
                     _tabs = int(extra.get("tabs")
                                 or (len(_caps) if _caps else 1) or 1)
@@ -54448,6 +54874,1031 @@ def run_gui(
 #  CLI
 # ════════════════════════════════════════════════════════════════════
 
+# ════════════════════════════════════════════════════════════════════
+#  第二十一輪 D：競品功能差距子集（unpacker 第一期 / obfuscator
+#  偵測與還原輔助 / .NET metadata 基礎解析）
+#  邊界：只學競品公開功能清單，不拆競品核心、不找破解版；
+#  樣本只靜態分析不執行。偵測-only 與已驗證解壓分開標示，
+#  不宣稱 C# 反編譯、不宣稱通用 unpacker。
+# ════════════════════════════════════════════════════════════════════
+
+_R21D_PACKER_SECTION_SIGS = {
+    # section 名 -> (殼名, 說明)；同名多殼者標歧義
+    "UPX0": ("UPX", "UPX 解壓目的區段"), "UPX1": ("UPX", "UPX 壓縮資料/ stub 區段"),
+    "UPX2": ("UPX", "UPX 匯入/資源區段"),
+    ".nsp0": ("NSPack", ""), ".nsp1": ("NSPack", ""), ".nsp2": ("NSPack", ""),
+    ".aspack": ("ASPack", ""), ".adata": ("ASPack/Armadillo", "同名多殼，歧義"),
+    "PEC2": ("PECompact", ""), "PECompact2": ("PECompact", ""),
+    ".petite": ("Petite", ""), ".MPRESS1": ("MPRESS", ""), ".MPRESS2": ("MPRESS", ""),
+    ".themida": ("Themida/WinLicense", ""), ".winlice": ("Themida/WinLicense", ""),
+    ".vmp0": ("VMProtect", ""), ".vmp1": ("VMProtect", ""), ".vmp2": ("VMProtect", ""),
+    ".enigma1": ("Enigma Protector", ""), ".enigma2": ("Enigma Protector", ""),
+    ".obsidium": ("Obsidium", ""), ".adata2": ("Armadillo", ""),
+    ".mew": ("MEW", ""), ".fsg": ("FSG", ""), ".yC": ("Yoda's Crypter", ""),
+    ".tElock": ("tElock", ""), ".shrinker": ("Shrinker", ""),
+    ".wwpack": ("WWPack", ""), ".bero": ("BeRo EXEPacker", ""),
+    ".kkrunchy": ("kkrunchy", ""), ".crinkler": ("Crinkler", ""),
+    ".exestealth": ("ExeStealth", ""), ".morphine": ("Morphine", ""),
+    ".neolite": ("NeoLite", ""), ".pelock": ("PELock", ""),
+    ".safengine": ("Safengine", ""), ".securom": ("SecuROM", ""),
+    ".starforce": ("StarForce", ""), ".dotfuscator": ("Dotfuscator (.NET)", ""),
+}
+_R21D_PACKER_STRING_SIGS = [
+    (b"UPX!", "UPX"), (b"This file is packed with the UPX", "UPX"),
+    (b"NSPack", "NSPack"), (b"PECompact", "PECompact"),
+    (b".aspack", "ASPack"), (b"Themida", "Themida/WinLicense"),
+    (b"WinLicense", "Themida/WinLicense"), (b"VMProtect", "VMProtect"),
+    (b"Enigma Protector", "Enigma Protector"), (b"Obsidium", "Obsidium"),
+    (b"MPRESS", "MPRESS"), (b"Petite", "Petite"),
+    (b"ConfuserEx", "ConfuserEx (.NET obfuscator)"),
+    (b"Dotfuscator", "Dotfuscator (.NET obfuscator)"),
+    (b"SmartAssembly", "SmartAssembly (.NET obfuscator)"),
+    (b"Eazfuscator", "Eazfuscator.NET (.NET obfuscator)"),
+    (b"Babel Obfuscator", "Babel (.NET obfuscator)"),
+    (b"AgileDotNet", "Agile.NET (.NET obfuscator)"),
+    (b".NET Reactor", ".NET Reactor (.NET obfuscator)"),
+    (b"Crypto Obfuscator", "Crypto Obfuscator (.NET)"),
+    (b"Obfuscar", "Obfuscar (.NET obfuscator)"),
+]
+_R21D_UPX_METHODS = {2: "NRV2B", 5: "NRV2D", 8: "NRV2E", 14: "LZMA"}
+
+
+def _r21d_align(v, a):
+    return ((v + a - 1) // a) * a if a else v
+
+
+def parse_pe_header_raw(data: bytes) -> Dict[str, Any]:
+    """PE32/PE32+ 表頭原始解析（不依賴 VB 結構；.NET x64 亦可）。
+    回傳 dict；非 PE 或截斷時 raise ValueError。"""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError("不是 PE 檔案（缺 MZ 簽名）")
+    e_lfanew = u32(data, 0x3C)
+    if e_lfanew + 24 > len(data) or data[e_lfanew:e_lfanew + 4] != b"PE\0\0":
+        raise ValueError("不是 PE 檔案（缺 PE 簽名或表頭截斷）")
+    machine = u16(data, e_lfanew + 4)
+    num_sections = u16(data, e_lfanew + 6)
+    if num_sections > 96:
+        raise ValueError(f"區段數異常: {num_sections}")
+    opt_size = u16(data, e_lfanew + 20)
+    characteristics = u16(data, e_lfanew + 22)
+    opt = e_lfanew + 24
+    if opt + opt_size > len(data) or opt_size < 96:
+        raise ValueError("Optional Header 截斷或異常")
+    magic = u16(data, opt)
+    if magic not in (0x10B, 0x20B):
+        raise ValueError(f"Optional Header magic 異常: 0x{magic:X}")
+    is64 = magic == 0x20B
+    if is64:
+        image_base = struct.unpack_from("<Q", data, opt + 24)[0]
+        dd_off = opt + 112
+        num_dd = u32(data, opt + 108) if opt_size >= 112 else 0
+    else:
+        image_base = u32(data, opt + 28)
+        dd_off = opt + 96
+        num_dd = u32(data, opt + 92) if opt_size >= 96 else 0
+    directories = []
+    for i in range(min(num_dd, 16)):
+        o = dd_off + i * 8
+        if o + 8 <= opt + opt_size:
+            directories.append((u32(data, o), u32(data, o + 4)))
+        else:
+            directories.append((0, 0))
+    while len(directories) < 16:
+        directories.append((0, 0))
+    sections = []
+    sec_off = opt + opt_size
+    for i in range(num_sections):
+        o = sec_off + i * 40
+        if o + 40 > len(data):
+            raise ValueError("區段表截斷")
+        raw_name = data[o:o + 8]
+        name = raw_name.split(b"\0")[0].decode("ascii", errors="replace")
+        sections.append({
+            "name": name, "raw_name": raw_name,
+            "virtual_size": u32(data, o + 8),
+            "virtual_address": u32(data, o + 12),
+            "raw_size": u32(data, o + 16),
+            "raw_ptr": u32(data, o + 20),
+            "characteristics": u32(data, o + 36),
+            "header_offset": o,
+        })
+    # overlay：最後一個區段 raw 結尾之後（憑證目錄是檔案偏移，
+    # 屬 overlay 的一部分，另行標示不混計）
+    raw_end = 0
+    for s in sections:
+        if s["raw_size"] > 0:
+            raw_end = max(raw_end, s["raw_ptr"] + s["raw_size"])
+    cert_rva, cert_size = directories[4]
+    overlay_off = raw_end if 0 < raw_end < len(data) else len(data)
+    return {
+        "e_lfanew": e_lfanew, "machine": machine,
+        "is64": is64, "is_dll": bool(characteristics & 0x2000),
+        "characteristics": characteristics,
+        "opt_offset": opt, "opt_size": opt_size,
+        "entry_rva": u32(data, opt + 16),
+        "image_base": image_base,
+        "section_alignment": u32(data, opt + 32),
+        "file_alignment": u32(data, opt + 36),
+        "size_of_image": u32(data, opt + 56),
+        "size_of_headers": u32(data, opt + 60),
+        "checksum_offset": opt + 64,
+        "directories": directories,
+        "sections": sections,
+        "overlay_offset": overlay_off,
+        "overlay_size": max(0, len(data) - overlay_off),
+        "cert_offset": cert_rva, "cert_size": cert_size,
+        "file_size": len(data),
+    }
+
+
+def _r21d_rva_to_offset(hdr: Dict[str, Any], data: bytes,
+                         rva: int) -> Optional[int]:
+    if rva < hdr["size_of_headers"] and rva < len(data):
+        return rva
+    for s in hdr["sections"]:
+        span = max(s["virtual_size"], s["raw_size"])
+        if s["virtual_address"] <= rva < s["virtual_address"] + span:
+            off = s["raw_ptr"] + (rva - s["virtual_address"])
+            return off if 0 <= off < len(data) else None
+    return None
+
+
+def _r21d_import_summary(hdr, data):
+    """匯入描述子/函式計數（靜態、設上限、防截斷）。"""
+    rva, _sz = hdr["directories"][1]
+    if not rva:
+        return {"dlls": 0, "functions": 0, "names": []}
+    off = _r21d_rva_to_offset(hdr, data, rva)
+    if off is None:
+        return {"dlls": 0, "functions": 0, "names": [],
+                "error": "匯入目錄 RVA 不可映射"}
+    dlls = funcs = 0
+    names = []
+    thunk_size = 8 if hdr["is64"] else 4
+    while off + 20 <= len(data) and dlls < 512:
+        ilt, _ts, _fwd, name_rva, iat = struct.unpack_from(
+            "<IIIII", data, off)
+        if ilt == 0 and name_rva == 0 and iat == 0:
+            break
+        dlls += 1
+        noff = _r21d_rva_to_offset(hdr, data, name_rva) if name_rva else None
+        if noff is not None:
+            names.append(read_c_string(data, noff, 128))
+        toff = _r21d_rva_to_offset(hdr, data, ilt or iat)
+        if toff is not None:
+            n = 0
+            while toff + thunk_size <= len(data) and n < 8192:
+                val = (struct.unpack_from("<Q", data, toff)[0]
+                       if thunk_size == 8 else u32(data, toff))
+                if val == 0:
+                    break
+                funcs += 1
+                n += 1
+                toff += thunk_size
+        off += 20
+    return {"dlls": dlls, "functions": funcs, "names": names}
+
+
+def detect_packers(data: bytes) -> Dict[str, Any]:
+    """常見殼靜態偵測（簽名＋結構指標，分級附證據）。
+
+    信心分級：高=區段簽名與字串/表頭簽名互證；中=單一簽名；
+    低=僅熵/結構指標（疑似未知殼，不指名）。偵測不等於可解包：
+    本輪僅 UPX NRV2B 有已驗證靜態解壓，其餘明標 detection-only。
+    """
+    result: Dict[str, Any] = {
+        "is_pe": False, "signatures": [], "indicators": [],
+        "sections": [], "overlay": {"offset": 0, "size": 0,
+                                    "entropy": 0.0},
+        "verdict": "非 PE 或無法解析", "confidence": "無",
+        "unpack_support": "無",
+    }
+    try:
+        hdr = parse_pe_header_raw(data)
+    except ValueError as e:
+        result["error"] = str(e)
+        return result
+    result["is_pe"] = True
+    result["header"] = {k: hdr[k] for k in (
+        "machine", "is64", "is_dll", "entry_rva", "image_base",
+        "size_of_image", "file_size")}
+    sig_by_packer: Dict[str, Dict[str, Any]] = {}
+
+    def add_sig(packer, kind, evidence):
+        ent = sig_by_packer.setdefault(packer, {
+            "packer": packer, "evidence": [], "kinds": set()})
+        ent["evidence"].append(evidence)
+        ent["kinds"].add(kind)
+
+    entry_section = None
+    for s in hdr["sections"]:
+        blob = b""
+        if s["raw_size"] > 0 and s["raw_ptr"] < len(data):
+            blob = data[s["raw_ptr"]:s["raw_ptr"] + s["raw_size"]]
+        ent = _shannon_entropy(blob) if blob else 0.0
+        info = dict(s)
+        info.pop("raw_name", None)
+        info["entropy"] = round(ent, 3)
+        result["sections"].append(info)
+        if s["name"] in _R21D_PACKER_SECTION_SIGS:
+            packer, note = _R21D_PACKER_SECTION_SIGS[s["name"]]
+            add_sig(packer, "section",
+                    f"區段名 {s['name']}" + (f"（{note}）" if note else ""))
+        if (s["virtual_address"] <= hdr["entry_rva"] <
+                s["virtual_address"] + max(s["virtual_size"],
+                                           s["raw_size"], 1)):
+            entry_section = s["name"]
+        # 結構指標
+        if ent > 7.0 and s["raw_size"] >= 1024:
+            result["indicators"].append({
+                "kind": "high_entropy", "level": "中",
+                "evidence": f"區段 {s['name']} 熵 {ent:.2f}（raw {s['raw_size']} B）"})
+        if s["virtual_size"] > 0 and s["raw_size"] == 0:
+            result["indicators"].append({
+                "kind": "zero_raw", "level": "中",
+                "evidence": f"區段 {s['name']} virtual {s['virtual_size']} B 但 raw 0 B（解壓目的區典型）"})
+        elif (s["raw_size"] > 0 and
+              s["virtual_size"] >= s["raw_size"] * 2 + 0x1000):
+            result["indicators"].append({
+                "kind": "virtual_expansion", "level": "低",
+                "evidence": f"區段 {s['name']} virtual/raw = {s['virtual_size']}/{s['raw_size']}"})
+        ch = s["characteristics"]
+        if ch & 0x80000000 and ch & 0x20000000:
+            result["indicators"].append({
+                "kind": "rwx_section", "level": "低",
+                "evidence": f"區段 {s['name']} 同時可寫+可執行（0x{ch:08X}）"})
+        if s["name"] == "" or any(c < 32 or c > 126
+                                  for c in s["raw_name"].rstrip(b"\0")):
+            result["indicators"].append({
+                "kind": "odd_section_name", "level": "低",
+                "evidence": f"區段名異常 {s['raw_name']!r}"})
+    result["entry_section"] = entry_section
+    if entry_section and hdr["sections"] and \
+            entry_section == hdr["sections"][-1]["name"] and \
+            len(hdr["sections"]) > 1:
+        result["indicators"].append({
+            "kind": "entry_in_last_section", "level": "低",
+            "evidence": f"進入點在最後區段 {entry_section}（stub 典型位置）"})
+    for needle, packer in _R21D_PACKER_STRING_SIGS:
+        pos = data.find(needle)
+        if pos >= 0:
+            add_sig(packer, "string",
+                    f"字串簽名 {needle.decode('ascii', 'replace')} @0x{pos:X}")
+    imp = _r21d_import_summary(hdr, data)
+    result["imports"] = imp
+    code_size = sum(s["raw_size"] for s in hdr["sections"])
+    if imp["functions"] and imp["functions"] < 8 and code_size > 0x8000:
+        result["indicators"].append({
+            "kind": "few_imports", "level": "中",
+            "evidence": f"匯入函式僅 {imp['functions']} 支但區段總量 {code_size} B（匯入表可能被殼隱藏）"})
+    if hdr["overlay_size"] > 0:
+        ov = data[hdr["overlay_offset"]:]
+        result["overlay"] = {
+            "offset": hdr["overlay_offset"], "size": hdr["overlay_size"],
+            "entropy": round(_shannon_entropy(ov), 3),
+            "cert_size": hdr["cert_size"]}
+        result["indicators"].append({
+            "kind": "overlay", "level": "資訊",
+            "evidence": f"overlay {hdr['overlay_size']} B @0x{hdr['overlay_offset']:X}"
+                        f" 熵 {result['overlay']['entropy']:.2f}"
+                        + (f"（含憑證 {hdr['cert_size']} B）"
+                           if hdr["cert_size"] else "")})
+    for packer, ent in sig_by_packer.items():
+        kinds = ent.pop("kinds")
+        ent["confidence"] = "高" if len(kinds) >= 2 else "中"
+        result["signatures"].append(ent)
+    result["signatures"].sort(
+        key=lambda e: (0 if e["confidence"] == "高" else 1, e["packer"]))
+    if result["signatures"]:
+        top = result["signatures"][0]
+        result["verdict"] = f"偵測到 {top['packer']}"
+        result["confidence"] = top["confidence"]
+        if top["packer"] == "UPX":
+            upx = parse_upx_header(data)
+            if upx and upx["method"] == 2:
+                result["unpack_support"] = (
+                    "UPX NRV2B 靜態解壓（本輪已驗證子集，"
+                    "輸出解壓映像、非可執行 PE 重建）")
+            elif upx:
+                result["unpack_support"] = (
+                    f"UPX {_R21D_UPX_METHODS.get(upx['method'], upx['method'])}"
+                    " 僅偵測（detection-only，排第二十二輪）")
+            else:
+                result["unpack_support"] = "UPX 簽名但表頭未定位，僅偵測"
+        else:
+            result["unpack_support"] = "僅偵測（detection-only，未實作此殼解包）"
+    elif any(i["level"] == "中" for i in result["indicators"]):
+        result["verdict"] = "疑似加殼（未知殼，僅結構指標）"
+        result["confidence"] = "低"
+        result["unpack_support"] = "無（未知殼不猜解法）"
+    else:
+        result["verdict"] = "未偵測到已知殼簽名"
+        result["confidence"] = "—"
+    return result
+
+
+def extract_overlay(data: bytes) -> bytes:
+    """取出 overlay（最後區段之後的附加資料）；無 overlay 回 b''。"""
+    hdr = parse_pe_header_raw(data)
+    return data[hdr["overlay_offset"]:] if hdr["overlay_size"] else b""
+
+
+def rebuild_pe_sections(data: bytes) -> Dict[str, Any]:
+    """區段重建（靜態）：raw 依 file_alignment 依序重排，
+    raw_size 補齊至 virtual_size（零填），修正 SizeOfHeaders/
+    SizeOfImage、清 checksum 與憑證目錄（重排後憑證失效），
+    overlay 原樣附在最後並揭露。RVA/目錄不變，故分析工具可讀；
+    不保證可執行（加殼檔重建後仍是加殼檔）。"""
+    hdr = parse_pe_header_raw(data)
+    fa = hdr["file_alignment"] or 0x200
+    if fa & (fa - 1) or fa > 0x10000:
+        fa = 0x200
+    sa = hdr["section_alignment"] or 0x1000
+    header_end = hdr["sections"][-1]["header_offset"] + 40 \
+        if hdr["sections"] else hdr["opt_offset"] + hdr["opt_size"]
+    size_headers = _r21d_align(header_end, fa)
+    out = bytearray(data[:header_end])
+    out.extend(b"\0" * (size_headers - len(out)))
+    notes = []
+    for s in hdr["sections"]:
+        content = b""
+        if s["raw_size"] > 0 and s["raw_ptr"] < len(data):
+            content = data[s["raw_ptr"]:s["raw_ptr"] + s["raw_size"]]
+        want = max(s["virtual_size"], s["raw_size"])
+        if len(content) < want:
+            content = content + b"\0" * (want - len(content))
+            notes.append(f"{s['name']} raw 補齊至 virtual {want} B")
+        new_ptr = len(out)
+        new_raw = _r21d_align(want, fa) if want else 0
+        out.extend(content[:want])
+        out.extend(b"\0" * (new_raw - want))
+        o = s["header_offset"]
+        struct.pack_into("<I", out, o + 16, new_raw)
+        struct.pack_into("<I", out, o + 20, new_ptr if new_raw else 0)
+    overlay = extract_overlay(data)
+    overlay_off = len(out)
+    if overlay:
+        out.extend(overlay)
+        notes.append(f"overlay {len(overlay)} B 附於 0x{overlay_off:X}")
+    size_image = 0
+    for s in hdr["sections"]:
+        size_image = max(size_image, _r21d_align(
+            s["virtual_address"] + max(s["virtual_size"],
+                                       s["raw_size"]), sa))
+    struct.pack_into("<I", out, hdr["opt_offset"] + 56, size_image)
+    struct.pack_into("<I", out, hdr["opt_offset"] + 60, size_headers)
+    struct.pack_into("<I", out, hdr["checksum_offset"], 0)
+    # 憑證目錄（dir 4）是檔案偏移，重排後失效，清零揭露
+    dd_off = hdr["opt_offset"] + (112 if hdr["is64"] else 96)
+    if hdr["cert_size"]:
+        struct.pack_into("<II", out, dd_off + 4 * 8, 0, 0)
+        notes.append("憑證目錄已清零（重排後原簽章失效）")
+    return {"data": bytes(out), "notes": notes,
+            "overlay_offset": overlay_off if overlay else None}
+
+
+def parse_upx_header(data: bytes) -> Optional[Dict[str, Any]]:
+    """定位 UPX pack header（"UPX!" + 28 B）：version/format/
+    method/level、u_adler/c_adler、u_len/c_len/u_file_size、
+    filter/filter_cto。欄位以自產 UPX 4.2.2 加殼檔實證對照。"""
+    pos = 0
+    while True:
+        i = data.find(b"UPX!", pos)
+        if i < 0 or i + 32 > len(data):
+            return None
+        version, fmt, method, level = data[i + 4:i + 8]
+        u_len, c_len, u_file = struct.unpack_from("<III", data, i + 16)
+        if (0 < version < 64 and method in _R21D_UPX_METHODS
+                and 0 < c_len <= len(data)
+                and i + 32 + c_len <= len(data) + 0x1000
+                and 0 < u_len < 0x40000000):
+            return {
+                "offset": i, "version": version, "format": fmt,
+                "method": method,
+                "method_name": _R21D_UPX_METHODS[method],
+                "level": level,
+                "u_adler": u32(data, i + 8), "c_adler": u32(data, i + 12),
+                "u_len": u_len, "c_len": c_len, "u_file_size": u_file,
+                "filter": data[i + 28], "filter_cto": data[i + 29],
+                "stream_offset": i + 32,
+            }
+        pos = i + 4
+
+
+def upx_nrv2b_decompress(stream: bytes, out_len: int) -> bytes:
+    """UPX NRV2B（method 2）靜態解壓，le32 bit reader。
+
+    演算法以自產 UPX 4.2.2 加殼檔 + stub 靜態反組譯實證：
+    bit word 小端載入、MSB 先出、LSB marker（stub 的
+    sub esi,-4 使 CF=1，adc 後 marker 恆在 LSB）；
+    literal flag=1；offset gamma（v=v*2+bit，次 bit=1 結束），
+    v=2 重用上一 offset，否則 offset=((v-3)<<8)+byte+1；
+    length 兩 bit，非零 len=值+1，零則 gamma+3；
+    offset>0xD00 再 +1。輸出長度與串流消耗由呼叫端驗證。"""
+    pos = 0
+    bb = 0
+    out = bytearray()
+    last_off = 1
+
+    def getbit():
+        nonlocal pos, bb
+        carry = (bb >> 31) & 1
+        bb = (bb << 1) & 0xFFFFFFFF
+        if bb == 0:
+            if pos + 4 > len(stream):
+                raise ValueError("NRV2B 串流截斷（bit word）")
+            w = struct.unpack_from("<I", stream, pos)[0]
+            pos += 4
+            bb = ((w << 1) & 0xFFFFFFFF) | 1
+            carry = (w >> 31) & 1
+        return carry
+
+    def getbyte():
+        nonlocal pos
+        if pos >= len(stream):
+            raise ValueError("NRV2B 串流截斷（literal/offset byte）")
+        b = stream[pos]
+        pos += 1
+        return b
+
+    def gamma():
+        v = 1
+        while True:
+            v = v * 2 + getbit()
+            if getbit() == 1:
+                return v
+            if v > 0x10000000:
+                raise ValueError("NRV2B gamma 值異常")
+
+    steps = 0
+    while len(out) < out_len:
+        steps += 1
+        if steps > out_len + 1024:
+            raise ValueError("NRV2B 步數異常（疑似串流損壞）")
+        if getbit() == 1:
+            out.append(getbyte())
+            continue
+        v = gamma()
+        if v == 2:
+            off = last_off
+        else:
+            raw = ((v - 3) << 8) | getbyte()
+            if raw == 0xFFFFFFFF:
+                break
+            off = raw + 1
+            last_off = off
+        length = getbit() * 2 + getbit()
+        if length == 0:
+            length = gamma() + 2
+        length += 1 + (1 if off > 0xD00 else 0)
+        if off <= 0 or off > len(out):
+            raise ValueError(
+                f"NRV2B offset {off} 超出已解壓 {len(out)} B")
+        for _ in range(length):
+            out.append(out[-off])
+            if len(out) >= out_len:
+                break
+    return bytes(out[:out_len])
+
+
+def upx_unfilter_e8e9(data: bytes) -> bytes:
+    """UPX filter 0x16 還原：E8/E9 rel32 經 bswap+絕對化，
+    還原 disp = bswap(disp_filtered) - disp_offset（以自產
+    加殼檔 stub 靜態反組譯與原文逐位元組對照實證）。"""
+    out = bytearray(data)
+    i = 0
+    while i + 5 <= len(out):
+        if out[i] in (0xE8, 0xE9):
+            disp = u32(out, i + 1)
+            bswap = struct.unpack(">I", struct.pack("<I", disp))[0]
+            struct.pack_into("<I", out, i + 1,
+                             (bswap - (i + 1)) & 0xFFFFFFFF)
+            i += 5
+        else:
+            i += 1
+    return bytes(out)
+
+
+def unpack_upx_static(data: bytes) -> Dict[str, Any]:
+    """UPX 靜態解包子集：NRV2B 解壓到映像 bytes。
+
+    誠實邊界：輸出是解壓映像（原區段內容+表頭副本），不是
+    重建後可執行 PE（匯入/重定位/資源合併未做，排第二十二
+    輪）；NRV2D/2E/LZMA 與未知 filter 明標未支援。"""
+    hdr = parse_upx_header(data)
+    if hdr is None:
+        return {"ok": False, "error": "未定位 UPX pack header"}
+    if hdr["method"] != 2:
+        return {"ok": False, "header": hdr,
+                "error": f"UPX {hdr['method_name']} 僅偵測，"
+                         "本輪未實作此 method 解壓（detection-only）"}
+    stream = data[hdr["stream_offset"]:
+                  hdr["stream_offset"] + hdr["c_len"]]
+    try:
+        image = upx_nrv2b_decompress(stream, hdr["u_len"])
+    except ValueError as e:
+        return {"ok": False, "header": hdr, "error": str(e)}
+    warnings = []
+    if hdr["filter"] == 0x16:
+        image = upx_unfilter_e8e9(image)
+    elif hdr["filter"] != 0:
+        warnings.append(
+            f"filter 0x{hdr['filter']:02X} 未實作還原，"
+            "映像中 E8/E9 位移可能仍為過濾形式")
+    return {"ok": True, "header": hdr, "image": image,
+            "warnings": warnings,
+            "note": "解壓映像（非可執行 PE 重建）；"
+                    "u_len 驗證通過" if len(image) == hdr["u_len"]
+                    else "長度不符"}
+
+
+# ── .NET metadata 基礎解析（ECMA-335 靜態，不執行、不需 runtime）──
+_R21D_DOTNET_TABLES = [
+    "Module", "TypeRef", "TypeDef", "FieldPtr", "Field", "MethodPtr",
+    "MethodDef", "ParamPtr", "Param", "InterfaceImpl", "MemberRef",
+    "Constant", "CustomAttribute", "FieldMarshal", "DeclSecurity",
+    "ClassLayout", "FieldLayout", "StandAloneSig", "EventMap",
+    "EventPtr", "Event", "PropertyMap", "PropertyPtr", "Property",
+    "MethodSemantics", "MethodImpl", "ModuleRef", "TypeSpec",
+    "ImplMap", "FieldRVA", "ENCLog", "ENCMap", "Assembly",
+    "AssemblyProcessor", "AssemblyOS", "AssemblyRef",
+    "AssemblyRefProcessor", "AssemblyRefOS", "File", "ExportedType",
+    "ManifestResource", "NestedClass", "GenericParam", "MethodSpec",
+    "GenericParamConstraint",
+]
+# 欄位碼：1/2/4=固定寬度，S=#Strings，G=#GUID，B=#Blob，
+# T<n>=簡單索引，C<name>=coded index
+_R21D_DOTNET_SCHEMA = {
+    0: [2, "S", "G", "G", "G"],
+    1: ["C:ResolutionScope", "S", "S"],
+    2: [4, "S", "S", "C:TypeDefOrRef", "T4", "T6"],
+    3: ["T4"], 4: [2, "S", "B"], 5: ["T6"],
+    6: [4, 2, 2, "S", "B", "T8"], 7: ["T8"], 8: [2, 2, "S"],
+    9: ["T2", "C:TypeDefOrRef"],
+    10: ["C:MemberRefParent", "S", "B"],
+    11: [1, 1, "C:HasConstant", "B"],
+    12: ["C:HasCustomAttribute", "C:CustomAttributeType", "B"],
+    13: ["C:HasFieldMarshal", "B"],
+    14: [2, "C:HasDeclSecurity", "B"],
+    15: [2, 4, "T2"], 16: [4, "T4"], 17: ["B"],
+    18: ["T2", "T20"], 19: ["T20"],
+    20: [2, "S", "C:TypeDefOrRef"],
+    21: ["T2", "T23"], 22: ["T23"], 23: [2, "S", "B"],
+    24: [2, "T6", "C:HasSemantics"],
+    25: ["T2", "C:MethodDefOrRef", "C:MethodDefOrRef"],
+    26: ["S"], 27: ["B"],
+    28: [2, "C:MemberForwarded", "S", "T26"],
+    29: [4, "T4"], 30: [4, 4], 31: [4],
+    32: [4, 2, 2, 2, 2, 4, "B", "S", "S"],
+    33: [4], 34: [4, 4, 4],
+    35: [2, 2, 2, 2, 4, "B", "S", "S", "B"],
+    36: [4, "T35"], 37: [4, 4, 4, "T35"],
+    38: [4, "S", "B"],
+    39: [4, 4, "S", "S", "C:Implementation"],
+    40: [4, 4, "S", "C:Implementation"],
+    41: ["T2", "T2"],
+    42: [2, 2, "C:TypeOrMethodDef", "S"],
+    43: ["C:MethodDefOrRef", "B"],
+    44: ["T42", "C:TypeDefOrRef"],
+}
+_R21D_CODED_INDEX = {
+    "TypeDefOrRef": (2, [2, 1, 27]),
+    "HasConstant": (2, [4, 8, 23]),
+    "HasCustomAttribute": (5, [6, 4, 1, 2, 8, 9, 10, 0, 14, 23, 20,
+                               17, 26, 27, 32, 35, 38, 39, 40, 42,
+                               44, 43]),
+    "HasFieldMarshal": (1, [4, 8]),
+    "HasDeclSecurity": (2, [2, 6, 32]),
+    "MemberRefParent": (3, [2, 1, 26, 6, 27]),
+    "HasSemantics": (1, [20, 23]),
+    "MethodDefOrRef": (1, [6, 10]),
+    "MemberForwarded": (1, [4, 6]),
+    "Implementation": (2, [38, 35, 39]),
+    "CustomAttributeType": (3, [6, 10]),
+    "ResolutionScope": (2, [0, 26, 35, 1]),
+    "TypeOrMethodDef": (1, [2, 6]),
+}
+
+
+def _r21d_compressed_uint(data, off):
+    if off >= len(data):
+        return None, off
+    b = data[off]
+    if b & 0x80 == 0:
+        return b, off + 1
+    if b & 0xC0 == 0x80 and off + 1 < len(data):
+        return ((b & 0x3F) << 8) | data[off + 1], off + 2
+    if b & 0xE0 == 0xC0 and off + 3 < len(data):
+        return ((b & 0x1F) << 24) | (data[off + 1] << 16) | \
+            (data[off + 2] << 8) | data[off + 3], off + 4
+    return None, off
+
+
+def parse_dotnet_metadata(data: bytes,
+                          max_names: int = 500) -> Dict[str, Any]:
+    """CLR header + metadata streams + #Strings/#US + 表格計數與
+    TypeDef/MethodDef/TypeRef/Assembly 名稱列出（基礎解析，
+    不宣稱 IL 反組譯或 C# 反編譯）。"""
+    result: Dict[str, Any] = {"is_dotnet": False}
+    try:
+        hdr = parse_pe_header_raw(data)
+    except ValueError as e:
+        result["error"] = str(e)
+        return result
+    clr_rva, clr_size = hdr["directories"][14]
+    if not clr_rva:
+        result["error"] = "無 CLR 目錄（data directory 14），非 .NET 組件"
+        return result
+    clr_off = _r21d_rva_to_offset(hdr, data, clr_rva)
+    if clr_off is None or clr_off + 72 > len(data):
+        result["error"] = "CLR header 不可映射或截斷"
+        return result
+    cb, rt_major, rt_minor = struct.unpack_from("<IHH", data, clr_off)
+    meta_rva, meta_size = struct.unpack_from("<II", data, clr_off + 8)
+    flags, entry_token = struct.unpack_from("<II", data, clr_off + 16)
+    result.update({
+        "is_dotnet": True, "clr_header_size": cb,
+        "runtime_version": f"{rt_major}.{rt_minor}",
+        "flags": flags, "entry_point_token": entry_token,
+        "il_only": bool(flags & 1), "is64": hdr["is64"],
+        "metadata_rva": meta_rva, "metadata_size": meta_size,
+    })
+    meta_off = _r21d_rva_to_offset(hdr, data, meta_rva)
+    if meta_off is None or meta_off + 16 > len(data):
+        result["error"] = "metadata root 不可映射或截斷"
+        return result
+    if data[meta_off:meta_off + 4] != b"BSJB":
+        result["error"] = "metadata 簽名非 BSJB"
+        return result
+    ver_len = u32(data, meta_off + 12)
+    ver_off = meta_off + 16
+    version = data[ver_off:ver_off + ver_len].split(b"\0")[0] \
+        .decode("ascii", errors="replace")
+    result["metadata_version"] = version
+    p = ver_off + _r21d_align(ver_len, 4)
+    if p + 4 > len(data):
+        result["error"] = "metadata stream 表截斷"
+        return result
+    stream_count = u16(data, p + 2)
+    p += 4
+    streams = {}
+    for _ in range(min(stream_count, 64)):
+        if p + 8 > len(data):
+            break
+        s_off, s_size = struct.unpack_from("<II", data, p)
+        p += 8
+        name_end = data.find(b"\0", p, min(p + 64, len(data)))
+        if name_end < 0:
+            break
+        s_name = data[p:name_end].decode("ascii", errors="replace")
+        streams[s_name] = {"offset": meta_off + s_off, "size": s_size}
+        p += _r21d_align(name_end - p + 1, 4)
+    result["streams"] = streams
+
+    def heap_bytes(name):
+        st = streams.get(name)
+        if not st:
+            return b""
+        return data[st["offset"]:st["offset"] + st["size"]]
+
+    strings_heap = heap_bytes("#Strings")
+    us_heap = heap_bytes("#US")
+    blob_heap = heap_bytes("#Blob")
+
+    def heap_string(idx):
+        if idx <= 0 or idx >= len(strings_heap):
+            return ""
+        end = strings_heap.find(b"\0", idx)
+        if end < 0:
+            end = len(strings_heap)
+        return strings_heap[idx:end].decode("utf-8", errors="replace")
+
+    # #US 使用者字串（壓縮長度 + UTF-16LE + 終止位元組）
+    us_strings = []
+    q = 1
+    while q < len(us_heap) and len(us_strings) < max_names:
+        ln, q2 = _r21d_compressed_uint(us_heap, q)
+        if ln is None or ln == 0 or q2 + ln > len(us_heap) + 1:
+            break
+        raw = us_heap[q2:q2 + max(0, ln - 1)]
+        us_strings.append(raw.decode("utf-16-le", errors="replace"))
+        q = q2 + ln
+    result["user_strings"] = us_strings
+    result["user_string_count"] = len(us_strings)
+    result["blob_heap_size"] = len(blob_heap)
+    result["blob_entropy"] = round(_shannon_entropy(blob_heap), 3) \
+        if blob_heap else 0.0
+
+    tables_stream = streams.get("#~") or streams.get("#-")
+    result["tables_stream"] = "#~" if "#~" in streams else \
+        ("#-" if "#-" in streams else None)
+    if not tables_stream:
+        result["error"] = "無 #~/#- 表格 stream"
+        return result
+    t_off = tables_stream["offset"]
+    if t_off + 24 > len(data):
+        result["error"] = "表格 stream 表頭截斷"
+        return result
+    heap_sizes = data[t_off + 6]
+    valid = struct.unpack_from("<Q", data, t_off + 8)[0]
+    row_counts: Dict[int, int] = {}
+    p = t_off + 24
+    for tid in range(45):
+        if valid & (1 << tid):
+            if p + 4 > len(data):
+                break
+            row_counts[tid] = u32(data, p)
+            p += 4
+    result["table_counts"] = {
+        _R21D_DOTNET_TABLES[t]: c for t, c in sorted(row_counts.items())}
+    result["heap_sizes"] = heap_sizes
+
+    def index_size(tid):
+        return 4 if row_counts.get(tid, 0) >= 65536 else 2
+
+    def coded_size(name):
+        bits, tables = _R21D_CODED_INDEX[name]
+        mx = max((row_counts.get(t, 0) for t in tables), default=0)
+        return 4 if mx >= (1 << (16 - bits)) else 2
+
+    def col_size(col):
+        if isinstance(col, int):
+            return col
+        if col == "S":
+            return 4 if heap_sizes & 1 else 2
+        if col == "G":
+            return 4 if heap_sizes & 2 else 2
+        if col == "B":
+            return 4 if heap_sizes & 4 else 2
+        if col.startswith("T"):
+            return index_size(int(col[1:]))
+        return coded_size(col[2:])
+
+    # 逐表定位（依 schema 列寬累加；未知表只計數不定位其後名稱）
+    table_offsets: Dict[int, int] = {}
+    cur = p
+    for tid in range(45):
+        if tid not in row_counts:
+            continue
+        table_offsets[tid] = cur
+        schema = _R21D_DOTNET_SCHEMA.get(tid)
+        if schema is None:
+            break
+        cur += sum(col_size(c) for c in schema) * row_counts[tid]
+
+    def read_row(tid, row):
+        schema = _R21D_DOTNET_SCHEMA[tid]
+        base = table_offsets[tid] + row * sum(col_size(c) for c in schema)
+        vals = []
+        q2 = base
+        for col in schema:
+            sz = col_size(col)
+            if q2 + sz > len(data):
+                vals.append(0)
+            elif sz == 1:
+                vals.append(data[q2])
+            elif sz == 2:
+                vals.append(u16(data, q2))
+            else:
+                vals.append(u32(data, q2))
+            q2 += sz
+        return vals
+
+    def list_names(tid, name_col, ns_col=None, extra=None):
+        out = []
+        if tid not in row_counts or tid not in table_offsets:
+            return out
+        for r in range(min(row_counts[tid], max_names)):
+            vals = read_row(tid, r)
+            ent = {"name": heap_string(vals[name_col])}
+            if ns_col is not None:
+                ent["namespace"] = heap_string(vals[ns_col])
+            if extra:
+                extra(ent, vals)
+            out.append(ent)
+        return out
+
+    result["typedefs"] = list_names(2, 1, 2)
+    result["typerefs"] = list_names(1, 1, 2)
+    result["methods"] = list_names(
+        6, 3, extra=lambda e, v: e.update(
+            {"rva": v[0], "impl_flags": v[1], "flags": v[2]}))
+    result["fields"] = list_names(4, 1)
+    result["assembly"] = list_names(32, 7, 8)
+    result["assembly_refs"] = list_names(35, 6, 7)
+    result["module"] = list_names(0, 1)
+    # IL 方法本體粗略統計（tiny/fat header；分支密度為啟發指標，
+    # 未做完整 IL 解碼，明標推定）
+    il = {"tiny": 0, "fat": 0, "no_body": 0, "total_code": 0,
+          "branch_bytes": 0, "switch_bytes": 0}
+    for m in result["methods"]:
+        rva = m.get("rva", 0)
+        if not rva:
+            il["no_body"] += 1
+            continue
+        off = _r21d_rva_to_offset(hdr, data, rva)
+        if off is None or off >= len(data):
+            il["no_body"] += 1
+            continue
+        b0 = data[off]
+        if b0 & 3 == 2:
+            il["tiny"] += 1
+            code = data[off + 1:off + 1 + (b0 >> 2)]
+        elif b0 & 3 == 3 and off + 12 <= len(data):
+            il["fat"] += 1
+            code_size = u32(data, off + 4)
+            hdr_dwords = (u16(data, off) >> 12) & 0xF
+            start = off + max(hdr_dwords, 3) * 4
+            code = data[start:start + min(code_size, 0x100000)]
+        else:
+            il["no_body"] += 1
+            continue
+        il["total_code"] += len(code)
+        il["branch_bytes"] += sum(
+            1 for x in code if x in (0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+                                     0x30, 0x31, 0x32, 0x33, 0x34,
+                                     0x35, 0x36, 0x37, 0x38, 0x39,
+                                     0x3A, 0x3B, 0x3C, 0x3D, 0x3E,
+                                     0x3F, 0x40, 0x41, 0x42, 0x43,
+                                     0x44, 0xDE, 0xDD))
+        il["switch_bytes"] += code.count(0x45)
+    result["il_stats"] = il
+    result["note"] = ("基礎 metadata 解析：未做 IL 反組譯、"
+                      "C# 反編譯、WinForms/WPF 還原")
+    return result
+
+
+# ── Obfuscator 偵測與還原輔助（誠實分級，不宣稱還原原名）──
+def _r21d_name_obfuscation_score(names: List[str]) -> Dict[str, Any]:
+    clean = [n for n in names if n]
+    if not clean:
+        return {"count": 0, "score": 0.0, "grade": "無資料"}
+    short = sum(1 for n in clean if len(n) <= 2)
+    single = sum(1 for n in clean if len(n) == 1)
+    weird = 0
+    for n in clean:
+        letters = [c for c in n if c.isalpha()]
+        vowels = sum(1 for c in letters if c.lower() in "aeiou")
+        if (any(ord(c) < 32 or 0xE000 <= ord(c) <= 0xF8FF for c in n)
+                or (len(letters) >= 6 and vowels == 0)
+                or re.fullmatch(r"[a-zA-Z]{1,3}\d{2,}", n)
+                or re.fullmatch(r"(_|__|\$)[A-Za-z0-9_$]{6,}", n)):
+            weird += 1
+    n = len(clean)
+    score = (short / n) * 0.5 + (single / n) * 0.2 + (weird / n) * 0.3
+    grade = ("高" if score >= 0.45 else "中" if score >= 0.25
+             else "低" if score >= 0.1 else "未見明顯跡象")
+    return {"count": n, "short_ratio": round(short / n, 3),
+            "single_ratio": round(single / n, 3),
+            "weird_ratio": round(weird / n, 3),
+            "score": round(score, 3), "grade": grade,
+            "examples": clean[:20]}
+
+
+def detect_obfuscation(data: bytes) -> Dict[str, Any]:
+    """名稱混淆 / 字串加密跡象 / 控制流指標偵測（分級附證據）。
+
+    .NET 走 metadata 名稱與 #US；非 .NET 走識別字字串粗掃。
+    結論為跡象分級，不是混淆器指認證明；還原輔助僅產生
+    可讀佔位改名建議（Type_001…），不宣稱還原原始名稱。"""
+    result: Dict[str, Any] = {"indicators": [], "grade": "未見明顯跡象"}
+    for needle, packer in _R21D_PACKER_STRING_SIGS:
+        if b"obfuscat" in packer.lower().encode() or \
+                "ConfuserEx" in packer or "SmartAssembly" in packer \
+                or "Reactor" in packer:
+            pos = data.find(needle)
+            if pos >= 0:
+                result["indicators"].append({
+                    "kind": "known_obfuscator_signature", "level": "高",
+                    "evidence": f"{packer} 簽名字串 @0x{pos:X}"})
+    dn = parse_dotnet_metadata(data)
+    result["is_dotnet"] = dn.get("is_dotnet", False)
+    rename_map: Dict[str, str] = {}
+    if dn.get("is_dotnet") and "typedefs" in dn:
+        type_names = [t["name"] for t in dn["typedefs"]]
+        method_names = [m["name"] for m in dn["methods"]]
+        result["type_names"] = _r21d_name_obfuscation_score(type_names)
+        result["method_names"] = _r21d_name_obfuscation_score(method_names)
+        for label, stats in (("TypeDef", result["type_names"]),
+                             ("MethodDef", result["method_names"])):
+            if stats["grade"] in ("高", "中"):
+                result["indicators"].append({
+                    "kind": "name_obfuscation", "level": stats["grade"],
+                    "evidence": f"{label} 名稱 {stats['count']} 個，"
+                                f"短名比例 {stats['short_ratio']}、"
+                                f"異常比例 {stats['weird_ratio']}"})
+        # 字串加密跡象：方法多但 #US 少/空、#Blob 高熵
+        mcount = dn.get("table_counts", {}).get("MethodDef", 0)
+        uscount = dn.get("user_string_count", 0)
+        if mcount >= 20 and uscount == 0:
+            result["indicators"].append({
+                "kind": "string_encryption_suspect", "level": "中",
+                "evidence": f"MethodDef {mcount} 個但 #US 使用者字串 0 個"
+                            "（字串可能加密/外部化，推定）"})
+        if dn.get("blob_entropy", 0) > 7.0 and dn.get("blob_heap_size", 0) > 4096:
+            result["indicators"].append({
+                "kind": "high_entropy_blob", "level": "低",
+                "evidence": f"#Blob {dn['blob_heap_size']} B 熵 "
+                            f"{dn['blob_entropy']:.2f}"})
+        il = dn.get("il_stats", {})
+        if il.get("total_code"):
+            density = il["branch_bytes"] / il["total_code"]
+            result["il_branch_density"] = round(density, 4)
+            if density > 0.08 or il.get("switch_bytes", 0) > 20:
+                result["indicators"].append({
+                    "kind": "control_flow_indicator", "level": "低",
+                    "evidence": f"IL 分支位元組密度 {density:.3f}、"
+                                f"switch 位元組 {il.get('switch_bytes', 0)}"
+                                "（粗掃啟發指標，未完整 IL 解碼，推定）"})
+        # 還原輔助：混淆樣名稱 -> 可讀佔位（非原名）
+        ti = mi = 0
+        for t in dn["typedefs"]:
+            nm = t["name"]
+            if nm and (len(nm) <= 2 or
+                       _r21d_name_obfuscation_score([nm])["score"] >= 0.3):
+                ti += 1
+                rename_map[nm] = f"Type_{ti:03d}"
+        for m in dn["methods"]:
+            nm = m["name"]
+            if nm and nm not in rename_map and (
+                    len(nm) <= 2 or
+                    _r21d_name_obfuscation_score([nm])["score"] >= 0.3):
+                mi += 1
+                rename_map[nm] = f"Method_{mi:03d}"
+    else:
+        # 非 .NET：識別字字串粗掃（VB6 原生名稱多在結構中，
+        # 此處僅作跡象，不指認）
+        idents = []
+        for _off, s in extract_strings(data, 3)[:20000]:
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,40}", s):
+                idents.append(s)
+        result["identifier_strings"] = _r21d_name_obfuscation_score(idents)
+        readable = sum(1 for _o, s in extract_strings(data, 6)[:5000]
+                       if " " in s)
+        if readable < 5 and len(data) > 0x20000:
+            result["indicators"].append({
+                "kind": "few_readable_strings", "level": "低",
+                "evidence": f"可讀句子字串僅 {readable} 個（字串可能加密，推定）"})
+    result["rename_suggestions"] = rename_map
+    levels = [i["level"] for i in result["indicators"]]
+    result["grade"] = ("高" if "高" in levels else
+                       "中" if "中" in levels else
+                       "低" if "低" in levels else "未見明顯跡象")
+    result["note"] = ("跡象分級非證明；改名建議為可讀佔位，"
+                      "非原始名稱還原")
+    return result
+
+
+def format_gap_scan_text(data: bytes, path: str = "") -> str:
+    """競品差距子集整合文字報告（packer/.NET/obfuscator）。"""
+    lines = ["=" * 64, "競品功能差距掃描（第二十一輪 D）", "=" * 64]
+    if path:
+        lines.append(f"檔案: {path}（{len(data):,} bytes，靜態分析未執行）")
+    pk = detect_packers(data)
+    lines.append("")
+    lines.append("[Unpacker 第一期：殼偵測]")
+    lines.append(f"  判定: {pk['verdict']}（信心 {pk['confidence']}）")
+    lines.append(f"  解包支援: {pk['unpack_support']}")
+    for sig in pk["signatures"]:
+        lines.append(f"  簽名 {sig['packer']}（{sig['confidence']}）: "
+                     + "；".join(sig["evidence"]))
+    for ind in pk["indicators"]:
+        lines.append(f"  指標[{ind['level']}] {ind['evidence']}")
+    if pk["overlay"]["size"]:
+        lines.append(f"  overlay: {pk['overlay']['size']} B "
+                     f"@0x{pk['overlay']['offset']:X}（--overlay-out 可取出）")
+    dn = parse_dotnet_metadata(data)
+    lines.append("")
+    lines.append("[.NET metadata 基礎解析]")
+    if dn.get("is_dotnet"):
+        lines.append(f"  CLR {dn.get('runtime_version')}、"
+                     f"metadata {dn.get('metadata_version')}、"
+                     f"{'64' if dn.get('is64') else '32'} 位元、"
+                     f"ILOnly={dn.get('il_only')}")
+        lines.append(f"  streams: {', '.join(dn.get('streams', {}))}")
+        lines.append(f"  表格計數: {dn.get('table_counts', {})}")
+        lines.append(f"  #US 字串 {dn.get('user_string_count', 0)} 個；"
+                     f"TypeDef {len(dn.get('typedefs', []))}、"
+                     f"MethodDef {len(dn.get('methods', []))}（列名上限內）")
+        for t in dn.get("typedefs", [])[:20]:
+            lines.append(f"    type {t.get('namespace', '')}."
+                         f"{t.get('name', '')}")
+        lines.append(f"  {dn.get('note', '')}")
+    else:
+        lines.append(f"  {dn.get('error', '非 .NET 組件')}")
+    ob = detect_obfuscation(data)
+    lines.append("")
+    lines.append("[Obfuscator 偵測與還原輔助]")
+    lines.append(f"  跡象分級: {ob['grade']}")
+    for ind in ob["indicators"]:
+        lines.append(f"  指標[{ind['level']}] {ind['evidence']}")
+    if ob.get("rename_suggestions"):
+        lines.append(f"  改名佔位建議 {len(ob['rename_suggestions'])} 筆"
+                     "（--rename-map-out 匯出 JSON，非原名還原）")
+    lines.append(f"  {ob['note']}")
+    return "\n".join(lines)
+
+
 def get_procedure_code(a: "VBAnalysis", object_name: str, method_name: str) -> Optional[str]:
     """取得指定程序還原敘述文字（AI 助手/CLI 共用）；找不到回傳 None。"""
     obj = next((o for o in a.objects or [] if o.name == object_name), None)
@@ -54580,10 +56031,133 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--trace-no-infer-argc",
                         action="store_true",
                         help="停用以堆疊平衡推導呼叫 argc")
+
+    # ── 第二十一輪 D：競品差距子集（靜態，不執行樣本）──
+    parser.add_argument("--gap-scan", action="store_true",
+                        help="競品差距掃描：殼偵測＋.NET metadata＋混淆跡象")
+    parser.add_argument("--packer-scan", action="store_true",
+                        help="常見殼靜態偵測（簽名＋結構指標分級）")
+    parser.add_argument("--unpack-out", metavar="FILE",
+                        help="UPX NRV2B 靜態解壓映像另存（非可執行 PE 重建）")
+    parser.add_argument("--overlay-out", metavar="FILE",
+                        help="取出 overlay 附加資料另存")
+    parser.add_argument("--rebuild-pe-out", metavar="FILE",
+                        help="區段重建 PE 另存（raw 重排/補齊，不保證可執行）")
+    parser.add_argument("--dotnet-info", action="store_true",
+                        help=".NET CLR/metadata 基礎解析（非 C# 反編譯）")
+    parser.add_argument("--dotnet-json", metavar="FILE",
+                        help=".NET metadata 解析結果另存 JSON")
+    parser.add_argument("--obfuscation-scan", action="store_true",
+                        help="混淆跡象偵測（名稱/字串加密/控制流分級）")
+    parser.add_argument("--rename-map-out", metavar="FILE",
+                        help="混淆名稱可讀佔位改名建議 JSON（非原名還原）")
     args = parser.parse_args(argv)
 
     if args.compare_source and not args.decompile:
         parser.error("--compare-source 必須搭配 --decompile DIR")
+
+
+    _gap_mode = bool(args.gap_scan or args.packer_scan or args.unpack_out
+                     or args.overlay_out or args.rebuild_pe_out
+                     or args.dotnet_info or args.dotnet_json
+                     or args.obfuscation_scan or args.rename_map_out)
+    if _gap_mode:
+        if not args.file:
+            parser.error("競品差距掃描需要指定要分析的檔案")
+        try:
+            _raw = Path(args.file).read_bytes()
+        except OSError as e:
+            print(f"錯誤: {e}", file=sys.stderr)
+            return 2
+        _gap_rc = 0
+        try:
+            if args.gap_scan:
+                print(format_gap_scan_text(_raw, args.file))
+            if args.packer_scan and not args.gap_scan:
+                _pk = detect_packers(_raw)
+                print(f"殼偵測: {_pk['verdict']}（信心 {_pk['confidence']}）")
+                print(f"解包支援: {_pk['unpack_support']}")
+                for _sig in _pk["signatures"]:
+                    print(f"  {_sig['packer']}（{_sig['confidence']}）: "
+                          + "；".join(_sig["evidence"]))
+                for _ind in _pk["indicators"]:
+                    print(f"  指標[{_ind['level']}] {_ind['evidence']}")
+            if args.unpack_out:
+                _un = unpack_upx_static(_raw)
+                if not _un.get("ok"):
+                    print(f"錯誤: {_un.get('error')}", file=sys.stderr)
+                    _gap_rc = 1
+                else:
+                    Path(args.unpack_out).parent.mkdir(
+                        parents=True, exist_ok=True)
+                    Path(args.unpack_out).write_bytes(_un["image"])
+                    print(f"UPX NRV2B 解壓映像: {args.unpack_out}"
+                          f"（{len(_un['image']):,} bytes，{_un['note']}）")
+                    for _w in _un.get("warnings", []):
+                        print(f"  警告: {_w}")
+            if args.overlay_out:
+                _ov = extract_overlay(_raw)
+                Path(args.overlay_out).parent.mkdir(
+                    parents=True, exist_ok=True)
+                Path(args.overlay_out).write_bytes(_ov)
+                print(f"overlay: {args.overlay_out}（{len(_ov):,} bytes）")
+            if args.rebuild_pe_out:
+                _rb = rebuild_pe_sections(_raw)
+                Path(args.rebuild_pe_out).parent.mkdir(
+                    parents=True, exist_ok=True)
+                Path(args.rebuild_pe_out).write_bytes(_rb["data"])
+                print(f"區段重建 PE: {args.rebuild_pe_out}"
+                      f"（{len(_rb['data']):,} bytes，不保證可執行）")
+                for _n in _rb["notes"]:
+                    print(f"  {_n}")
+            if args.dotnet_info and not args.gap_scan:
+                _dn = parse_dotnet_metadata(_raw)
+                if _dn.get("is_dotnet"):
+                    print(f".NET CLR {_dn.get('runtime_version')}、"
+                          f"metadata {_dn.get('metadata_version')}、"
+                          f"表格 {_dn.get('table_counts', {})}")
+                    print(f"#US 字串 {_dn.get('user_string_count', 0)} 個；"
+                          f"{_dn.get('note', '')}")
+                else:
+                    print(_dn.get("error", "非 .NET 組件"))
+            if args.dotnet_json:
+                _dn = parse_dotnet_metadata(_raw)
+                Path(args.dotnet_json).parent.mkdir(
+                    parents=True, exist_ok=True)
+                Path(args.dotnet_json).write_text(
+                    json.dumps(_dn, ensure_ascii=False, indent=1,
+                               default=str), encoding="utf-8")
+                print(f".NET metadata JSON: {args.dotnet_json}")
+            if args.obfuscation_scan and not args.gap_scan:
+                _ob = detect_obfuscation(_raw)
+                print(f"混淆跡象分級: {_ob['grade']}")
+                for _ind in _ob["indicators"]:
+                    print(f"  指標[{_ind['level']}] {_ind['evidence']}")
+                print(_ob["note"])
+            if args.rename_map_out:
+                _ob = detect_obfuscation(_raw)
+                Path(args.rename_map_out).parent.mkdir(
+                    parents=True, exist_ok=True)
+                Path(args.rename_map_out).write_text(
+                    json.dumps(_ob.get("rename_suggestions", {}),
+                               ensure_ascii=False, indent=1),
+                    encoding="utf-8")
+                print(f"改名佔位建議: {args.rename_map_out}"
+                      f"（{len(_ob.get('rename_suggestions', {}))} 筆，"
+                      "非原名還原）")
+        except (ValueError, OSError) as e:
+            print(f"錯誤: {e}", file=sys.stderr)
+            return 2
+        _other_cli = bool(args.dump or args.export or args.decompile
+                          or args.evidence or args.compare_source
+                          or args.strings_xref or args.hex_patch
+                          or args.export_map or args.export_ida
+                          or args.export_hiew or args.export_single
+                          or args.analytic or args.analytic_json
+                          or args.ai_explain or args.ai_rename
+                          or args.ai_cleanup or args.trace)
+        if not _other_cli and not args.gui:
+            return _gap_rc
 
     cli_mode = bool(args.dump or args.export or args.decompile or args.evidence
                     or args.compare_source or args.strings_xref
