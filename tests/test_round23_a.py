@@ -8,6 +8,8 @@
 # - aPLib codec + AP32（CRC32 雙驗證）合成往返與自動路徑；
 #   FSG/MEW/PECompact/MPRESS/Petite/NSPack 本體維持
 #   detection-only 並附原因（無真樣本不假裝解包）。
+#   第二十五輪 B：Petite 2.x/MPRESS PE32+ 已自動解包，
+#   PECompact/NSPack 明確中文錯誤，見下方測試註解。
 # 執行：VB6_TOOL=reports/round23_a_work/vb6_tool.py \
 #       python3 reports/round23_a_work/test_round23_a.py
 import binascii
@@ -521,24 +523,37 @@ class TestAplib(unittest.TestCase):
 
 class TestDetectionOnlyHonesty(unittest.TestCase):
     def test_other_packers_detection_only_with_reason(self):
-        cases = [(".MPRESS1", "MPRESS", "LZMAT"),
-                 ("PEC2", "PECompact", "CODEC"),
-                 (".fsg", "FSG", "aPLib"),
-                 (".mew", "MEW", "aPLib"),
-                 (".petite", "Petite", "detection-only"),
-                 ("petite", "Petite", "detection-only"),
-                 (".nsp0", "NSPack", "detection-only"),
-                 (".upx0", "WinUpack", "aPLib")]
-        for sec, packer, needle in cases:
+        # 第二十五輪 B 更新（證據：round25_b_diag 真樣本逐位元組
+        # 對照）：Petite 2.x 已自動解包、MPRESS PE32+ LZMAT 已
+        # 自動解包；PECompact/NSPack 維持 detection-only 且
+        # auto_unpack_packed 回 {ok: False} 中文錯誤（不再回
+        # None 默默略過）；合成 Petite 區段 stub 非 2.x 佈局亦
+        # 回 {ok: False} 明示僅偵測，不假裝解包。
+        # (區段, 殼名, 說明關鍵字, auto 行為: none/error)
+        cases = [(".MPRESS1", "MPRESS", "LZMAT", "none"),
+                 ("PEC2", "PECompact", "LZMA", "error"),
+                 (".fsg", "FSG", "aPLib", "none"),
+                 (".mew", "MEW", "aPLib", "none"),
+                 (".petite", "Petite", "自動解包", "error"),
+                 ("petite", "Petite", "自動解包", "error"),
+                 (".nsp0", "NSPack", "detection-only", "error"),
+                 (".upx0", "WinUpack", "aPLib", "none")]
+        for sec, packer, needle, auto in cases:
             data = make_pe([(sec, 0x1000, 0x1000,
                              b"\x90" * 0x200)])
             r = M.detect_packers(data)
             self.assertEqual(r["signatures"][0]["packer"],
                              packer, sec)
-            self.assertIn("僅偵測", r["unpack_support"], sec)
             self.assertIn(needle, r["unpack_support"], sec)
-            # 無 AP32/UPX/ASPack 路徑時不假裝自動解包
-            self.assertIsNone(M.auto_unpack_packed(data), sec)
+            un = M.auto_unpack_packed(data)
+            if auto == "none":
+                # 無可驗證解包路徑時不假裝自動解包
+                self.assertIsNone(un, sec)
+            else:
+                self.assertIsNotNone(un, sec)
+                self.assertFalse(un["ok"], sec)
+                self.assertEqual(un["packer"], packer, sec)
+                self.assertIn("僅偵測", un["error"], sec)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,11 @@
 # VB6 反編譯器（vb6-decompiler）
 
-繁體中文的 VB5 / VB6 反編譯與 GUI 還原工具。單檔 Python 程式 `vb6_tool.py`（69,051 行），
+繁體中文的 VB5 / VB6 反編譯與 GUI 還原工具。單檔 Python 程式 `vb6_tool.py`（75,119 行），
 解析 VB5/VB6 的 P-Code 與 Native 編譯產物，還原 `.vbp` / `.frm` / `.bas` / `.cls`，
 並提供表單設計器預覽、專案樹、P-Code Tracing、Analytic 分析與 AI Helper。
-第二十二至二十四輪新增自動解包（UPX/ASPack/aPLib/FSG/MEW/MPRESS）、.NET IL/結構化 C#/WinForms、Native Tracing、x64 反組譯基礎、字串寫回、API 原型庫與產生混淆器。
+第二十二至二十五輪新增自動解包（UPX/ASPack/aPLib/FSG/MEW/MPRESS/Petite）、.NET IL/結構化 C#/async/lambda/WPF-BAML/WinForms、Native Tracing（MMX/SSE）、x64 模擬、字串寫回、API 原型庫與產生混淆器。
 
-> 本 repo 上架版本：**第二十四輪（round24）**。
+> 本 repo 上架版本：**第二十五輪（round25）**。
 
 ## 定位
 
@@ -32,36 +32,37 @@
 - **Analytic**：九分類統計分析。
 - **AI Helper**：Ollama / OpenAI / mock 後端，解釋、改名、清理建議（真模型需自備端點）。
 - **Tracing**：P-Code 程序模擬軌跡、跨程序遞迴、斷點/監看/軌跡匯出。
-- **自動解包**：開檔偵測 UPX（NRV2B/2D/2E、LZMA）/ASPack/aPLib/FSG/MEW/MPRESS
-  自動靜態解包再解析（GUI+CLI，狀態明示）；PECompact/Petite/NSPack 目前僅偵測，明標。
+- **自動解包**：開檔偵測 UPX（NRV2B/2D/2E、LZMA）/ASPack/aPLib/FSG/MEW/MPRESS/Petite
+  自動靜態解包再解析（GUI+CLI，狀態明示）；PECompact/NSPack 目前僅偵測（明確中文錯誤），明標。
 - **Obfuscator**：偵測與還原輔助（簽名、名稱混淆評分、改名建議）＋產生混淆器
   （名稱混淆＋字串加密＋還原驗證；不保證可編譯，明標）。
-- **.NET**：metadata 解析、IL 反組譯、結構化 C# 偽碼、WinForms 控件樹還原；
-  WPF/BAML 僅偵測，async/lambda 結構化未做。
-- **Native Tracing / x64**：x86-32 子集模擬（外部呼叫 stub、不執行樣本）、
-  x64 PE32+ 解析與反組譯基礎（真 x64 樣本未測，明標）。
+- **.NET**：metadata 解析、IL 反組譯、結構化 C# 偽碼、async/iterator 狀態機與 lambda/closure 還原、
+  WinForms 控件樹還原（真 KeePass 驗證）、WPF/BAML 解析（真 MahApps 驗證）。
+- **Native Tracing / x64**：x86-32 模擬含 MMX/SSE/SSE2–4.1/SSSE3/FPU（外部呼叫 stub、不執行樣本）、
+  x64 PE32+ 解析、反組譯與模擬基礎（真 Python 3.12 樣本 20,000 步未支援 0；AVX 僅解長度，明標）。
 - **字串寫回 / API 原型**：字串編輯只動副本拒覆寫原檔；API 原型庫 753 支＋呼叫註解。
 - **競品差距矩陣**：22 項（已有 10／部分 12／未做 0；部分多為子集），見
-  [reports/round24_gap_matrix.md](reports/round24_gap_matrix.md)；
+  [reports/round25_gap_matrix.md](reports/round25_gap_matrix.md)；
   廠商宣稱與實測分開，付費版未實測、不宣稱超越。
 - **繁中 GUI**：tkinter 介面，設計器縮放、屬性/事件面板、窗格最小寬度防截斷。
 
-## 量化（第二十四輪，嚴格口徑，approx 不算 correct）
+## 量化（第二十五輪，嚴格口徑，approx 不算 correct）
 
 以真 VB5/VB6 樣本（P-Code/Native、多支附原始碼 ground-truth 對帳）量測，
 四模式（before/measureonly/drawonly/full）防灌水對照見
-[reports/round24_report_final.md](reports/round24_report_final.md)：
+[reports/round25_report_final.md](reports/round25_report_final.md)：
 
 | 指標 | 結果 |
 |---|---|
+| GUI 預覽 correct%（全 139 支） | **96.90%**，fail **0** |
 | GUI 預覽 correct%（全 126 支） | **96.87%**，fail **0** |
 | GUI 預覽 correct%（全 102 支） | **96.76%**，fail **0** |
-| 第二十三輪新 13 支 | **99.21%**，fail **0** |
+| 第二十五輪新 13 支 | **99.14%**，fail **0** |
 | OCX 內部外觀 correct | **84.1%**（243/289，第十六輪口徑） |
 | 座標繪製誤差 | 四邊平均 **0.0004px** |
 | 字體 AutoSize 誤差 | MAE **3.336px** |
 | 事件名→位址正確率 | 三支校準樣本全 **100%** |
-| 回歸 | 743 項測試全過（5 skipped）；PhotoDemon OOM 已修復（峰值 242MB、exit 0） |
+| 回歸 | 810 項測試全過（5 skipped）；PhotoDemon OOM 已修復（峰值 242MB、exit 0） |
 
 剩餘 approx 主因是 pd\* owner-drawn 控件（外觀由程式碼繪製，靜態原理上限，拒絕灌分）、
 字體 locale 推定與系統色主題相依。不宣稱 100%，不宣稱超越付費版工具（未實測）。
@@ -132,8 +133,8 @@ python3 vb6_tool.py 目標.exe --gui
 5. 要理解單一程序：`--trace 物件.方法` 取得 P-Code 模擬軌跡（外部呼叫 stub，不執行目標）。
 6. 輸入格式：VB5/VB6 編譯的 PE（exe/dll/ocx），P-Code 與 Native 皆可；
    .NET 程式可用 `--dotnet-info` / `--dotnet-il` / `--dotnet-csharp-structured` / `--winforms`。
-   加殼程式開檔自動靜態解包（UPX/ASPack/aPLib/FSG/MEW/MPRESS）再解析；
-   PECompact/Petite/NSPack 目前僅偵測。
+   加殼程式開檔自動靜態解包（UPX/ASPack/aPLib/FSG/MEW/MPRESS/Petite）再解析；
+   PECompact/NSPack 目前僅偵測。
 7. 輸出為文字檔與資料夾，無需網路；不要執行目標 exe，只靜態分析。
 8. 還原結果中標示推定/近似的部分不可當作原版事實引用。
 
@@ -142,8 +143,8 @@ python3 vb6_tool.py 目標.exe --gui
 - pd\* owner-drawn 控件真外觀為靜態上限（程式碼繪製）。
 - 繁中 P-Code 真樣本仍未取得（繁中樣本實測全 Native）；FlatScrollBar/MonthView 變異樣本未取得。
 - 部分 OCX 旗標未持久化於檔案（UpDown Enabled 等），維持未解不臆測。
-- .NET async/lambda 結構化、WPF/BAML 還原未做；WinForms 無真樣本（合成驗證，明標）。
-  PECompact/Petite/NSPack 僅偵測；Native 完整模擬/MMX、x64 模擬未做。
+- .NET delegate 型別推論、WPF known type/property 名稱表、.NET Analytic 未做。
+  PECompact/NSPack 僅偵測；AVX 模擬、SEH 未做。
 - Native 高階還原品質、Windows 真機 GUI 未完全驗證；付費版工具未實測。
 - AI Helper 真模型（Ollama/OpenAI）需自備端點，未內建模型。
 

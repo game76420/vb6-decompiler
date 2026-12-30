@@ -251,10 +251,17 @@ class TestNativeTraceSynthetic(unittest.TestCase):
         r = M.trace_native_bytes(hx("d6" "c3"))
         self.assertEqual(r["status"], "unsupported")
         self.assertEqual(r["stats"]["unsupported"], 1)
-        # fptan = d9 f2 超越函數未模擬明標
-        r2 = M.trace_native_bytes(hx("d9f2" "c3"))
-        self.assertEqual(r2["status"], "unsupported")
-        self.assertIn("fpu", r2["status_note"])
+        # 第二十五輪 C 更新（證據：round25_c_diag FPU 補齊）：
+        # fptan = d9 f2 已模擬（fld1; fptan; ret -> tan(1), 1.0），
+        # 不再是未支援；真正未支援改測 AES（66 0f 38 db c0
+        # aesimc xmm0,xmm0，僅解碼不模擬明標）。
+        r2 = M.trace_native_bytes(hx("d9e8" "d9f2" "c3"))
+        self.assertEqual(r2["status"], "returned")
+        self.assertAlmostEqual(r2["fpu_stack"][0],
+                               1.5574077246549023, places=12)
+        self.assertEqual(r2["fpu_stack"][1], 1.0)
+        r3 = M.trace_native_bytes(hx("660f38dbc0" "c3"))
+        self.assertEqual(r3["status"], "unsupported")
 
     def test_fpu_subset(self):
         # fld1; fld1; faddp st(1),st (de c1); fistp dword [0x404000]
