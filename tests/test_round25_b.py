@@ -111,19 +111,18 @@ class TestMpress64(unittest.TestCase):
 
 class TestDetectionOnly(unittest.TestCase):
     def test_pecompact_detection_only(self):
+        # 第二十六輪 B：PECompact 2.x LZMA 已自動解包
         for name in ("pecompact279_packed.exe",
                      "lbop20_pecompact.exe"):
             r = vb6.auto_unpack_packed(sample(name))
-            self.assertFalse(r["ok"])
+            self.assertTrue(r["ok"], r)
             self.assertEqual(r["packer"], "PECompact")
-            self.assertIn("僅偵測", r["error"])
-            self.assertIn("LZMA", r["error"])
 
     def test_nspack_detection_only(self):
+        # 第二十六輪 B：NSPack 2.3 已自動解包
         r = vb6.auto_unpack_packed(sample("nspack23_packed.exe"))
-        self.assertFalse(r["ok"])
+        self.assertTrue(r["ok"], r)
         self.assertEqual(r["packer"], "NSPack")
-        self.assertIn("僅偵測", r["error"])
 
     def test_basic_not_packed(self):
         self.assertIsNone(

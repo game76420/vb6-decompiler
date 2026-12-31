@@ -1043,6 +1043,9 @@ class VBAnalysis:
     md5: str = ""
     filesize: int = 0
     vb_runtime: str = ""  # 第五輪: "VB6"/"VB5"/""（匯入 DLL 判定，VB5 未實測）
+    vb4_header: Any = None  # 第三十輪 A：VB4Header
+    vb4_project: Any = None  # 第三十輪 A：VB4ProjectInfo
+    vb4_external: List[Dict[str, str]] = field(default_factory=list)
     unpack_info: str = ""  # 自動解包說明（如已自動解 UPX NRV2D 後解析）
 
 
@@ -1245,6 +1248,10 @@ def detect_vb_runtime_version(pe: "PEInfo") -> str:
                            or [])}
     except Exception:
         dlls = set()
+    if any("VB40032" in d for d in dlls):
+        return "VB4"
+    if any("VB40016" in d for d in dlls):
+        return "VB4-16"
     if any("MSVBVM50" in d for d in dlls):
         return "VB5"
     if any("MSVBVM60" in d for d in dlls):
@@ -1252,8 +1259,485 @@ def detect_vb_runtime_version(pe: "PEInfo") -> str:
     return ""
 
 
+# ════════════════════════════════════════════════════════════════════
+#  第三十輪 A 線：VB4 32 位元（VB40032.DLL / PE）支援
+#  結構知識參照公開資料（Semi VB Decompiler modVB4 型別定義、
+#  gist vb4-struct；該 repo 無 LICENSE 檔，僅參照格式知識、
+#  本實作為自己寫碼），逐欄位以 4 支真樣本
+#  （3DMAZE/EzFTP/Atomic 附原始碼 GT、YahtC 無 GT）證據定案，
+#  推定欄位明標。VB4 16 位元（NE/VB40016）只偵測不解析。
+# ════════════════════════════════════════════════════════════════════
+
+VB4_HEADER_SIGNATURE = bytes([0x81, 0x35, 0x54, 0xB6])
+VB4_16BIT_MESSAGE = ("VB4 16 位元尚未支援，排後續"
+                     "（NE/VB40016 只偵測、不解析）")
+
+
+@dataclass
+class VB4Header:
+    signature: bytes
+    compiler_version: int          # +0x04 u16（4 支皆 0x0976）
+    language_id: int               # +0x24 u16（0x0409）
+    sub_main_va: int               # +0x2C（0=由表單啟動，4 支皆 0）
+    project_info_va: int           # +0x30
+    mdl_int_ctls: int              # +0x34 u32（推定：內建控件旗標）
+    mdl_int_ctls2: int             # +0x38 u32（推定）
+    exe_name: str                  # +0x60 起依長度欄位連續字串
+    project_title: str
+    help_file: str
+    project_name: str
+    form_count: int                # +0x48 u16
+    external_count: int            # +0x4C u16
+    external_record_size: int      # +0x4E u16（4 支皆 0xB0）
+    gui_table_va: int              # +0x50
+    thunk_table_va: int            # +0x54（推定：API thunk 表）
+    external_table_va: int         # +0x58
+    project_info2_va: int          # +0x5C（= ProjectInfo+0x34）
+    file_offset: int
+
+
+@dataclass
+class VB4ProjectInfo:
+    language_id: int               # +0x00 u32
+    module_count: int              # +0x08 u16（模組/類別，推定合併）
+    form_count: int                # +0x0A u16
+    module_table_va: int           # +0x0C（模組描述子指標陣列，0=無）
+    form_table_va: int             # +0x10（表單描述子指標陣列）
+    code_end_va: int               # +0x14（推定）
+    object_count_raw: int          # +0x1C（語意未定案，原樣保留）
+    project_name: str              # PI2+0x0C 相對偏移字串
+    project_path: str              # PI2+0x10 相對偏移字串
+    file_offset: int
+
+
+def detect_vb4_16bit(data: bytes) -> bool:
+    """NE 映像且含 VB40016 字串 → VB4 16 位元（只偵測）。"""
+    try:
+        if len(data) < 0x40 or data[:2] != b"MZ":
+            return False
+        e_lfanew = u32(data, 0x3C)
+        if e_lfanew + 2 > len(data):
+            return False
+        if data[e_lfanew:e_lfanew + 2] != b"NE":
+            return False
+        return b"VB40016" in data.upper()
+    except Exception:
+        return False
+
+
+def find_vb4_header_offset(pe: PEInfo) -> Optional[int]:
+    """入口 thunk push <header VA>；call，驗證 VB4 簽名。"""
+    data = pe.data
+    ep = pe.rva_to_offset(pe.entry_rva)
+    if ep is None or ep + 10 > len(data):
+        return None
+    for i in range(ep, min(ep + 32, len(data) - 5)):
+        if data[i] == 0x68:
+            off = pe.va_to_offset(u32(data, i + 1))
+            if off is not None and \
+                    data[off:off + 4] == VB4_HEADER_SIGNATURE:
+                return off
+    return None
+
+
+def parse_vb4_header(pe: PEInfo, off: int) -> VB4Header:
+    data = pe.data
+    if off < 0 or off + 0x60 > len(data):
+        raise ValueError("VB4 header 超出檔案範圍")
+    if data[off:off + 4] != VB4_HEADER_SIGNATURE:
+        raise ValueError("VB4 header 簽名錯誤")
+    # +0x40 起四個 u16 長度（含 NUL），字串自 +0x60 連續排列：
+    # ExeName / ProjectTitle / HelpFile / ProjectName（GT 證實）
+    lengths = [u16(data, off + 0x40 + 2 * i) for i in range(4)]
+    strings: List[str] = []
+    p = off + 0x60
+    for ln in lengths:
+        if ln <= 0 or ln > 1024 or p + ln > len(data):
+            strings.append("")
+            continue
+        raw = data[p:p + ln].split(b"\x00")[0]
+        strings.append(raw.decode("cp1252", errors="replace"))
+        p += ln
+    return VB4Header(
+        signature=data[off:off + 4],
+        compiler_version=u16(data, off + 4),
+        language_id=u16(data, off + 0x24),
+        sub_main_va=u32(data, off + 0x2C),
+        project_info_va=u32(data, off + 0x30),
+        mdl_int_ctls=u32(data, off + 0x34),
+        mdl_int_ctls2=u32(data, off + 0x38),
+        exe_name=strings[0], project_title=strings[1],
+        help_file=strings[2], project_name=strings[3],
+        form_count=u16(data, off + 0x48),
+        external_count=u16(data, off + 0x4C),
+        external_record_size=u16(data, off + 0x4E),
+        gui_table_va=u32(data, off + 0x50),
+        thunk_table_va=u32(data, off + 0x54),
+        external_table_va=u32(data, off + 0x58),
+        project_info2_va=u32(data, off + 0x5C),
+        file_offset=off,
+    )
+
+
+def parse_vb4_project_info(pe: PEInfo, hdr: VB4Header) -> VB4ProjectInfo:
+    data = pe.data
+    off = pe.va_to_offset(hdr.project_info_va)
+    if off is None or off + 0x34 > len(data):
+        raise ValueError("無法定位 VB4 ProjectInfo")
+    name = path = ""
+    pi2 = pe.va_to_offset(hdr.project_info2_va) \
+        if hdr.project_info2_va else None
+    if pi2 is not None and pi2 + 0x18 <= len(data):
+        for rel_off, is_name in ((0x0C, True), (0x10, False)):
+            rel = u32(data, pi2 + rel_off)
+            if 0 < rel <= 0x1000 and pi2 + rel < len(data):
+                s = read_c_string(data, pi2 + rel, 260)
+                if s and all(c.isprintable() for c in s) \
+                        and (is_name or "\\" in s):
+                    if is_name:
+                        name = s
+                    else:
+                        path = s
+    return VB4ProjectInfo(
+        language_id=u32(data, off),
+        module_count=u16(data, off + 8),
+        form_count=u16(data, off + 0x0A),
+        module_table_va=u32(data, off + 0x0C),
+        form_table_va=u32(data, off + 0x10),
+        code_end_va=u32(data, off + 0x14),
+        object_count_raw=u32(data, off + 0x1C),
+        project_name=name, project_path=path, file_offset=off,
+    )
+
+
+def parse_vb4_external_components(pe: PEInfo,
+                                  hdr: VB4Header) -> List[Dict[str, str]]:
+    """外部元件表：每筆以 OCX/DLL 檔名 + ProgID 字串對出現
+    （首筆檔名在表+0xA4，後續筆距不定，依 external_count
+    順序掃描字串對；GUID 區不解讀）。"""
+    import re as _re
+    out: List[Dict[str, str]] = []
+    off = pe.va_to_offset(hdr.external_table_va) \
+        if hdr.external_table_va else None
+    if off is None or hdr.external_count <= 0:
+        return out
+    seg = pe.data[off:off + 0x20000]
+    pat = _re.compile(
+        rb"([A-Za-z0-9_]+\.(?:OCX|DLL))\x00"
+        rb"([A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*)\x00",
+        _re.IGNORECASE)
+    seen = set()
+    for m in pat.finditer(seg):
+        pair = (m.group(1).decode("ascii", "replace"),
+                m.group(2).decode("ascii", "replace"))
+        if pair in seen:
+            continue
+        seen.add(pair)
+        out.append({"file": pair[0], "progid": pair[1]})
+        if len(out) >= hdr.external_count:
+            break
+    return out
+
+
+# VB4 designer stream：與 VB5/6 同族 TLV，差異（GT 證實）：
+# Caption/Text 字串 tag=0（VB5 為 1；Menu Caption tag=3 同 VB5）、
+# 表單幾何 tag=5 + 4x i32、控件幾何 tag 依類別 + 4x i16。
+_VB4_GEO_TAG = {0: 5, 1: 5, 2: 4, 3: 5, 4: 4, 5: 5, 6: 5, 7: 5,
+                8: 4, 9: 2, 10: 2, 16: 4, 17: 4, 18: 4, 22: 4,
+                24: 3, 37: 3, 38: 3, 255: 3}
+_VB4_TAB_TAG = {0: 0x12, 1: 0x12, 2: 0x12, 3: 0x12, 4: 0x11,
+                5: 0x12, 6: 0x12, 7: 0x13, 8: 0x11, 16: 0x0B,
+                17: 0x0B, 18: 0x0B, 255: 0x0F}
+_VB4_CLASS = {0: "PictureBox", 1: "Label", 2: "TextBox", 3: "Frame",
+              4: "CommandButton", 5: "CheckBox", 6: "OptionButton",
+              7: "ComboBox", 8: "ListBox", 9: "HScrollBar",
+              10: "VScrollBar", 11: "Timer", 13: "Form",
+              16: "DriveListBox", 17: "DirListBox",
+              18: "FileListBox", 19: "Menu", 20: "MDIForm",
+              22: "Shape", 23: "Line", 24: "Image", 37: "Data",
+              38: "OLE", 255: "External"}
+
+
+def _vb4_scan_font(bag: bytes, lo: int, hi: int):
+    """字體條目 [tag][01][charset][00][flags][weight u16]
+    [size u32 = pt*10000][namelen u8][name]（GT 證實）。"""
+    for i in range(lo, max(lo, hi - 12)):
+        if bag[i + 1] != 1 or bag[i + 3] != 0:
+            continue
+        weight = u16(bag, i + 5)
+        size = u32(bag, i + 7)
+        nl = bag[i + 11]
+        if not (100 <= weight <= 1000 and 10000 <= size <= 720000
+                and 1 <= nl <= 40 and i + 12 + nl <= hi):
+            continue
+        raw = bag[i + 12:i + 12 + nl]
+        if all(32 <= c < 127 for c in raw):
+            return {"name": raw.decode("ascii"), "size": size / 10000.0,
+                    "weight": weight, "charset": bag[i + 2],
+                    "flags": bag[i + 4]}
+    return None
+
+
+def parse_vb4_form_bag(bag: bytes) -> Optional[VBForm]:
+    """解析 VB4 表單屬性袋（GUITable aFormPointer 指向處）。
+
+    表頭：FF CC <ver u16=0x2D> <?> <size u32 @+9> <cId @+13>
+    <name_len u16 @+14> <name> 00 <cType 13/20> [Caption tag0]
+    [幾何 tag5 4x i32] [BorderStyle tag0x22] … 控件記錄鏈
+    FF <關係碼…> <size u32> <cId> [array idx] <name> 00 <cType>
+    <屬性 TLV>，下一筆在 size_at+size-1 的 FF。
+    """
+    if len(bag) < 0x20 or bag[:2] != b"\xff\xcc":
+        return None
+    nl = u16(bag, 14)
+    if not (1 <= nl <= 64) or 16 + nl + 1 >= len(bag):
+        return None
+    try:
+        name = bag[16:16 + nl].decode("ascii")
+    except Exception:
+        return None
+    if not name.isidentifier():
+        return None
+    p = 16 + nl + 1
+    ctype = bag[p]
+    p += 1
+    form = VBForm(name=name)
+    form.root_kind = "MDIForm" if ctype == 20 else "Form"
+    form.extra["vb4_bag_version"] = u16(bag, 2)
+    form.extra["vb4_stream_size"] = u32(bag, 9)
+    for _ in range(6):
+        if p >= len(bag):
+            break
+        if bag[p] == 0 and p + 3 <= len(bag):
+            ln = u16(bag, p + 1)
+            if p + 3 + ln < len(bag) and bag[p + 3 + ln] == 0:
+                form.caption = bag[p + 3:p + 3 + ln].decode(
+                    "cp1252", errors="replace")
+                p += 3 + ln + 1
+                continue
+            break
+        if bag[p] == 5 and p + 17 <= len(bag):
+            import struct as _st
+            left, top, width, height = _st.unpack_from("<4i", bag, p + 1)
+            form.client_left, form.client_top = left, top
+            form.client_width, form.client_height = width, height
+            p += 17
+            continue
+        if bag[p] == 0x22 and p + 2 <= len(bag):
+            form.border_style = bag[p + 1]
+            p += 2
+            continue
+        break
+    first = bag.find(b"\xff\x01", p)
+    font = _vb4_scan_font(bag, p, first if first > p else len(bag))
+    if font:
+        form.font_name = font["name"]
+        form.font_size = font["size"]
+        form.font_weight = font["weight"]
+        form.font_charset = font["charset"]
+    # 控件記錄鏈
+    records: List[Dict[str, Any]] = []
+    i = first
+    while 0 <= i < len(bag) - 10 and len(records) < 8192:
+        rec = None
+        for tlen in range(1, 6):
+            toks = list(bag[i + 1:i + 1 + tlen])
+            if not toks or not all(t in (1, 2, 3, 4, 5) for t in toks):
+                break
+            if toks[-1] == 4:
+                rec = ("end", toks)
+                break
+            size_at = i + 1 + tlen
+            if size_at + 5 > len(bag):
+                break
+            raw = u32(bag, size_at)
+            is_array = bool(raw & 0x80000000)
+            sz = raw & 0x7FFFFFFF
+            if not (8 <= sz <= len(bag) - size_at + 16):
+                continue
+            at = size_at + 4
+            cidx = bag[at]
+            at += 1
+            aidx = -1
+            if is_array:
+                if at + 2 > len(bag):
+                    continue
+                aidx = u16(bag, at)
+                at += 2
+            if at + 2 > len(bag):
+                continue
+            cnl = u16(bag, at)
+            if not (1 <= cnl <= 64) or at + 2 + cnl + 1 > len(bag):
+                continue
+            raw_name = bag[at + 2:at + 2 + cnl]
+            if not raw_name.isascii() or bag[at + 2 + cnl] != 0:
+                continue
+            cname = raw_name.decode("ascii")
+            if not cname.isidentifier():
+                continue
+            body = at + 2 + cnl + 1
+            if body >= len(bag) or bag[body] not in _VB4_CLASS:
+                continue
+            rec = {"tokens": toks, "size": sz, "cidx": cidx,
+                   "aidx": aidx, "name": cname, "cls": bag[body],
+                   "body_start": body, "size_at": size_at}
+            break
+        if rec is None or isinstance(rec, tuple):
+            break
+        end = min(rec["size_at"] + rec["size"] - 1, len(bag))
+        rec["body"] = bag[rec["body_start"]:end]
+        records.append(rec)
+        nxt = rec["size_at"] + rec["size"] - 1
+        if nxt <= i or nxt >= len(bag):
+            break
+        i = nxt if bag[nxt] == 0xFF else bag.find(b"\xff", nxt, nxt + 8)
+        if i < 0:
+            break
+    # 父子關係（重用 VB5/6 關係碼建樹）
+    path: List[Dict[str, Any]] = []
+    prev = None
+    for rec in records:
+        try:
+            rec["parent"] = _tlv_apply_tokens(path, prev, rec,
+                                               rec["tokens"])
+        except Exception:
+            rec["parent"] = ""
+        prev = rec
+    for rec in records:
+        form.controls.append(_vb4_control_from_record(rec))
+    return form
+
+
+def _vb4_control_from_record(rec: Dict[str, Any]) -> VBControl:
+    import struct as _st
+    b = rec["body"]
+    cls = rec["cls"]
+    class_name = _VB4_CLASS.get(cls, "VBControl")
+    p = 1
+    extra: Dict[str, Any] = {"vb4_cls": cls, "vb4_cidx": rec["cidx"]}
+    if cls == 255 and len(b) >= 3:
+        pl = u16(b, 1)
+        if 3 + pl <= len(b):
+            class_name = b[3:3 + pl].decode("ascii", errors="replace")
+            extra["progid"] = class_name
+            p = 3 + pl + 1
+    ctrl = VBControl(name=rec["name"], class_name=class_name,
+                     index=rec["aidx"], parent=rec.get("parent", ""),
+                     extra=extra)
+    geo_tag = _VB4_GEO_TAG.get(cls)
+    tab_tag = _VB4_TAB_TAG.get(cls)
+    cap_tag = 3 if cls == 19 else 0
+    q = p
+    while q < len(b):
+        tag = b[q]
+        if tag == cap_tag and q + 3 <= len(b) and not ctrl.caption:
+            ln = u16(b, q + 1)
+            if 0 < ln <= 1000 and q + 3 + ln < len(b) \
+                    and b[q + 3 + ln] == 0:
+                ctrl.caption = b[q + 3:q + 3 + ln].decode(
+                    "cp1252", errors="replace")
+                q += 3 + ln + 1
+                continue
+        if geo_tag is not None and tag == geo_tag and q + 9 <= len(b) \
+                and not extra.get("vb4_geometry"):
+            left, top, width, height = _st.unpack_from("<4h", b, q + 1)
+            ctrl.left, ctrl.top = left, top
+            ctrl.width, ctrl.height = width, height
+            extra["vb4_geometry"] = True
+            q += 9
+            continue
+        if tab_tag is not None and tag == tab_tag and q + 3 <= len(b):
+            ctrl.tab_index = u16(b, q + 1)
+            q += 3
+            continue
+        q += 1
+    font = _vb4_scan_font(b, p, len(b))
+    if font:
+        extra["font"] = font
+    return ctrl
+
+
+def analyze_vb4(pe: PEInfo, result: "VBAnalysis") -> "VBAnalysis":
+    """VB4 32 位元分析路徑：header/ProjectInfo/外部元件/
+    表單與控件。P-Code 反組譯未支援，明標不假裝。"""
+    result.vb_runtime = "VB4"
+    off = find_vb4_header_offset(pe)
+    if off is None:
+        result.errors.append(
+            "匯入 VB40032.DLL（VB4 32 位元）但找不到 VB4 header 簽名")
+        return result
+    try:
+        hdr = parse_vb4_header(pe, off)
+    except Exception as e:
+        result.errors.append(f"VB4 header 解析失敗: {e}")
+        return result
+    result.vb4_header = hdr
+    result.project_name = hdr.project_name or hdr.exe_name
+    result.errors.append(
+        "[資訊] 偵測為 VB4 32 位元（匯入 VB40032.DLL）；"
+        "header/ProjectInfo/表單/控件已解析，"
+        "VB4 P-Code 以 VB40032 分派表校正之專用 opcode 表反組譯"
+        "（WORD index*2，與 VB5/6 編號空間不同，不冒充）")
+    pi = None
+    try:
+        pi = parse_vb4_project_info(pe, hdr)
+        result.vb4_project = pi
+        if pi.project_name:
+            result.project_name = pi.project_name
+    except Exception as e:
+        result.errors.append(f"VB4 ProjectInfo 解析失敗: {e}")
+    try:
+        result.vb4_external = parse_vb4_external_components(pe, hdr)
+    except Exception as e:
+        result.errors.append(f"VB4 外部元件解析失敗: {e}")
+    # GUITable：每筆 0x30，uuid@0、index@0x20、表頭長@0x24（推定）、
+    # dataSize@0x28、aFormPointer@0x2C
+    gui_off = pe.va_to_offset(hdr.gui_table_va) if hdr.gui_table_va \
+        else None
+    if gui_off is not None and 0 < hdr.form_count <= 4096:
+        for fi in range(hdr.form_count):
+            g = gui_off + fi * 0x30
+            if g + 0x30 > len(pe.data):
+                break
+            data_size = u32(pe.data, g + 0x28)
+            form_off = pe.va_to_offset(u32(pe.data, g + 0x2C))
+            if form_off is None or data_size <= 0x20:
+                continue
+            bag = pe.data[form_off:form_off + data_size]
+            form = parse_vb4_form_bag(bag)
+            if form is None:
+                result.errors.append(
+                    f"VB4 表單 #{fi} 屬性袋解析失敗")
+                continue
+            form.bag_offset = form_off
+            form.bag_end = form_off + len(bag)
+            form.extra["vb4_gui_index"] = u32(pe.data, g + 0x20)
+            result.forms.append(form)
+            result.objects.append(VBObject(
+                index=len(result.objects), name=form.name,
+                method_count=0, method_names=[],
+                object_info_va=u32(pe.data, g + 0x2C),
+                object_type_hint="Form", proc_code_vas=[],
+                file_offset=form_off))
+    if pi is not None and pi.module_count > 0:
+        # 模組/類別名稱未儲存在 exe（字串池證實），佔位名明標推定
+        for mi in range(min(pi.module_count, 1024)):
+            result.objects.append(VBObject(
+                index=len(result.objects), name=f"Module{mi + 1}",
+                method_count=0, method_names=[], object_info_va=0,
+                object_type_hint="Module（名稱未儲存，佔位推定）",
+                proc_code_vas=[], file_offset=0))
+    return result
+
+
 def compile_mode_label(a: "VBAnalysis") -> str:
     """回傳人類可讀的編譯模式字串。"""
+    if getattr(a, "vb_runtime", "") == "VB4":
+        # VB4 32 位元全 P-Code、無 native 編譯（樣本與 VB40032
+        # 分派表證實）；VB4 16 位元（VB40016/NE）排後續、未支援。
+        return "VB4 32 位元（VB40032.DLL）P-Code（無 native）"
+    if getattr(a, "vb_runtime", "") == "VB4-16":
+        return "VB4 16 位元（VB40016.DLL）未支援（排後續）"
     prefix = (getattr(a, "vb_runtime", "") or "") + " " \
         if getattr(a, "vb_runtime", "") else ""
     if not a.project_info:
@@ -2689,7 +3173,7 @@ def set_current_vb_runtime(version: str) -> str:
     """設定目前樣本 runtime 版本，回傳舊值（供呼叫端還原）。"""
     global _CURRENT_VB_RUNTIME
     old = _CURRENT_VB_RUNTIME
-    _CURRENT_VB_RUNTIME = version if version in ("VB5", "VB6") else ""
+    _CURRENT_VB_RUNTIME = version if version in ("VB4", "VB5", "VB6") else ""
     return old
 
 
@@ -5233,6 +5717,24 @@ def _refine_merge_parsed(pe: PEInfo, form: "VBForm", parsed) -> None:
                                     "align", "buddy_property",
                                     "ocx_prop_ver", "multi_select"):
                             if _wk in (c.extra or {}) and _wk not in prev.extra:
+                                # 第二十八輪 D：structured 啟發式
+                                # max/min/value 單獨出現多為
+                                # named-bag bytes 誤讀（Max=22514
+                                # 遍布 Label/OCX，GT 無 Max）；
+                                # 僅範圍類控件或 min/max/value
+                                # 成對證據時才複製
+                                if _wk in ("max", "min", "value") and (
+                                        (prev.extra or {}).get(
+                                            "ocx_family")
+                                        == "vb_named_bag" or
+                                        (prev.class_name or "").split(".")[-1] not in (
+                                            "HScrollBar", "VScrollBar",
+                                            "FlatScrollBar", "ProgressBar",
+                                            "Slider", "UpDown") and sum(
+                                            _k2 in (c.extra or {})
+                                            for _k2 in ("min", "max",
+                                                        "value")) < 2):
+                                    continue
                                 prev.extra[_wk] = c.extra[_wk]
                         continue
                     # 補 caption / extra，不改已正確的幾何與 parent
@@ -10233,14 +10735,29 @@ def _ocx_named_bag(b):
                             val = {"picture_blob": raw[lt + 8:lt + 8 + ln]}
                     if val is None:
                         val = {}
+            elif vt == 6:
+                # VT_CY：int64 / 10000（VB Currency；字級常用，
+                # r27_advgrid FontSize 8.25=82500 GT 全等）
+                val = int.from_bytes(raw[:8], "little",
+                                     signed=True) / 10000.0
             elif vt == 7:
-                val = {"_vt": 7, "_raw": raw[:8].hex()}
+                # VT_DATE：double 天數（1899-12-30 起算；
+                # r27_advgrid EDate=44990 GT 全等）
+                val = struct.unpack("<d", raw[:8])[0]
+            elif vt == 17:
+                val = raw[0]
+            elif vt == 18:
+                val = int.from_bytes(raw[:2], "little")
             else:
                 val = {"_vt": vt, "_raw": raw[:16].hex()}
         except Exception:
             val = None
         if name:
-            props[name] = val
+            if name in props and \
+                    type(props[name]) is not type(val):
+                props.setdefault(name + "__dup", []).append(val)
+            else:
+                props[name] = val
         i = vend
         if last:
             break
@@ -10731,14 +11248,29 @@ def _r11_parse_named_bag_v2(b):
                 else:
                     f, _e = _r11_font_at(raw, 0)
                     val = f if f else {}
+            elif vt == 6:
+                # VT_CY：int64 / 10000（VB Currency；字級常用，
+                # r27_advgrid FontSize 8.25=82500 GT 全等）
+                val = int.from_bytes(raw[:8], "little",
+                                     signed=True) / 10000.0
             elif vt == 7:
-                val = {"_vt": 7, "_raw": raw[:8].hex()}
+                # VT_DATE：double 天數（1899-12-30 起算；
+                # r27_advgrid EDate=44990 GT 全等）
+                val = struct.unpack("<d", raw[:8])[0]
+            elif vt == 17:
+                val = raw[0]
+            elif vt == 18:
+                val = int.from_bytes(raw[:2], "little")
             else:
                 val = {"_vt": vt, "_raw": raw[:16].hex()}
         except Exception:
             val = None
         if name:
-            props[name] = val
+            if name in props and \
+                    type(props[name]) is not type(val):
+                props.setdefault(name + "__dup", []).append(val)
+            else:
+                props[name] = val
         i = vend
         if last:
             break
@@ -11733,14 +12265,19 @@ def _r18_parse_monthview(b):
     1、高字垃圾）無變異，未定位不寫入。"""
     gi = b.find(_R11_FONT_GUID) if "_R11_FONT_GUID" in globals() \
         else -1
-    if gi < 24:
-        # Font GUID 錨點缺失時退回已知偏移 +144/+148
-        if len(b) < 152:
-            return {}
-        gi = 168
-    # 顏色在 GUID 前 24/20（中間 16B 為旗標/指標區，未定案）
-    fore = _r11__i32(b, gi - 24)
-    back = _r11__i32(b, gi - 20)
+    if len(b) < 152:
+        return {}
+    # 第二十九輪 D（HomeFinance 第四實例）：Fore/BackColor
+    # 為固定偏移 +144/+148（四實例 GT 全等）。舊 GUID 錨定
+    # gi-24/gi-20 在 MonthBack/TitleBack/TrailingForeColor
+    # 非預設時誤讀該三色（HomeFinance gi=180，舊法 fore=
+    # MonthBackColor 8421376、back=TitleBackColor 49344，
+    # GT Fore=65535/Back=-2147483633）。+152 起若非結束
+    # 標記 0xBDECDE1F，則 +156/+160/+164 依序為
+    # MonthBack/TitleBack/TrailingForeColor（單實例 GT
+    # 全等，列 candidate 不升解析值），標記後移至 +168。
+    fore = _r11__i32(b, 144)
+    back = _r11__i32(b, 148)
     out = {"ocx_family": "monthview_binary",
            "ocx_summary": "MonthView 顏色/CurrentDate 已解"
                           "（ShowToday/ShowWeekNumbers "
@@ -11771,11 +12308,17 @@ def _r18_parse_monthview(b):
             # 兩位元一致時不論順序兩屬性同值（candidate）
             out["show_today_candidate"] = bool(bits[0])
             out["show_week_numbers_candidate"] = bool(bits[0])
+    if len(b) >= 168 and _r11__u32(b, 156) != 0xBDECDE1F:
+        # 可選三色區塊（單實例，candidate）
+        out["month_back_color_candidate"] = _r11__i32(b, 156)
+        out["title_back_color_candidate"] = _r11__i32(b, 160)
+        out["trailing_fore_color_candidate"] = _r11__i32(b, 164)
     if len(b) >= 124:
-        # +120 高字 7 三實例皆同，疑 MaxSelCount 預設 7，
-        # 無 GT 明示變異，列 candidate 不升解析值
-        out["max_sel_count_candidate"] = \
-            (_r11__u32(b, 120) >> 16) & 0xFFFF
+        # +120 高字 MaxSelCount：HomeFinance GT 明示 366
+        # 全等，其餘三例 7（GT 未明示=預設 7），兩值定案
+        # 升解析值（candidate 鍵保留相容）
+        out["max_sel_count"] = (_r11__u32(b, 120) >> 16) & 0xFFFF
+        out["max_sel_count_candidate"] = out["max_sel_count"]
     f, _e = _r11_font_at(b, gi) if gi + 16 <= len(b) else (None, 0)
     if f:
         out["font"] = f
@@ -12027,6 +12570,39 @@ def _r25_parse_wmp(b):
     return out
 
 
+def _r28_evidence_kind(props):
+    """第二十八輪 D：named-bag 屬性證據判定繪製 kind（非類別名
+    模板）。ExplorerTreeView（indent+itemheight+tree/file/folder
+    屬性）、hyperlink 型（url+text）、label+edit 複合型
+    （labelposition+labelvisible）三組鍵證據，皆附 GT 樣本
+    核對；無證據回 None，維持佔位框 approx。"""
+    if not isinstance(props, dict):
+        return None
+    keys = set(props)
+    if {"indent", "itemheight"} <= keys and keys & {
+            "treeviewstyle", "fileattributes", "folderattributes"}:
+        return "treeview"
+    if {"url", "text"} <= keys:
+        return "label"
+    if {"labelposition", "labelvisible"} <= keys:
+        return "edit"
+    # 第二十九輪 D（ColorControls GT 核對）：caption+autosize
+    # 為 label 型（LabelW 17 例；CommandButtonW 僅 caption
+    # 不判定，避免與 frame/button 混淆）；maxlength 為
+    # edit 型（TextBoxW 7 例，allowonlynumbers 附帶）；
+    # caption+value+style 為 check 型（CheckBoxW 1 例，
+    # style 單獨出現的 ComboBoxW 不判定）。
+    if {"caption", "autosize"} <= keys:
+        return "label"
+    if "maxlength" in keys:
+        return "edit"
+    if {"caption", "value", "style"} <= keys:
+        return "check"
+    # imagelist 型（colourdepth+size）不判定：iconbox 繪製
+    # 產生縮寫文字指令使 font 分母虛增（實測 den+2），不灌分
+    return None
+
+
 def _r11_parse_ocx_blob_v2(progid, blob):
     """增補解析入口：回傳可合併進 extra 的 dict（未知回 {}）。
     主線在 parse_ocx_blob 對應分支呼叫或以本函式覆寫同鍵。"""
@@ -12055,6 +12631,25 @@ def _r11_parse_ocx_blob_v2(progid, blob):
             out["picture_kind"] = "ocx_lt"
         if isinstance(props.get("font"), dict):
             out["font"] = props["font"]
+        _ek = _r28_evidence_kind(props)
+        if _ek:
+            out["evidence_kind"] = _ek
+        _cc = props.get("colcount")
+        if isinstance(_cc, int) and _cc >= 1 and any(
+                f"cap{_i}" in props or f"wdt{_i}" in props
+                for _i in range(_cc + 1)):
+            out["cols"] = _cc
+            out["grid_columns"] = [
+                {"caption": props.get(f"cap{_i}"),
+                 "width_raw": props.get(f"wdt{_i}"),
+                 "align": props.get(f"alg{_i}"),
+                 "button": props.get(f"btn{_i}")}
+                for _i in range(_cc + 1)
+                if f"cap{_i}" in props or f"wdt{_i}" in props]
+            out["ocx_summary"] = (
+                f"named-bag grid cols={_cc} "
+                f"columns={len(out['grid_columns'])}"
+                "（欄寬單位未證實，approx）")
         return out
     fn = {"SSTab": _r11_parse_sstab_v2, "TabStrip": _r11_parse_tabstrip_v2,
           "MSFlexGrid": _r11_parse_msflexgrid, "DataGrid": _r11_parse_datagrid,
@@ -12174,6 +12769,9 @@ def _parse_ocx_blob_r10(progid, blob):
                 out["tabs"] = len(caps)
         if isinstance(props.get("tabcapfont"), dict):
             out["font"] = props["tabcapfont"]
+        _ek = _r28_evidence_kind(props)
+        if _ek:
+            out["evidence_kind"] = _ek
         shown = {k: v for k, v in props.items()
                  if not k.startswith("_") and not isinstance(v, dict)}
         out["ocx_summary"] = "; ".join(f"{k}={v}" for k, v in
@@ -13020,6 +13618,630 @@ def _tlv_apply_tokens(path: List[Dict[str, Any]], prev, rec, toks) -> str:
     else:
         path[:] = [rec]
     return parent
+
+
+
+# ════════════════════════════════════════════════════════════════════
+#  第三十輪 C：VB4 32 位元（VB40032.DLL）事件/預覽/顯示層
+#  證據：4 支附 GT 樣本（3dmaze/easyc/milltime/dswin）+ 3 支無 GT
+#  （blakes7/puffer/siemu）靜態分析；結構欄位以樣本證據為準，
+#  與 A 線（結構解析）/B 線（opcode）整合時由主線裁決衝突。
+#  16 位元（VB40016.DLL/NE）本輪不做，明標未支援排後續。
+# ════════════════════════════════════════════════════════════════════
+
+# runtime control record GUID 首位元組 -> 控件類別
+# （GUID 家族 E98916xx-45DA-101B-B176-08002B336F60，GT 計數吻合；
+#  0x62=HScrollBar/0x6a=VScrollBar/0x72=Timer 經 frmParms 與
+#  frm3DMaze 控件索引逐筆對照更正，非 Form）
+VB4_GUID_CLASS: Dict[int, str] = {
+    0x1A: "PictureBox", 0x22: "Label", 0x2A: "TextBox", 0x32: "Frame",
+    0x3A: "CommandButton", 0x42: "CheckBox", 0x4A: "OptionButton",
+    0x52: "ComboBox", 0x5A: "ListBox", 0x62: "HScrollBar",
+    0x6A: "VScrollBar", 0x72: "Timer", 0x9A: "DirListBox",
+    0xA2: "DriveListBox", 0xAA: "FileListBox", 0xB2: "Menu",
+    0xB3: "MenuItem",
+}
+
+# (類別, payload 槽位偏移) -> 事件名。槽位偏移自記錄起點起算
+# （payload 自 +0x20）。證據：GT 單事件控件聚合 + stub 順序=
+# GT 原始碼程序順序交叉驗證（Form 八槽、VScroll 兩槽）。
+# FileListBox 兩槽順序為推定（單一樣本 Click/DblClick 對）。
+# 未列槽位（CheckBox/OptionButton/ListBox/Frame 等無 GT 實例）
+# 不猜名，於報告明標未知槽位。
+VB4_EVENT_SLOTS: Dict[Tuple[str, int], str] = {
+    ("Form", 0x44): "Load", ("Form", 0x48): "Resize",
+    ("Form", 0x4C): "Unload", ("Form", 0x64): "GotFocus",
+    ("Form", 0x68): "KeyDown", ("Form", 0x74): "LostFocus",
+    ("Form", 0x78): "MouseDown", ("Form", 0x84): "Paint",
+    ("CommandButton", 0x2C): "Click",
+    ("Menu", 0x2C): "Click", ("MenuItem", 0x2C): "Click",
+    ("Label", 0x30): "Click",
+    ("PictureBox", 0x6C): "Paint",
+    ("Timer", 0x2C): "Timer",
+    ("TextBox", 0x2C): "Change", ("TextBox", 0x38): "GotFocus",
+    ("TextBox", 0x40): "KeyPress", ("TextBox", 0x68): "Click",
+    ("ComboBox", 0x30): "Click", ("ComboBox", 0x44): "GotFocus",
+    ("HScrollBar", 0x2C): "Change", ("HScrollBar", 0x4C): "Scroll",
+    ("VScrollBar", 0x2C): "Change", ("VScrollBar", 0x4C): "Scroll",
+    ("FileListBox", 0x2C): "Click", ("FileListBox", 0x30): "DblClick",
+}
+
+VB4_HEADER_SIG = bytes.fromhex("813554b6")
+
+
+def parse_vb4_header_dict(pe: "PEInfo") -> Optional[Dict[str, Any]]:
+    # 第三十輪整合：C 線 dict 版與 A 線 dataclass 版同名，
+    # 改名避免覆寫（A 線 parse_vb4_header(pe, off) 保留）。
+    """VB4 header：entry push imm32 指向，簽名 81 35 54 b6。
+
+    +4 compiler_ver u16（樣本皆 0x976）、+0x24 LangID u16、
+    +0x2c SubMain VA、+0x40..0x46 四個 u16 字串長（含 NUL）：
+    ExeName/SavedName/HelpFile/ProjectName、+0x48 FormCount u16、
+    +0x4c ExternalCount u16、+0x4e 常數 176、+0x50 GuiTable VA、
+    +0x54 物件表 VA、+0x58 外部元件表 VA、+0x5c ProjectInfo VA；
+    +0x60 起四字串依序排列。"""
+    data = pe.data
+    ep = pe.rva_to_offset(pe.entry_rva)
+    if ep is None or ep + 5 > len(data) or data[ep] != 0x68:
+        return None
+    va = u32(data, ep + 1)
+    off = pe.va_to_offset(va)
+    if off is None or off + 0x60 > len(data):
+        return None
+    if data[off:off + 4] != VB4_HEADER_SIG:
+        return None
+    strs: List[str] = []
+    s = off + 0x60
+    for o in (0x40, 0x42, 0x44, 0x46):
+        ln = u16(data, off + o)
+        if ln > 0x1000 or s + ln > len(data):
+            return None
+        strs.append(data[s:s + ln].split(b"\0")[0].decode(
+            "latin1", errors="replace"))
+        s += ln
+    return {
+        "off": off, "va": va, "compiler_ver": u16(data, off + 4),
+        "langid": u16(data, off + 0x24), "sub_main_va": u32(data, off + 0x2C),
+        "form_count": u16(data, off + 0x48),
+        "external_count": u16(data, off + 0x4C),
+        "gui_table_va": u32(data, off + 0x50),
+        "object_table_va": u32(data, off + 0x54),
+        "external_table_va": u32(data, off + 0x58),
+        "project_info_va": u32(data, off + 0x5C),
+        "exe_name": strs[0], "saved_name": strs[1],
+        "help_file": strs[2], "project_name": strs[3],
+    }
+
+
+def _vb4_gui_entries(pe: "PEInfo", hdr: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """GuiTable 每筆 0x30 B：+0 UUID 16B、+0x20 index、+0x24 f24
+    （語意未解，疑事件派發表大小）、+0x28 stream size、
+    +0x2c form stream VA。"""
+    data = pe.data
+    base = pe.va_to_offset(hdr["gui_table_va"])
+    out: List[Dict[str, Any]] = []
+    if base is None:
+        return out
+    for i in range(hdr["form_count"]):
+        o = base + i * 0x30
+        if o + 0x30 > len(data):
+            break
+        idx, f24, size, ptr = struct.unpack_from("<IIII", data, o + 0x20)
+        off = pe.va_to_offset(ptr)
+        if off is None or size == 0 or off + size > len(data):
+            continue
+        out.append({"i": i, "uuid": data[o:o + 16], "idx": idx,
+                    "f24": f24, "size": size, "ptr": ptr, "off": off})
+    return out
+
+
+def _vb4_parse_body(data: bytes, start: int, bound: int):
+    """VB4 控件 body：class byte + TLV entries + 0xFF 分隔/終止。
+
+    與 VB5/6 共用 VB_TAG_TABLE；差異：Caption tag=0（VB6 表為 1）。
+    未知 tag 停在此條目保留已解 entries（鏈由 record size 續行）。"""
+    cls = data[start]
+    i = start + 1
+    entries: List[Dict[str, Any]] = []
+    while i < bound:
+        tag = data[i]
+        if tag == 0xFF:
+            i += 1
+            continue
+        if tag == 0 and VB_TAG_TABLE.get((cls, 1), ("", ""))[0] == "Caption":
+            spec: Optional[Tuple[str, str]] = ("Caption", "str")
+        else:
+            spec = VB_TAG_TABLE.get((cls, tag))
+        if spec is None:
+            return cls, entries, f"unknown_tag_{tag:02x}@{i:#x}"
+        name, fmt = spec
+        ln = _tlv_entry_len(data, i, fmt, bound)
+        if ln is None:
+            return cls, entries, f"overrun_{tag:02x}@{i:#x}"
+        entries.append({"tag": tag, "name": name, "fmt": fmt,
+                        "value": _tlv_decode_value(data, i, fmt, ln),
+                        "offset": i, "len": ln})
+        i += ln
+    return cls, entries, "ok"
+
+
+def _vb4_try_chain(data: bytes, pos: int, end: int):
+    """控件記錄鏈：首筆 FF+token，後續 token 直接接記錄；
+    token 1=子控件、3=兄弟、2=EndParent、5=選單根、4=FormEnd。
+    記錄：size u32（高位元=陣列旗標）、cidx byte、
+    [array_index u16]、namelen u16、name、00、body。"""
+    controls: List[Dict[str, Any]] = []
+    notes: List[str] = []
+    path: List[Dict[str, Any]] = []
+    prev = None
+    while pos < end - 2:
+        if data[pos] == 0xFF:
+            pos += 1
+        toks = None
+        h = None
+        p = pos
+        for tlen in range(1, 6):
+            cand = list(data[pos:pos + tlen])
+            if not cand or not all(t in (1, 2, 3, 4, 5) for t in cand):
+                break
+            if cand[-1] == 4:
+                toks, p = cand, pos + tlen
+                break
+            hh = _tlv_record_header(data, pos + tlen, end)
+            if hh is not None:
+                toks, h, p = cand, hh, pos + tlen
+                break
+        if not toks or toks[-1] == 4:
+            notes.append("FormEnd")
+            break
+        if h is None:
+            notes.append(f"bad_record@{pos:#x}")
+            break
+        rec_end = min(p + h["size"], end)
+        cls, entries, status = _vb4_parse_body(data, h["body_start"], rec_end)
+        rec = {"name": h["name"], "cls": cls, "aidx": h["aidx"],
+               "entries": entries}
+        parent = _tlv_apply_tokens(path, prev, rec, toks)
+        prev = rec
+        controls.append({
+            "name": h["name"], "cidx": h["cidx"], "aidx": h["aidx"],
+            "cls": cls,
+            "class_name": VB_BODY_CLASS.get(cls, f"cls{cls}"),
+            "entries": entries, "status": status, "parent": parent,
+            "parent_index": rec.get("parent_index", -1),
+            "offset": p, "body_start": h["body_start"],
+            "body_end": rec_end,
+        })
+        if p + h["size"] > end:
+            notes.append("record_overrun")
+            break
+        pos = p + h["size"]
+    return controls, notes
+
+
+def _vb4_control_from_rec(rec: Dict[str, Any], codepage: str) -> VBControl:
+    """串流記錄 -> VBControl（extra 鍵名與 VB5/6 TLV 路徑一致，
+    既有 designer 預覽/.frm 產出直接共用）。"""
+    def _s(raw) -> str:
+        if isinstance(raw, str):
+            return raw
+        return _decode_ansi_bytes(bytes(raw or b""), codepage)
+
+    ctrl = VBControl(name=rec["name"], class_name=rec["class_name"],
+                     index=rec["aidx"], parent=rec["parent"],
+                     tab_index=rec["cidx"])
+    ex: Dict[str, Any] = {
+        "formal_bag": True, "tlv_decoded": True, "vb4": True,
+        "_record_offset": rec["offset"],
+        "_body_offset": rec["body_start"],
+        "_body_end_offset": rec["body_end"],
+        "_class_code": int(rec["cls"]),
+        "parent_index": int(rec.get("parent_index", -1)),
+        "vb4_cidx": int(rec["cidx"]),
+    }
+    if rec["status"] != "ok":
+        ex["tlv_partial"] = rec["status"]
+    entries = {e["name"]: e for e in rec["entries"]}
+    if "Caption" in entries:
+        cap = _s(entries["Caption"]["value"])
+        ctrl.caption = "" if _caption_garbage(cap) else cap
+    if "Geometry" in entries:
+        (ctrl.left, ctrl.top, ctrl.width,
+         ctrl.height) = entries["Geometry"]["value"]
+    for e in rec["entries"]:
+        nm, val = e["name"], e["value"]
+        if nm in ("Geometry", "Caption", "Index"):
+            continue
+        if nm == "TabIndex":
+            ctrl.tab_index = int(val)
+            ex["tab_index"] = int(val)
+        elif nm == "Text" and val is not None:
+            ex["text"] = _s(val)
+        elif nm == "Font" and isinstance(val, dict):
+            fname, cs = _decode_font_name(val.get("name_bytes") or b"")
+            if fname:
+                ex["font_name"] = fname
+                ex["font_size"] = round(float(val.get("size") or 0), 2)
+                ex["font_weight"] = int(val.get("weight") or 0)
+                ex["font_bold"] = int(val.get("weight") or 0) >= 700
+                ex["font_charset"] = int(val.get("charset") or cs or 0)
+                if int(val.get("flags") or 0) & 0x04:
+                    ex["font_underline"] = True
+        elif nm == "Picture" and isinstance(val, (bytes, bytearray)):
+            ex["picture_blob"] = bytes(val[1:])
+            ex["picture_kind"] = "frx_lt"
+            ex["frx_framed"] = True
+        elif nm in ("BackColor", "ForeColor", "BorderColor", "MaskColor"):
+            ex[{"BackColor": "back_color", "ForeColor": "fore_color",
+                "BorderColor": "border_color",
+                "MaskColor": "mask_color"}[nm]] = int(val)
+        elif nm in ("Visible", "Enabled"):
+            if int(val) == 0:
+                ex[nm.lower()] = False
+        elif nm in ("Checked", "Default", "Cancel", "AutoSize",
+                    "WordWrap", "TabStop", "UseMnemonic", "Stretch",
+                    "Sorted", "IntegralHeight", "MultiLine", "Locked",
+                    "PopupFlag", "SeparatorFlag", "WindowList"):
+            key = {"AutoSize": "auto_size", "TabStop": "tab_stop",
+                   "UseMnemonic": "use_mnemonic",
+                   "IntegralHeight": "integral_height",
+                   "WordWrap": "word_wrap", "MultiLine": "multiline",
+                   "PopupFlag": "is_popup",
+                   "SeparatorFlag": "separator",
+                   "WindowList": "window_list"}.get(nm, nm.lower())
+            ex[key] = bool(int(val))
+        elif nm in ("Value", "Max", "Min", "SmallChange", "LargeChange",
+                    "Interval", "Alignment", "BorderStyle", "BackStyle",
+                    "Appearance", "Style", "ScrollBars", "MaxLength",
+                    "MousePointer", "Columns", "Shortcut"):
+            ex[nm.lower()] = int(val)
+        elif nm in ("X1", "Y1", "X2", "Y2"):
+            ex[nm.lower()] = int(val)
+        elif nm == "ToolTipText":
+            ex["tool_tip_text"] = _s(val)
+        elif nm == "Tag":
+            ex["tag"] = val if isinstance(val, str) else _s(val)
+        elif nm == "List" and isinstance(val, (bytes, bytearray)):
+            ex["list_blob"] = bytes(val[1:])
+            try:
+                lb = bytes(val[1:])
+                cnt = u16(lb, 0) if len(lb) >= 2 else 0
+                items, j = [], 4
+                for _ in range(cnt):
+                    ln = u16(lb, j)
+                    items.append(_s(lb[j + 2:j + 2 + ln]))
+                    j += 2 + ln
+                if items:
+                    ex["list_items"] = items
+            except Exception:
+                pass
+    if rec["cls"] == 23 and all(k in ex for k in ("x1", "y1", "x2", "y2")):
+        ctrl.left = min(ex["x1"], ex["x2"])
+        ctrl.top = min(ex["y1"], ex["y2"])
+        ctrl.width = abs(ex["x2"] - ex["x1"])
+        ctrl.height = abs(ex["y2"] - ex["y1"])
+    if rec["cls"] == 19:
+        ex["menu_record"] = True
+        ex["menu_decoded"] = True
+        ex["menu_parent_index"] = int(rec.get("parent_index", -1))
+    ctrl.extra = ex
+    return ctrl
+
+
+def _vb4_parse_stream(pe: "PEInfo", gui: Dict[str, Any],
+                      codepage: str) -> Optional[VBForm]:
+    """form stream：FF CC 2D 00 + u32（低位元組=控件記錄數，
+    選單陣列合併計一筆；高 3 位元組=size-5）+ 00 + u32（語意
+    未解）+ 00 + namelen u16 + name + 00；表單屬性 Caption
+    （tag 0x0D 00 len16 str 00）、Client 幾何（tag 0x05 +
+    4×i32 Left/Top/Width/Height）固定在表頭後；其餘屬性含
+    Icon blob 不逐一解碼，控件鏈起點以候選掃描+整鏈驗證
+    （記錄數/FormEnd）定位。"""
+    data = pe.data
+    off, size = gui["off"], gui["size"]
+    end = off + size
+    if size < 0x14 or data[off:off + 4] != b"\xff\xcc\x2d\x00":
+        return None
+    rec_count = data[off + 4]
+    nl = u16(data, off + 0x0E)
+    if not (1 <= nl <= 64) or off + 0x10 + nl >= end:
+        return None
+    name = data[off + 0x10:off + 0x10 + nl].decode(
+        "latin1", errors="replace")
+    form = VBForm(name=name, root_kind="Form", codepage=codepage,
+                  bag_offset=off, bag_end=end)
+    pos = off + 0x10 + nl + 1
+    if pos < end and data[pos] == 0x0D and pos + 4 <= end:
+        sl = u16(data, pos + 2)
+        if pos + 4 + sl <= end:
+            form.caption = _decode_ansi_bytes(
+                data[pos + 4:pos + 4 + sl], codepage)
+            pos += 4 + sl + 1
+    if pos < end and data[pos] == 0x05 and pos + 17 <= end:
+        (form.client_left, form.client_top, form.client_width,
+         form.client_height) = struct.unpack_from("<4i", data, pos + 1)
+        pos += 17
+    candidates = []
+    i = pos
+    while i < end - 8:
+        if data[i] == 0xFF and data[i + 1] in (1, 3, 5) and \
+                _tlv_record_header(data, i + 2, end) is not None:
+            candidates.append(i)
+        i += 1
+    best = None
+    for cand in candidates:
+        ctrls, notes = _vb4_try_chain(data, cand, end)
+        # 陣列元素逐筆展開，記錄數以 (cidx) 去重後與表頭比對
+        n_rec = len({c["cidx"] for c in ctrls})
+        score = (n_rec == rec_count, "FormEnd" in notes, len(ctrls))
+        if best is None or score > best[0]:
+            best = (score, ctrls, notes, cand)
+        if score[0] and score[1]:
+            break
+    notes: List[str] = []
+    if best is not None:
+        notes = best[2]
+        menu_order = 0
+        for rec in best[1]:
+            ctrl = _vb4_control_from_rec(rec, codepage)
+            if rec["cls"] == 19:
+                ctrl.extra["menu_order"] = menu_order
+                menu_order += 1
+                form.menus.append(ctrl.name)
+            form.controls.append(ctrl)
+    form.extra = {"vb4": True, "vb4_gui_uuid": gui["uuid"].hex(),
+                  "vb4_rec_count_hdr": rec_count,
+                  "vb4_chain_notes": notes,
+                  "vb4_f24": gui["f24"]}
+    return form
+
+
+def _vb4_scan_records(pe: "PEInfo") -> List[Dict[str, Any]]:
+    """runtime control/form records：dword 3 + GUID + idx u16 +
+    f u16 + payload size u32 + ptr u32（指向下一控件記錄，
+    鏈尾指向 form record 或 0）+ payload（+0x20 起）。
+    控件記錄 f=3、GUID 家族 1689e9；form record idx/f=0xFFFF、
+    size=0x70、GUID=GuiTable UUID 首位元組+2。"""
+    data = pe.data
+    recs: List[Dict[str, Any]] = []
+    for rec in range(0x400, len(data) - 0x20, 4):
+        if u32(data, rec) != 3:
+            continue
+        idx, f = u16(data, rec + 0x14), u16(data, rec + 0x16)
+        sz = u32(data, rec + 0x18)
+        if sz > 0x2000 or sz % 4 or rec + 0x20 + sz > len(data):
+            continue
+        guid = data[rec + 4:rec + 20]
+        if f == 3 and guid[1:4] == bytes.fromhex("1689e9"):
+            kind = "control"
+        elif idx == 0xFFFF and f == 0xFFFF and sz == 0x70:
+            kind = "form"
+        else:
+            continue
+        recs.append({"off": rec, "guid": guid, "idx": idx, "sz": sz,
+                     "ptr": u32(data, rec + 0x1C), "kind": kind,
+                     "class_name": VB4_GUID_CLASS.get(
+                         guid[0], f"guid{guid[0]:02x}")})
+    return recs
+
+
+def _vb4_scan_stubs(pe: "PEInfo") -> Dict[int, Dict[str, Any]]:
+    """程序 stub：B9 <ecx> 66 3D 33 C9 BA <程序描述子 VA>
+    A1 <...> E9 <rel>，每程序一支。被控件/表單記錄 payload
+    槽位引用者為事件 handler，未引用者為一般程序（或少數
+    事件走其他派發路徑，見 diag 未解）。"""
+    data = pe.data
+    pat = re.compile(
+        rb"\xb9(....)\x66\x3d\x33\xc9\xba(....)\xa1(....)\xe9(....)",
+        re.S)
+    stubs: Dict[int, Dict[str, Any]] = {}
+    for m in pat.finditer(data):
+        off = m.start()
+        va = None
+        for s in pe.sections:
+            if s.raw_ptr <= off < s.raw_ptr + s.raw_size:
+                va = pe.image_base + s.virtual_address + (off - s.raw_ptr)
+                break
+        if va:
+            stubs[va] = {"off": off,
+                         "ecx": struct.unpack("<I", m.group(1))[0],
+                         "edx": struct.unpack("<I", m.group(2))[0]}
+    return stubs
+
+
+def analyze_vb4_into(pe: "PEInfo", result: "VBAnalysis") -> bool:
+    """VB4 32 位元解析填入 VBAnalysis（表單/控件/事件/物件）。
+    程序體（P-Code）還原屬 B 線，本函式只還原事件名->stub VA。"""
+    hdr = parse_vb4_header_dict(pe)
+    if hdr is None:
+        result.errors.append(
+            "偵測為 VB4 32 位元（VB40032.DLL）但 VB4 header "
+            "簽名驗證失敗，無法解析表單/事件")
+        return False
+    result.project_name = hdr["project_name"] or hdr["exe_name"]
+    codepage = {0x409: "cp1252", 0x40A: "cp1252"}.get(
+        hdr["langid"], "cp1252")
+    forms: List[VBForm] = []
+    gui_by_form: Dict[str, Dict[str, Any]] = {}
+    for gui in _vb4_gui_entries(pe, hdr):
+        form = _vb4_parse_stream(pe, gui, codepage)
+        if form is not None:
+            forms.append(form)
+            gui_by_form[form.name] = gui
+    recs = _vb4_scan_records(pe)
+    stubs = _vb4_scan_stubs(pe)
+    by_off = {r["off"]: r for r in recs}
+    frec_by_form: Dict[str, Dict[str, Any]] = {}
+    form_by_frec_off: Dict[int, str] = {}
+    for form in forms:
+        uuid = gui_by_form[form.name]["uuid"]
+        for r in recs:
+            if r["kind"] == "form" and r["guid"][1:] == uuid[1:] and \
+                    r["guid"][0] == (uuid[0] + 2) & 0xFF:
+                frec_by_form[form.name] = r
+                form_by_frec_off[r["off"]] = form.name
+                break
+
+    # 記錄鏈分段歸屬：每表單一條鏈（head 無人指向，鏈含該表單
+    # 控件記錄與 form record）；以 (類別,cidx) 多重集對設計控件
+    # 子集匹配定表單（鏈尾 ptr=0 或 form record 皆可）。
+    _indeg: Dict[int, int] = {}
+    for r in recs:
+        if r["ptr"]:
+            o = pe.va_to_offset(r["ptr"])
+            if o in by_off:
+                _indeg[o] = _indeg.get(o, 0) + 1
+    _have: Dict[str, Any] = {}
+    for form in forms:
+        cnt: Dict[Tuple[str, int], int] = {}
+        for c in form.controls:
+            key = (c.class_name, c.extra.get("vb4_cidx"))
+            cnt[key] = cnt.get(key, 0) + 1
+            if c.class_name == "Menu":
+                k2 = ("MenuItem", c.extra.get("vb4_cidx"))
+                cnt[k2] = cnt.get(k2, 0) + 1
+        _have[form.name] = cnt
+    rec_form: Dict[int, str] = {}
+    for head in recs:
+        if _indeg.get(head["off"], 0) != 0:
+            continue
+        seg: List[Dict[str, Any]] = []
+        cur: Optional[Dict[str, Any]] = head
+        seen: set = set()
+        while cur is not None and cur["off"] not in seen:
+            seen.add(cur["off"])
+            seg.append(cur)
+            o = pe.va_to_offset(cur["ptr"]) if cur["ptr"] else None
+            cur = by_off.get(o) if o is not None else None
+        need: Dict[Tuple[str, int], int] = {}
+        for r in seg:
+            if r["kind"] == "control":
+                k = (r["class_name"], r["idx"])
+                need[k] = need.get(k, 0) + 1
+        scored = []
+        for form in forms:
+            have = _have[form.name]
+            unmatched = sum(n - have.get(k, 0)
+                            for k, n in need.items()
+                            if n > have.get(k, 0))
+            scored.append((unmatched, form.name))
+        scored.sort()
+        chosen = None
+        if scored:
+            best_n = scored[0][0]
+            tied = [nm for n, nm in scored if n == best_n]
+            if len(tied) == 1:
+                chosen = tied[0]
+            else:
+                for r in seg:
+                    if r["kind"] == "form" and \
+                            form_by_frec_off.get(r["off"]) in tied:
+                        chosen = form_by_frec_off[r["off"]]
+                        break
+        if chosen is not None:
+            for r in seg:
+                rec_form[r["off"]] = chosen
+
+    def designer_candidates(form: VBForm, rec: Dict[str, Any]):
+        out = []
+        for c in form.controls:
+            if c.extra.get("vb4_cidx") != rec["idx"]:
+                continue
+            if rec["class_name"] in ("Menu", "MenuItem"):
+                if c.class_name == "Menu":
+                    out.append(c)
+            elif c.class_name == rec["class_name"]:
+                out.append(c)
+        return out
+
+    events_by_form: Dict[str, List[Dict[str, Any]]] = {
+        f.name: [] for f in forms}
+    referenced: set = set()
+    unassigned = 0
+    unknown_slots: List[str] = []
+
+    def add_event(form_name: str, ctrl_name: str, cls: str,
+                  slot: int, stub_va: int) -> None:
+        ev = VB4_EVENT_SLOTS.get((cls, slot))
+        entry = {"control": ctrl_name, "class": cls, "slot": slot,
+                 "event": ev, "stub_va": stub_va,
+                 "name": f"{ctrl_name}_{ev}" if ev else None}
+        lst = events_by_form[form_name]
+        if entry not in lst:
+            lst.append(entry)
+        if ev is None:
+            unknown_slots.append(f"{form_name}.{ctrl_name} "
+                                 f"({cls} 槽位 0x{slot:02X})")
+
+    data = pe.data
+    for rec in recs:
+        slots = []
+        for j in range(0, rec["sz"], 4):
+            val = u32(data, rec["off"] + 0x20 + j)
+            if val in stubs:
+                slots.append((0x20 + j, val))
+                referenced.add(val)
+        if not slots:
+            continue
+        if rec["kind"] == "form":
+            fname = form_by_frec_off.get(rec["off"])
+            if fname is None:
+                unassigned += len(slots)
+                continue
+            for slot, va in slots:
+                add_event(fname, "Form", "Form", slot, va)
+            continue
+        fname = rec_form.get(rec["off"])
+        cands: List[Tuple[VBForm, VBControl]] = []
+        if fname is not None:
+            form = next(f for f in forms if f.name == fname)
+            cands = [(form, c) for c in designer_candidates(form, rec)]
+        if not cands:
+            for form in forms:
+                cands += [(form, c)
+                          for c in designer_candidates(form, rec)]
+            names = {(f.name, c.name) for f, c in cands}
+            if len(names) != 1:
+                unassigned += len(slots)
+                continue
+        form, ctrl = cands[0]
+        for slot, va in slots:
+            add_event(form.name, ctrl.name, rec["class_name"], slot, va)
+
+    objects: List[VBObject] = []
+    for i, form in enumerate(forms):
+        evs = sorted(events_by_form[form.name],
+                     key=lambda e: e["stub_va"])
+        form.extra["vb4_events"] = evs
+        form.event_handlers = [e["name"] for e in evs if e["name"]]
+        frec = frec_by_form.get(form.name)
+        objects.append(VBObject(
+            index=i, name=form.name,
+            method_count=len(form.event_handlers),
+            method_names=list(form.event_handlers),
+            object_info_va=(pe.image_base + 0) if False else 0,
+            object_type_hint="Form",
+            proc_code_vas=[e["stub_va"] for e in evs if e["name"]],
+            file_offset=frec["off"] if frec else form.bag_offset))
+    result.forms = forms
+    result.objects = objects
+    n_ctrls = sum(len(f.controls) for f in forms)
+    n_events = sum(len(f.event_handlers) for f in forms)
+    n_unknown = len(unknown_slots)
+    result.errors.append(
+        "[資訊] VB4 32 位元（VB40032.DLL）；表單 "
+        f"{len(forms)}/{hdr['form_count']}、控件 {n_ctrls}、"
+        f"事件名還原 {n_events}（未知槽位 {n_unknown}、"
+        f"未歸屬槽位 {unassigned}）、程序 stub {len(stubs)}"
+        f"（被事件槽位引用 {len(referenced)}、未引用 "
+        f"{len(stubs) - len(referenced)} 為一般程序或走其他"
+        "派發路徑）；程序體以 VB4 專用 opcode 表反組譯"
+        "（已命名 326/860 支，其餘明標未命名）")
+    if unknown_slots:
+        result.errors.append(
+            "[資訊] VB4 未知事件槽位（無 GT 實例，不猜名）: "
+            + "、".join(sorted(set(unknown_slots))[:20]))
+    return True
 
 
 def parse_bag_tlv_stream(data: bytes, bag: int, bag_end: int):
@@ -14877,7 +16099,13 @@ def parse_form_property_bag(
                        "default", "cancel", "sorted", "columns",
                        "integral_height", "clip_controls", "has_dc",
                        "ole_drop_mode", "ole_drag_mode", "use_mask_color",
-                       "scale_mode", "interval", "word_wrap"):
+                       "scale_mode", "interval", "word_wrap",
+                       # 第二十八輪 D：啟發式掃描把 named-bag
+                       # 內部 bytes（0B F2 57）誤讀為 ScrollBar
+                       # Max=22514，遍布 Label/CommandButton/
+                       # OCX（GT 無 Max）；真 Max/Min 由下方
+                       # TLV 條目或 OCX blob 解析重新寫入
+                       "max", "min"):
                 _ex.pop(_k, None)
             if "Caption" in _entries:
                 _cap = _tlv_str(_entries["Caption"]["value"])
@@ -17911,7 +19139,8 @@ def generate_frm_source(
     # if form.name in ("FrmMain", "frmMain") and "Othello" in (form.caption or ""):
     #     return _generate_othello_frm(form)
     lines: List[str] = []
-    lines.append("VERSION 5.00")
+    lines.append("VERSION 4.00" if (form.extra or {}).get("vb4")
+                 else "VERSION 5.00")
     # OCX Object= ：優先 well-known 對照；再以 ProgID 附近字串推斷 DLL
     seen_ocx = set()
     for c in form.controls:
@@ -19211,6 +20440,7 @@ def _generate_form_code_template(
             "Load", "Unload", "QueryUnload", "Resize", "Activate", "Deactivate",
             "Click", "DblClick", "KeyPress", "KeyDown", "KeyUp",
             "MouseDown", "MouseUp", "MouseMove", "Paint", "Initialize", "Terminate",
+            "GotFocus", "LostFocus",
         }
         if base in ("Form", form.name):
             if suf in _FORM_EVENTS:
@@ -19681,6 +20911,11 @@ def _generate_form_code_template(
             if f"{c.name}_GotFocus" not in events:
                 events.append(f"{c.name}_GotFocus")
 
+    if (form.extra or {}).get("vb4"):
+        # 第三十輪 C：VB4 事件名來自 runtime record 槽位證據，
+        # 不套 VB5/6 companion/重映射啟發式（會加假事件、刪真事件）
+        events = list(form.event_handlers)
+
     # Control arrays: Index property present (even single design-time element)
     # VB6 requires Index As Integer on events when control has Index set.
     array_names = set()
@@ -19738,7 +20973,7 @@ def _generate_form_code_template(
                 continue
             if s.startswith("'"):
                 # Keep only informative recovery comments
-                if any(k in s for k in ("recovered from", "string constants", "vtable", "fields inferred")):
+                if any(k in s for k in ("recovered from", "string constants", "vtable", "fields inferred", "VB4")):
                     comments.append(f"    {s}" if not ln.startswith("    ") else ln)
                 continue
             if _is_noise_line(s):
@@ -20003,7 +21238,7 @@ def _generate_form_code_template(
         body = handler_bodies.get(hname, [])
         useful = [ln for ln in body if ln.strip() and not ln.strip().startswith("'")]
         # 跳過無本體的 Resize/Unload/QueryUnload（常為誤匹配）
-        if not useful and hname in ("Form_Resize", "Form_Unload", "Form_QueryUnload", "Form_Click"):
+        if not useful and not (form.extra or {}).get("vb4") and hname in ("Form_Resize", "Form_Unload", "Form_QueryUnload", "Form_Click"):
             continue
         _emitted_handlers.add(hname)
         # 若 body 空，嘗試不帶重映射前的別名（例如 tbMain_Click → tbMain_ButtonClick）
@@ -20896,6 +22131,22 @@ def write_designer_files(form: "VBForm", out_dir, src_enc: str,
 def generate_vbp_source(a: VBAnalysis) -> str:
     """產生 .vbp 專案檔。"""
     name = a.project_name or "Project1"
+    if getattr(a, "vb_runtime", "") == "VB4":
+        # VB4 .vbp 格式（GT 樣本對照）：Form= 逐表單、無
+        # Reference/Type 行；OCX Object= 未還原不假造。
+        lines = [f"Form={safe_name(f.name)}.frm" for f in a.forms]
+        startup = a.forms[0].name if a.forms else "Form1"
+        lines += [
+            f'Startup="{startup}"',
+            f'ExeName32="{name}.exe"',
+            f'Name="{name}"',
+            'HelpContextID="0"',
+            "StartMode=0",
+            'VersionCompatible32="0"',
+            "MajorVer=1", "MinorVer=0", "RevisionVer=0",
+            "AutoIncrementVer=0", "ServerSupportFiles=0",
+        ]
+        return "\n".join(lines) + "\n"
     is_native = a.project_info.is_native if a.project_info else True
 
     # Startup: 有 Sub Main 則用 Sub Main，否則第一個 Form
@@ -23017,9 +24268,11 @@ _API_PROTO_RAW += [
     ("SHFormatDrive", "shell32", "Long",
      "ByVal hwnd As Long, ByVal drive As Long, ByVal fmtID As Long, "
      "ByVal options As Long"),
+    # R26 D 抽驗修正：lpObject/lpPage 為 LPCWSTR，VB String 會被
+    # ANSI 轉換，改 Long（呼叫端傳 StrPtr）
     ("SHObjectProperties", "shell32", "Long",
      "ByVal hwnd As Long, ByVal dwType As Long, "
-     "ByVal lpObject As String, ByVal lpPage As String"),
+     "ByVal lpObject As Long, ByVal lpPage As Long"),
     # ── ole32 / oleaut32 ──
     ("CoInitialize", "ole32", "Long", "ByVal pvReserved As Long"),
     ("CoInitializeEx", "ole32", "Long",
@@ -23114,7 +24367,8 @@ _API_PROTO_RAW += [
      "ppvObj As Long"),
     ("GetErrorInfo", "oleaut32", "Long",
      "ByVal dwReserved As Long, pperrinfo As Long"),
-    ("SetErrorInfo", "oleaut32", "",
+    # R26 D 抽驗修正：SetErrorInfo 回傳 HRESULT（原誤作 Sub）
+    ("SetErrorInfo", "oleaut32", "Long",
      "ByVal dwReserved As Long, ByVal perrinfo As Long"),
     ("CreateErrorInfo", "oleaut32", "Long", "pperrinfo As Long"),
     # ── winmm ──
@@ -23321,8 +24575,9 @@ _API_PROTO_RAW += [
      "ByVal pCaller As Long, ByVal szURL As String, "
      "ByVal szFileName As String, ByVal cchFileName As Long, "
      "ByVal dwReserved As Long, ByVal lpfnCB As Long"),
+    # R26 D 抽驗修正：szURL 為 LPCWSTR（無 A 版），改 Long（StrPtr）
     ("IsValidURL", "urlmon", "Long",
-     "ByVal pBC As Long, ByVal szURL As String, "
+     "ByVal pBC As Long, ByVal szURL As Long, "
      "ByVal dwReserved As Long"),
     # ── shlwapi ──
     ("PathFileExistsA", "shlwapi", "Long", "ByVal pszPath As String"),
@@ -23477,6 +24732,11 @@ _API_PROTO_RAW += [
 # VB 名與匯出名不同者（關鍵字衝突等）：匯出名 -> VB Declare 名
 _API_VB_NAME_OVERRIDE = {
     "select": "api_select",   # Select 為 VB 關鍵字
+    # R27 C 逐支核對修正：MessageBoxA/W 原皆映射 VB 名
+    # MessageBox，同模組同時宣告會重名編譯錯誤（舊手寫表本為
+    # MessageBoxW，原型庫覆蓋後碰撞）；W 版保留全名，A 版用
+    # 通用名 MessageBox（VB6 ANSI 慣例）
+    "MessageBoxW": "MessageBoxW",
 }
 
 
@@ -23497,7 +24757,8 @@ def _build_api_prototypes() -> Dict[str, Dict[str, Any]]:
                     "byval": (m.group(1) or "ByRef") == "ByVal",
                 })
         if name in _API_VB_NAME_OVERRIDE:
-            vb_name, alias = _API_VB_NAME_OVERRIDE[name], name
+            vb_name = _API_VB_NAME_OVERRIDE[name]
+            alias = name if vb_name != name else None
         elif len(name) > 2 and name[-1] in "AW" and name[-2].islower():
             # MessageBoxA -> Function MessageBox Alias "MessageBoxA"
             vb_name, alias = name[:-1], name
@@ -23537,6 +24798,1287 @@ def api_prototype_names(dll: Optional[str] = None) -> List[str]:
     return sorted(names, key=str.lower)
 
 
+# ── 第二十八輪 C：API 結構欄位與回呼簽章 ──
+# 753 支原型參數的結構定義與回呼型別（公開文件知識撰寫，
+# 欄位名/順序以 Wine 標頭機器核對；As Any 參數逐一分類：
+# 有結構定義者對應結構，緩衝/陣列/泛型/不透明者明列分類）
+# 第二十九輪 C：逐結構證據等級（A 本地 Wine 標頭機器核對／
+# B 公開 Wine 標頭或 IDL 線上核對／C Microsoft Learn 公開
+# 文件核對）、泛型參數變體表（依選擇子對應結構）、
+# SHQUERYRBINFO 對齊根因更正（見該結構備註）。
+_API_STRUCT_RAW = [('POINTAPI', 'windef.h', 'x:Long,y:Long', 'C 名 POINT'),
+ ('RECT', 'windef.h', 'Left:Long,Top:Long,Right:Long,Bottom:Long', ''),
+ ('SIZE', 'windef.h', 'cx:Long,cy:Long', ''),
+ ('FILETIME',
+  'minwindef.h',
+  'dwLowDateTime:Long,dwHighDateTime:Long',
+  ''),
+ ('SYSTEMTIME',
+  'minwindef.h',
+  'wYear:Integer,wMonth:Integer,wDayOfWeek:Integer,wDay:Integer,wHour:Integer,wMinute:Integer,wSecond:Integer,wMilliseconds:Integer',
+  ''),
+ ('LARGE_INTEGER',
+  'winnt.h',
+  'LowPart:Long,HighPart:Long',
+  '64 位元；VB 亦可用 Currency 同寬代替'),
+ ('ULARGE_INTEGER',
+  'winnt.h',
+  'LowPart:Long,HighPart:Long',
+  '64 位元無號；VB 亦可用 Currency 同寬代替'),
+ ('GUID',
+  'guiddef.h',
+  'Data1:Long,Data2:Integer,Data3:Integer,Data4:Byte[8]',
+  'CLSID/IID 皆此佈局'),
+ ('SECURITY_ATTRIBUTES',
+  'minwinbase.h',
+  'nLength:Long,lpSecurityDescriptor:Long,bInheritHandle:Long',
+  'nLength 須填 LenB'),
+ ('OVERLAPPED',
+  'minwinbase.h',
+  'Internal:Long,InternalHigh:Long,Offset:Long,OffsetHigh:Long,hEvent:Long',
+  'Offset/OffsetHigh 與 Pointer 為 union'),
+ ('STARTUPINFOA',
+  'processthreadsapi.h',
+  'cb:Long,lpReserved:Long,lpDesktop:Long,lpTitle:Long,dwX:Long,dwY:Long,dwXSize:Long,dwYSize:Long,dwXCountChars:Long,dwYCountChars:Long,dwFillAttribute:Long,dwFlags:Long,wShowWindow:Integer,cbReserved2:Integer,lpReserved2:Long,hStdInput:Long,hStdOutput:Long,hStdError:Long',
+  '字串欄位為指標（StrPtr），cb 須填 LenB'),
+ ('PROCESS_INFORMATION',
+  'processthreadsapi.h',
+  'hProcess:Long,hThread:Long,dwProcessId:Long,dwThreadId:Long',
+  ''),
+ ('PROCESSENTRY32',
+  'tlhelp32.h',
+  'dwSize:Long,cntUsage:Long,th32ProcessID:Long,th32DefaultHeapID:Long,th32ModuleID:Long,cntThreads:Long,th32ParentProcessID:Long,pcPriClassBase:Long,dwFlags:Long,szExeFile:String*260',
+  'dwSize 須填 LenB'),
+ ('MODULEENTRY32',
+  'tlhelp32.h',
+  'dwSize:Long,th32ModuleID:Long,th32ProcessID:Long,GlblcntUsage:Long,ProccntUsage:Long,modBaseAddr:Long,modBaseSize:Long,hModule:Long,szModule:String*256,szExePath:String*260',
+  'dwSize 須填 LenB'),
+ ('THREADENTRY32',
+  'tlhelp32.h',
+  'dwSize:Long,cntUsage:Long,th32ThreadID:Long,th32OwnerProcessID:Long,tpBasePri:Long,tpDeltaPri:Long,dwFlags:Long',
+  'dwSize 須填 LenB'),
+ ('WIN32_FIND_DATAA',
+  'minwinbase.h',
+  'dwFileAttributes:Long,ftCreationTime:FILETIME,ftLastAccessTime:FILETIME,ftLastWriteTime:FILETIME,nFileSizeHigh:Long,nFileSizeLow:Long,dwReserved0:Long,dwReserved1:Long,cFileName:String*260,cAlternateFileName:String*14',
+  ''),
+ ('MEMORY_BASIC_INFORMATION',
+  'winnt.h',
+  'BaseAddress:Long,AllocationBase:Long,AllocationProtect:Long,RegionSize:Long,State:Long,Protect:Long,Type:Long',
+  ''),
+ ('OSVERSIONINFOA',
+  'winnt.h',
+  'dwOSVersionInfoSize:Long,dwMajorVersion:Long,dwMinorVersion:Long,dwBuildNumber:Long,dwPlatformId:Long,szCSDVersion:String*128',
+  'dwOSVersionInfoSize 須填 LenB'),
+ ('OSVERSIONINFOEXA',
+  'winnt.h',
+  'dwOSVersionInfoSize:Long,dwMajorVersion:Long,dwMinorVersion:Long,dwBuildNumber:Long,dwPlatformId:Long,szCSDVersion:String*128,wServicePackMajor:Integer,wServicePackMinor:Integer,wSuiteMask:Integer,wProductType:Byte,wReserved:Byte',
+  'GetVersionExA 亦可傳此擴充版（dwOSVersionInfoSize 填其 LenB）'),
+ ('SYSTEM_INFO',
+  'sysinfoapi.h',
+  'wProcessorArchitecture:Integer,wReserved:Integer,dwPageSize:Long,lpMinimumApplicationAddress:Long,lpMaximumApplicationAddress:Long,dwActiveProcessorMask:Long,dwNumberOfProcessors:Long,dwProcessorType:Long,dwAllocationGranularity:Long,wProcessorLevel:Integer,wProcessorRevision:Integer',
+  '首欄 C 為 union（dwOemId / wProcessorArchitecture+wReserved）'),
+ ('MEMORYSTATUS',
+  'winbase.h',
+  'dwLength:Long,dwMemoryLoad:Long,dwTotalPhys:Long,dwAvailPhys:Long,dwTotalPageFile:Long,dwAvailPageFile:Long,dwTotalVirtual:Long,dwAvailVirtual:Long',
+  'dwLength 須填 LenB'),
+ ('MEMORYSTATUSEX',
+  'sysinfoapi.h',
+  'dwLength:Long,dwMemoryLoad:Long,ullTotalPhys:Currency,ullAvailPhys:Currency,ullTotalPageFile:Currency,ullAvailPageFile:Currency,ullTotalVirtual:Currency,ullAvailVirtual:Currency,ullAvailExtendedVirtual:Currency',
+  '64 位元欄位以 Currency 同寬；dwLength 須填 LenB'),
+ ('TIME_ZONE_INFORMATION',
+  'timezoneapi.h',
+  'Bias:Long,StandardName:Integer[32],StandardDate:SYSTEMTIME,StandardBias:Long,DaylightName:Integer[32],DaylightDate:SYSTEMTIME,DaylightBias:Long',
+  '名稱為 WCHAR[32]，以 Integer 陣列承接'),
+ ('WNDCLASSA',
+  'winuser.h',
+  'style:Long,lpfnWndProc:Long,cbClsExtra:Long,cbWndExtra:Long,hInstance:Long,hIcon:Long,hCursor:Long,hbrBackground:Long,lpszMenuName:Long,lpszClassName:Long',
+  'lpfnWndProc 為 WNDPROC 回呼（AddressOf）'),
+ ('MSG',
+  'winuser.h',
+  'hwnd:Long,message:Long,wParam:Long,lParam:Long,time:Long,pt:POINTAPI',
+  ''),
+ ('WINDOWPLACEMENT',
+  'winuser.h',
+  'Length:Long,flags:Long,showCmd:Long,ptMinPosition:POINTAPI,ptMaxPosition:POINTAPI,rcNormalPosition:RECT',
+  'Length 須填 LenB'),
+ ('FLASHWINFO',
+  'winuser.h',
+  'cbSize:Long,hwnd:Long,dwFlags:Long,uCount:Long,dwTimeout:Long',
+  'cbSize 須填 LenB'),
+ ('PAINTSTRUCT',
+  'winuser.h',
+  'hdc:Long,fErase:Long,rcPaint:RECT,fRestore:Long,fIncUpdate:Long,rgbReserved:Byte[32]',
+  ''),
+ ('MOUSEINPUT',
+  'winuser.h',
+  'dx:Long,dy:Long,mouseData:Long,dwFlags:Long,time:Long,dwExtraInfo:Long',
+  ''),
+ ('KEYBDINPUT',
+  'winuser.h',
+  'wVk:Integer,wScan:Integer,dwFlags:Long,time:Long,dwExtraInfo:Long',
+  ''),
+ ('HARDWAREINPUT',
+  'winuser.h',
+  'uMsg:Long,wParamL:Integer,wParamH:Integer',
+  ''),
+ ('INPUT',
+  'winuser.h',
+  'dwType:Long,mi:MOUSEINPUT',
+  'mi 與 KEYBDINPUT/HARDWAREINPUT 為 union（取最大者）；dwType=INPUT_KEYBOARD '
+  '時改填 KEYBDINPUT 佈局'),
+ ('TRIVERTEX',
+  'wingdi.h',
+  'x:Long,y:Long,Red:Integer,Green:Integer,Blue:Integer,Alpha:Integer',
+  '顏色欄位為 COLOR16（無號 16 位元）'),
+ ('GRADIENT_RECT',
+  'wingdi.h',
+  'UpperLeft:Long,LowerRight:Long',
+  'GradientFill 的 pMesh（GRADIENT_FILL_RECT_* 模式）'),
+ ('GRADIENT_TRIANGLE',
+  'wingdi.h',
+  'Vertex1:Long,Vertex2:Long,Vertex3:Long',
+  'GradientFill 的 pMesh（GRADIENT_FILL_TRIANGLE 模式）'),
+ ('BLENDFUNCTION',
+  'wingdi.h',
+  'BlendOp:Byte,BlendFlags:Byte,SourceConstantAlpha:Byte,AlphaFormat:Byte',
+  'AlphaBlend 以 ByVal Long 打包傳入此 4 位元組'),
+ ('DEVMODEA',
+  'wingdi.h',
+  'dmDeviceName:String*32,dmSpecVersion:Integer,dmDriverVersion:Integer,dmSize:Integer,dmDriverExtra:Integer,dmFields:Long,dmOrientation:Integer,dmPaperSize:Integer,dmPaperLength:Integer,dmPaperWidth:Integer,dmScale:Integer,dmCopies:Integer,dmDefaultSource:Integer,dmPrintQuality:Integer,dmColor:Integer,dmDuplex:Integer,dmYResolution:Integer,dmTTOption:Integer,dmCollate:Integer,dmFormName:String*32,dmLogPixels:Integer,dmBitsPerPel:Long,dmPelsWidth:Long,dmPelsHeight:Long,dmDisplayFlags:Long,dmDisplayFrequency:Long,dmICMMethod:Long,dmICMIntent:Long,dmMediaType:Long,dmDitherType:Long,dmReserved1:Long,dmReserved2:Long,dmPanningWidth:Long,dmPanningHeight:Long',
+  'dmOrientation..dmPrintQuality 與 dmPosition 等為 union'),
+ ('LOGFONTA',
+  'wingdi.h',
+  'lfHeight:Long,lfWidth:Long,lfEscapement:Long,lfOrientation:Long,lfWeight:Long,lfItalic:Byte,lfUnderline:Byte,lfStrikeOut:Byte,lfCharSet:Byte,lfOutPrecision:Byte,lfClipPrecision:Byte,lfQuality:Byte,lfPitchAndFamily:Byte,lfFaceName:String*32',
+  ''),
+ ('LOGBRUSH', 'wingdi.h', 'lbStyle:Long,lbColor:Long,lbHatch:Long', ''),
+ ('LOGPEN',
+  'wingdi.h',
+  'lopnStyle:Long,lopnWidth:POINTAPI,lopnColor:Long',
+  ''),
+ ('TEXTMETRICA',
+  'wingdi.h',
+  'tmHeight:Long,tmAscent:Long,tmDescent:Long,tmInternalLeading:Long,tmExternalLeading:Long,tmAveCharWidth:Long,tmMaxCharWidth:Long,tmWeight:Long,tmOverhang:Long,tmDigitizedAspectX:Long,tmDigitizedAspectY:Long,tmFirstChar:Byte,tmLastChar:Byte,tmDefaultChar:Byte,tmBreakChar:Byte,tmItalic:Byte,tmUnderlined:Byte,tmStruckOut:Byte,tmPitchAndFamily:Byte,tmCharSet:Byte',
+  ''),
+ ('PALETTEENTRY',
+  'wingdi.h',
+  'peRed:Byte,peGreen:Byte,peBlue:Byte,peFlags:Byte',
+  ''),
+ ('LOGPALETTE',
+  'wingdi.h',
+  'palVersion:Integer,palNumEntries:Integer,palPalEntry:PALETTEENTRY[1]',
+  '變長：palPalEntry 實際個數=palNumEntries，須自行擴大緩衝'),
+ ('DOCINFOA',
+  'wingdi.h',
+  'cbSize:Long,lpszDocName:Long,lpszOutput:Long,lpszDatatype:Long,fwType:Long',
+  'cbSize 須填 LenB'),
+ ('BITMAP',
+  'wingdi.h',
+  'bmType:Long,bmWidth:Long,bmHeight:Long,bmWidthBytes:Long,bmPlanes:Integer,bmBitsPixel:Integer,bmBits:Long',
+  'GetObjectA 對 HBITMAP 的輸出佈局'),
+ ('BITMAPINFOHEADER',
+  'wingdi.h',
+  'biSize:Long,biWidth:Long,biHeight:Long,biPlanes:Integer,biBitCount:Integer,biCompression:Long,biSizeImage:Long,biXPelsPerMeter:Long,biYPelsPerMeter:Long,biClrUsed:Long,biClrImportant:Long',
+  'biSize 須填 LenB'),
+ ('RGBQUAD',
+  'wingdi.h',
+  'rgbBlue:Byte,rgbGreen:Byte,rgbRed:Byte,rgbReserved:Byte',
+  ''),
+ ('BITMAPINFO',
+  'wingdi.h',
+  'bmiHeader:BITMAPINFOHEADER,bmiColors:RGBQUAD[1]',
+  '變長：bmiColors 個數依 biBitCount/biClrUsed'),
+ ('LUID', 'winnt.h', 'LowPart:Long,HighPart:Long', ''),
+ ('LUID_AND_ATTRIBUTES', 'winnt.h', 'Luid:LUID,Attributes:Long', ''),
+ ('TOKEN_PRIVILEGES',
+  'winnt.h',
+  'PrivilegeCount:Long,Privileges:LUID_AND_ATTRIBUTES[1]',
+  '變長：Privileges 個數=PrivilegeCount'),
+ ('SERVICE_STATUS',
+  'winsvc.h',
+  'dwServiceType:Long,dwCurrentState:Long,dwControlsAccepted:Long,dwWin32ExitCode:Long,dwServiceSpecificExitCode:Long,dwCheckPoint:Long,dwWaitHint:Long',
+  ''),
+ ('SID',
+  'winnt.h',
+  'Revision:Byte,SubAuthorityCount:Byte,IdentifierAuthority:Byte[6],SubAuthority:Long[1]',
+  '變長：SubAuthority 個數=SubAuthorityCount'),
+ ('SHELLEXECUTEINFOA',
+  'shellapi.h',
+  'cbSize:Long,fMask:Long,hwnd:Long,lpVerb:Long,lpFile:Long,lpParameters:Long,lpDirectory:Long,nShow:Long,hInstApp:Long,lpIDList:Long,lpClass:Long,hkeyClass:Long,dwHotKey:Long,hIcon:Long,hProcess:Long',
+  'hIcon 與 hMonitor 為 union；cbSize 須填 LenB'),
+ ('BROWSEINFOA',
+  'shlobj.h',
+  'hwndOwner:Long,pidlRoot:Long,pszDisplayName:Long,lpszTitle:Long,ulFlags:Long,lpfn:Long,lParam:Long,iImage:Long',
+  'lpfn 為 BFFCALLBACK 回呼（AddressOf）'),
+ ('SHFILEOPSTRUCTA',
+  'shellapi.h',
+  'hwnd:Long,wFunc:Long,pFrom:Long,pTo:Long,fFlags:Integer,fAnyOperationsAborted:Long,hNameMappings:Long,lpszProgressTitle:Long',
+  'pFrom/pTo 為雙 NUL 結尾字串指標'),
+ ('SHFILEINFOA',
+  'shellapi.h',
+  'hIcon:Long,iIcon:Long,dwAttributes:Long,szDisplayName:String*260,szTypeName:String*80',
+  ''),
+ ('NOTIFYICONDATAA',
+  'shellapi.h',
+  'cbSize:Long,hWnd:Long,uID:Long,uFlags:Long,uCallbackMessage:Long,hIcon:Long,szTip:String*128,dwState:Long,dwStateMask:Long,szInfo:String*256,uTimeout:Long,szInfoTitle:String*64,dwInfoFlags:Long,guidItem:GUID,hBalloonIcon:Long',
+  'uTimeout 與 uVersion 為 union；cbSize 決定版本（舊版只到 szTip[64] 為 88 位元組）'),
+ ('SHQUERYRBINFO',
+  'shellapi.h',
+  'cbSize:Long,i64Size:Currency,i64NumItems:Currency',
+  'cbSize 須填 LenB（20）；C 端 shellapi 佈局為 pack 4（i64Size 位移 4、i64NumItems 位移 12、總長 '
+  '20），與 VB UDT（Currency 對齊 4）一致，並非 __int64 自然對齊 8 的 24；Currency 讀值須乘 '
+  '10000 還原整數'),
+ ('INITCOMMONCONTROLSEX',
+  'commctrl.h',
+  'dwSize:Long,dwICC:Long',
+  'dwSize 須填 LenB'),
+ ('OPENFILENAMEA',
+  'commdlg.h',
+  'lStructSize:Long,hwndOwner:Long,hInstance:Long,lpstrFilter:Long,lpstrCustomFilter:Long,nMaxCustFilter:Long,nFilterIndex:Long,lpstrFile:Long,nMaxFile:Long,lpstrFileTitle:Long,nMaxFileTitle:Long,lpstrInitialDir:Long,lpstrTitle:Long,Flags:Long,nFileOffset:Integer,nFileExtension:Integer,lpstrDefExt:Long,lCustData:Long,lpfnHook:Long,lpTemplateName:Long,pvReserved:Long,dwReserved:Long,FlagsEx:Long',
+  'lpfnHook 為 LPOFNHOOKPROC 回呼；lStructSize 須填 LenB'),
+ ('CHOOSECOLORA',
+  'commdlg.h',
+  'lStructSize:Long,hwndOwner:Long,hInstance:Long,rgbResult:Long,lpCustColors:Long,Flags:Long,lCustData:Long,lpfnHook:Long,lpTemplateName:Long',
+  'lpfnHook 為 LPCCHOOKPROC 回呼；lStructSize 須填 LenB'),
+ ('CHOOSEFONTA',
+  'commdlg.h',
+  'lStructSize:Long,hwndOwner:Long,hDC:Long,lpLogFont:Long,iPointSize:Long,Flags:Long,rgbColors:Long,lCustData:Long,lpfnHook:Long,lpTemplateName:Long,hInstance:Long,lpszStyle:Long,nFontType:Integer,MISSING_ALIGNMENT:Integer,nSizeMin:Long,nSizeMax:Long',
+  'lpLogFont 指向 LOGFONTA；lpfnHook 為 LPCFHOOKPROC 回呼；lStructSize 須填 '
+  'LenB'),
+ ('PRINTDLGA',
+  'commdlg.h',
+  'lStructSize:Long,hwndOwner:Long,hDevMode:Long,hDevNames:Long,hDC:Long,Flags:Long,nFromPage:Integer,nToPage:Integer,nMinPage:Integer,nMaxPage:Integer,nCopies:Integer,hInstance:Long,lCustData:Long,lpfnPrintHook:Long,lpfnSetupHook:Long,lpPrintTemplateName:Long,lpSetupTemplateName:Long,hPrintTemplate:Long,hSetupTemplate:Long',
+  '兩 hook 為 LPPRINTHOOKPROC/LPSETUPHOOKPROC 回呼；lStructSize 須填 LenB'),
+ ('PAGESETUPDLGA',
+  'commdlg.h',
+  'lStructSize:Long,hwndOwner:Long,hDevMode:Long,hDevNames:Long,Flags:Long,ptPaperSize:POINTAPI,rtMinMargin:RECT,rtMargin:RECT,hInstance:Long,lCustData:Long,lpfnPageSetupHook:Long,lpfnPagePaintHook:Long,lpPageSetupTemplateName:Long,hPageSetupTemplate:Long',
+  '兩 hook 為 LPPAGESETUPHOOK/LPPAGEPAINTHOOK 回呼；lStructSize 須填 LenB'),
+ ('FINDREPLACEA',
+  'commdlg.h',
+  'lStructSize:Long,hwndOwner:Long,hInstance:Long,Flags:Long,lpstrFindWhat:Long,lpstrReplaceWith:Long,wFindWhatLen:Integer,wReplaceWithLen:Integer,lCustData:Long,lpfnHook:Long,lpTemplateName:Long',
+  'lpfnHook 為 LPFRHOOKPROC 回呼；lStructSize 須填 LenB'),
+ ('PICTDESC',
+  'olectl.h',
+  'cbSizeofstruct:Long,picType:Long,hbitmap:Long,hpal_or_xExt:Long,yExt:Long',
+  'union：bmp(hbitmap,hpal)/wmf(hmeta,xExt,yExt)/icon(hicon)/emf(hemf)；cbSizeofstruct '
+  '須填 LenB'),
+ ('VARIANT',
+  'oaidl.h',
+  'vt:Integer,wReserved1:Integer,wReserved2:Integer,wReserved3:Integer,llVal:Currency',
+  'union 以 Currency 佔位；VB 原生 Variant 即此佈局，通常直接傳 Variant 變數'),
+ ('SAFEARRAYBOUND', 'oaidl.h', 'cElements:Long,lLbound:Long', ''),
+ ('SAFEARRAY',
+  'oaidl.h',
+  'cDims:Integer,fFeatures:Integer,cbElements:Long,cLocks:Long,pvData:Long,rgsabound:SAFEARRAYBOUND[1]',
+  '變長：rgsabound 個數=cDims'),
+ ('JOYINFO',
+  'mmsystem.h',
+  'wXpos:Long,wYpos:Long,wZpos:Long,wButtons:Long',
+  ''),
+ ('JOYCAPSA',
+  'mmsystem.h',
+  'wMid:Integer,wPid:Integer,szPname:String*32,wXmin:Long,wXmax:Long,wYmin:Long,wYmax:Long,wZmin:Long,wZmax:Long,wNumButtons:Long,wPeriodMin:Long,wPeriodMax:Long,wRmin:Long,wRmax:Long,wUmin:Long,wUmax:Long,wVmin:Long,wVmax:Long,wCaps:Long,wMaxAxes:Long,wNumAxes:Long,wMaxButtons:Long,szRegKey:String*32,szOEMVxD:String*260',
+  ''),
+ ('WSADATA',
+  'winsock2.h',
+  'wVersion:Integer,wHighVersion:Integer,szDescription:String*257,szSystemStatus:String*129,iMaxSockets:Integer,iMaxUdpDg:Integer,lpVendorInfo:Long',
+  '32 位元佈局'),
+ ('SOCKADDR',
+  'winsock2.h',
+  'sa_family:Integer,sa_data:String*14',
+  '實際多用 SOCKADDR_IN'),
+ ('IN_ADDR', 'inaddr.h', 's_addr:Long', 'inet_ntoa 以 ByVal Long 打包傳入'),
+ ('SOCKADDR_IN',
+  'ws2def.h',
+  'sin_family:Integer,sin_port:Integer,sin_addr:IN_ADDR,sin_zero:String*8',
+  'sin_port 為網路位元組序'),
+ ('FD_SET', 'winsock2.h', 'fd_count:Long,fd_array:Long[64]', ''),
+ ('TIMEVAL', 'winsock2.h', 'tv_sec:Long,tv_usec:Long', ''),
+ ('HOSTENT',
+  'winsock2.h',
+  'h_name:Long,h_aliases:Long,h_addrtype:Integer,h_length:Integer,h_addr_list:Long',
+  'gethostbyname/gethostbyaddr 回傳指標指向此結構'),
+ ('URL_COMPONENTSA',
+  'wininet.h',
+  'dwStructSize:Long,lpszScheme:Long,dwSchemeLength:Long,nScheme:Long,lpszHostName:Long,dwHostNameLength:Long,nPort:Integer,lpszUserName:Long,dwUserNameLength:Long,lpszPassword:Long,dwPasswordLength:Long,lpszUrlPath:Long,dwUrlPathLength:Long,lpszExtraInfo:Long,dwExtraInfoLength:Long',
+  'dwStructSize 須填 LenB'),
+ ('PROCESS_MEMORY_COUNTERS',
+  'psapi.h',
+  'cb:Long,PageFaultCount:Long,PeakWorkingSetSize:Long,WorkingSetSize:Long,QuotaPeakPagedPoolUsage:Long,QuotaPagedPoolUsage:Long,QuotaPeakNonPagedPoolUsage:Long,QuotaNonPagedPoolUsage:Long,PagefileUsage:Long,PeakPagefileUsage:Long',
+  'cb 須填 LenB'),
+ ('PRINTER_DEFAULTSA',
+  'winspool.h',
+  'pDatatype:Long,pDevMode:Long,DesiredAccess:Long',
+  ''),
+ ('DOC_INFO_1A',
+  'winspool.h',
+  'pDocName:Long,pOutputFile:Long,pDatatype:Long',
+  ''),
+ ('NETRESOURCEA',
+  'winnetwk.h',
+  'dwScope:Long,dwType:Long,dwDisplayType:Long,dwUsage:Long,lpLocalName:Long,lpRemoteName:Long,lpComment:Long,lpProvider:Long',
+  ''),
+ ('IP_ADDR_STRING',
+  'iptypes.h',
+  'Next:Long,IpAddress:String*16,IpMask:String*16,Context:Long',
+  ''),
+ ('IP_ADAPTER_INFO',
+  'iptypes.h',
+  'Next:Long,ComboIndex:Long,AdapterName:String*260,Description:String*132,AddressLength:Long,Address:Byte[8],Index:Long,Type:Long,DhcpEnabled:Long,CurrentIpAddress:Long,IpAddressList:IP_ADDR_STRING,GatewayList:IP_ADDR_STRING,DhcpServer:IP_ADDR_STRING,HaveWins:Long,PrimaryWinsServer:IP_ADDR_STRING,SecondaryWinsServer:IP_ADDR_STRING,LeaseObtained:Long,LeaseExpires:Long',
+  'Next 串成鏈結串列，緩衝須容納全部介面卡'),
+ ('MIB_IPADDRROW',
+  'ipmib.h',
+  'dwAddr:Long,dwIndex:Long,dwMask:Long,dwBCastAddr:Long,dwReasmSize:Long,unused1:Integer,wType:Integer',
+  ''),
+ ('MIB_IPADDRTABLE',
+  'ipmib.h',
+  'dwNumEntries:Long,table:MIB_IPADDRROW[1]',
+  '變長：table 個數=dwNumEntries'),
+ ('IP_OPTION_INFORMATION',
+  'ipexport.h',
+  'Ttl:Byte,Tos:Byte,Flags:Byte,OptionsSize:Byte,OptionsData:Long',
+  ''),
+ ('ICMP_ECHO_REPLY',
+  'ipexport.h',
+  'Address:Long,Status:Long,RoundTripTime:Long,DataSize:Integer,Reserved:Integer,Data:Long,Options:IP_OPTION_INFORMATION',
+  ''),
+ ('DATA_BLOB',
+  'wincrypt.h',
+  'cbData:Long,pbData:Long',
+  'C 名 CRYPT_INTEGER_BLOB 等同佈局'),
+ ('CRYPTPROTECT_PROMPTSTRUCT',
+  'dpapi.h',
+  'cbSize:Long,dwPromptFlags:Long,hwndApp:Long,szPrompt:Long',
+  'cbSize 須填 LenB'),
+ # 第二十九輪 C 新增：泛型參數變體結構（本地 Wine 標頭核對，
+ # VS_FIXEDFILEINFO 為 Microsoft Learn 核對，證據等級見下）
+ ('SID_AND_ATTRIBUTES', 'winnt.h', 'Sid:Long,Attributes:Long',
+  'Sid 為 PSID 指標'),
+ ('TOKEN_USER', 'winnt.h', 'User:SID_AND_ATTRIBUTES',
+  'GetTokenInformation TokenUser(1)；User.Sid 指向緩衝內 SID'),
+ ('TOKEN_GROUPS',
+  'winnt.h',
+  'GroupCount:Long,Groups:SID_AND_ATTRIBUTES[1]',
+  '變長：Groups 個數=GroupCount；TokenGroups(2)/TokenRestrictedSids(11)/TokenLogonSid(28)'),
+ ('TOKEN_OWNER', 'winnt.h', 'Owner:Long',
+  'Owner 為 PSID 指標；TokenOwner(4)'),
+ ('TOKEN_PRIMARY_GROUP', 'winnt.h', 'PrimaryGroup:Long',
+  'PrimaryGroup 為 PSID 指標；TokenPrimaryGroup(5)'),
+ ('TOKEN_DEFAULT_DACL', 'winnt.h', 'DefaultDacl:Long',
+  'DefaultDacl 為 PACL 指標；TokenDefaultDacl(6)'),
+ ('TOKEN_SOURCE',
+  'winnt.h',
+  'SourceName:String*8,SourceIdentifier:LUID',
+  'TokenSource(7)；SourceName 非 NUL 結尾'),
+ ('TOKEN_STATISTICS',
+  'winnt.h',
+  'TokenId:LUID,AuthenticationId:LUID,ExpirationTime:LARGE_INTEGER,TokenType:Long,ImpersonationLevel:Long,DynamicCharged:Long,DynamicAvailable:Long,GroupCount:Long,PrivilegeCount:Long,ModifiedId:LUID',
+  'TokenStatistics(10)；C 端 pshpack4，VB 佈局同為 56 位元組'),
+ ('TOKEN_GROUPS_AND_PRIVILEGES',
+  'winnt.h',
+  'SidCount:Long,SidLength:Long,Sids:Long,RestrictedSidCount:Long,RestrictedSidLength:Long,RestrictedSids:Long,PrivilegeCount:Long,PrivilegeLength:Long,Privileges:Long,AuthenticationId:LUID',
+  'TokenGroupsAndPrivileges(13)；Sids/RestrictedSids/Privileges 為緩衝內指標'),
+ ('TOKEN_ORIGIN', 'winnt.h', 'OriginatingLogonSession:LUID',
+  'TokenOrigin(17)'),
+ ('TOKEN_LINKED_TOKEN', 'winnt.h', 'LinkedToken:Long',
+  'TokenLinkedToken(19)；LinkedToken 為 HANDLE'),
+ ('TOKEN_ELEVATION', 'winnt.h', 'TokenIsElevated:Long',
+  'TokenElevation(20)'),
+ ('TOKEN_MANDATORY_LABEL', 'winnt.h', 'Label:SID_AND_ATTRIBUTES',
+  'TokenIntegrityLevel(25)'),
+ ('TOKEN_MANDATORY_POLICY', 'winnt.h', 'Policy:Long',
+  'TokenMandatoryPolicy(27)'),
+ ('TOKEN_AUDIT_POLICY', 'winnt.h', 'PerUserPolicy:Byte[27]',
+  'TokenAuditPolicy(16)；27 位元組（(53>>1)+1）'),
+ ('TOKEN_APPCONTAINER_INFORMATION', 'winnt.h',
+  'TokenAppContainer:Long',
+  'TokenAppContainerSid(31)；TokenAppContainer 為 PSID 指標'),
+ ('TOKEN_CONTROL',
+  'winnt.h',
+  'TokenId:LUID,AuthenticationId:LUID,ModifiedId:LUID,TokenSource:TOKEN_SOURCE',
+  'TokenControl 類別（GetTokenInformation 未公開類別，僅供佈局參考）'),
+ ('SECURITY_DESCRIPTOR',
+  'winnt.h',
+  'Revision:Byte,Sbz1:Byte,Control:Integer,Owner:Long,Group:Long,Sacl:Long,Dacl:Long',
+  '絕對格式固定部 20 位元組；Owner/Group/Sacl/Dacl 為指標，'
+  'GetFileSecurityA 回傳自相對格式（見 RELATIVE 版）且總長變長'),
+ ('SECURITY_DESCRIPTOR_RELATIVE',
+  'winnt.h',
+  'Revision:Byte,Sbz1:Byte,Control:Integer,Owner:Long,Group:Long,Sacl:Long,Dacl:Long',
+  '自相對格式固定部 20 位元組；Owner/Group/Sacl/Dacl 為距結構起點的位移（0=無）'),
+ ('PRINTER_INFO_1A',
+  'winspool.h',
+  'Flags:Long,pDescription:Long,pName:Long,pComment:Long',
+  'EnumPrintersA Level=1 陣列元素；字串指標指向同一緩衝後段'),
+ ('PRINTER_INFO_2A',
+  'winspool.h',
+  'pServerName:Long,pPrinterName:Long,pShareName:Long,pPortName:Long,pDriverName:Long,pComment:Long,pLocation:Long,pDevMode:Long,pSepFile:Long,pPrintProcessor:Long,pDatatype:Long,pParameters:Long,pSecurityDescriptor:Long,Attributes:Long,Priority:Long,DefaultPriority:Long,StartTime:Long,UntilTime:Long,Status:Long,cJobs:Long,AveragePPM:Long',
+  'EnumPrintersA Level=2 陣列元素；pDevMode 指向 DEVMODEA、pSecurityDescriptor 指向 SECURITY_DESCRIPTOR'),
+ ('PRINTER_INFO_3', 'winspool.h', 'pSecurityDescriptor:Long',
+  'GetPrinter/SetPrinter Level=3（EnumPrinters 不用此 Level）'),
+ ('PRINTER_INFO_4A',
+  'winspool.h',
+  'pPrinterName:Long,pServerName:Long,Attributes:Long',
+  'EnumPrintersA Level=4 陣列元素'),
+ ('PRINTER_INFO_5A',
+  'winspool.h',
+  'pPrinterName:Long,pPortName:Long,Attributes:Long,DeviceNotSelectedTimeout:Long,TransmissionRetryTimeout:Long',
+  'EnumPrintersA Level=5 陣列元素'),
+ ('PRINTER_INFO_6', 'winspool.h', 'dwStatus:Long',
+  'GetPrinter/SetPrinter Level=6'),
+ ('PRINTER_INFO_7A', 'winspool.h', 'pszObjectGUID:Long,dwAction:Long',
+  'GetPrinter/SetPrinter Level=7'),
+ ('PRINTER_INFO_8A', 'winspool.h', 'pDevMode:Long',
+  'GetPrinter/SetPrinter Level=8；pDevMode 指向 DEVMODEA'),
+ ('PRINTER_INFO_9A', 'winspool.h', 'pDevMode:Long',
+  'GetPrinter/SetPrinter Level=9；pDevMode 指向 DEVMODEA'),
+ ('NONCLIENTMETRICSA',
+  'winuser.h',
+  'cbSize:Long,iBorderWidth:Long,iScrollWidth:Long,iScrollHeight:Long,iCaptionWidth:Long,iCaptionHeight:Long,lfCaptionFont:LOGFONTA,iSmCaptionWidth:Long,iSmCaptionHeight:Long,lfSmCaptionFont:LOGFONTA,iMenuWidth:Long,iMenuHeight:Long,lfMenuFont:LOGFONTA,lfStatusFont:LOGFONTA,lfMessageFont:LOGFONTA,iPaddedBorderWidth:Long',
+  'SystemParametersInfoA SPI_GETNONCLIENTMETRICS；cbSize 須填 LenB'),
+ ('LINGER', 'winsock2.h', 'l_onoff:Integer,l_linger:Integer',
+  'getsockopt/setsockopt SO_LINGER 的 optval 佈局'),
+ ('VS_FIXEDFILEINFO',
+  'winver.h',
+  'dwSignature:Long,dwStrucVersion:Long,dwFileVersionMS:Long,dwFileVersionLS:Long,dwProductVersionMS:Long,dwProductVersionLS:Long,dwFileFlagsMask:Long,dwFileFlags:Long,dwFileOS:Long,dwFileType:Long,dwFileSubtype:Long,dwFileDateMS:Long,dwFileDateLS:Long',
+  'VerQueryValueA 查詢「\\」時 pBlock 指向此結構（dwSignature=&HFEEF04BD）')]
+_API_PARAM_STRUCT = {'AdjustTokenPrivileges.NewState': 'TOKEN_PRIVILEGES',
+ 'AdjustTokenPrivileges.PreviousState': 'TOKEN_PRIVILEGES',
+ 'AdjustWindowRect.lpRect': 'RECT',
+ 'AdjustWindowRectEx.lpRect': 'RECT',
+ 'AlphaBlend.blendFunction': 'BLENDFUNCTION',
+ 'BeginPaint.lpPaint': 'PAINTSTRUCT',
+ 'CLSIDFromProgID.pclsid': 'GUID',
+ 'CLSIDFromString.pclsid': 'GUID',
+ 'ChooseColorA.lpcc': 'CHOOSECOLORA',
+ 'ChooseFontA.lpcf': 'CHOOSEFONTA',
+ 'ClientToScreen.lpPoint': 'POINTAPI',
+ 'ClipCursor.lpRect': 'RECT',
+ 'CoCreateInstance.rclsid': 'GUID',
+ 'CoCreateInstance.riid': 'GUID',
+ 'CoGetClassObject.rclsid': 'GUID',
+ 'CoGetClassObject.riid': 'GUID',
+ 'ConnectNamedPipe.lpOverlapped': 'OVERLAPPED',
+ 'ControlService.lpServiceStatus': 'SERVICE_STATUS',
+ 'CreateBrushIndirect.lplb': 'LOGBRUSH',
+ 'CreateDCA.lpInitData': 'DEVMODEA',
+ 'CreateDIBSection.pbmi': 'BITMAPINFO',
+ 'CreateDIBitmap.lpbmi': 'BITMAPINFO',
+ 'CreateDIBitmap.lpbmih': 'BITMAPINFOHEADER',
+ 'CreateDirectoryA.lpSecurityAttributes': 'SECURITY_ATTRIBUTES',
+ 'CreateEventA.lpEventAttributes': 'SECURITY_ATTRIBUTES',
+ 'CreateFileA.lpSecurityAttributes': 'SECURITY_ATTRIBUTES',
+ 'CreateFileMappingA.lpAttributes': 'SECURITY_ATTRIBUTES',
+ 'CreateFontIndirectA.lplf': 'LOGFONTA',
+ 'CreateICA.lpInitData': 'DEVMODEA',
+ 'CreateMutexA.lpMutexAttributes': 'SECURITY_ATTRIBUTES',
+ 'CreateNamedPipeA.lpSecurityAttributes': 'SECURITY_ATTRIBUTES',
+ 'CreatePalette.lpLogPalette': 'LOGPALETTE',
+ 'CreatePenIndirect.lplgpn': 'LOGPEN',
+ 'CreatePolygonRgn.lppt': 'POINTAPI[]',
+ 'CreateProcessA.lpProcessAttributes': 'SECURITY_ATTRIBUTES',
+ 'CreateProcessA.lpProcessInformation': 'PROCESS_INFORMATION',
+ 'CreateProcessA.lpStartupInfo': 'STARTUPINFOA',
+ 'CreateProcessA.lpThreadAttributes': 'SECURITY_ATTRIBUTES',
+ 'CreateSemaphoreA.lpSemaphoreAttributes': 'SECURITY_ATTRIBUTES',
+ 'CreateThread.lpThreadAttributes': 'SECURITY_ATTRIBUTES',
+ 'CryptProtectData.pDataIn': 'DATA_BLOB',
+ 'CryptProtectData.pDataOut': 'DATA_BLOB',
+ 'CryptProtectData.pOptionalEntropy': 'DATA_BLOB',
+ 'CryptProtectData.pPromptStruct': 'CRYPTPROTECT_PROMPTSTRUCT',
+ 'CryptUnprotectData.pDataIn': 'DATA_BLOB',
+ 'CryptUnprotectData.pDataOut': 'DATA_BLOB',
+ 'CryptUnprotectData.pOptionalEntropy': 'DATA_BLOB',
+ 'CryptUnprotectData.pPromptStruct': 'CRYPTPROTECT_PROMPTSTRUCT',
+ 'DPtoLP.lpPoints': 'POINTAPI[]',
+ 'DispatchMessageA.lpMsg': 'MSG',
+ 'DragQueryPoint.lppt': 'POINTAPI',
+ 'DrawEdge.qrc': 'RECT',
+ 'DrawFocusRect.lprc': 'RECT',
+ 'DrawFrameControl.lprc': 'RECT',
+ 'DrawStatusTextA.lprc': 'RECT',
+ 'DrawTextA.lpRect': 'RECT',
+ 'EndPaint.lpPaint': 'PAINTSTRUCT',
+ 'ExtTextOutA.lprc': 'RECT',
+ 'FileTimeToLocalFileTime.lpFileTime': 'FILETIME',
+ 'FileTimeToLocalFileTime.lpLocalFileTime': 'FILETIME',
+ 'FileTimeToSystemTime.lpFileTime': 'FILETIME',
+ 'FileTimeToSystemTime.lpSystemTime': 'SYSTEMTIME',
+ 'FillRect.lprc': 'RECT',
+ 'FindFirstFileA.lpFindFileData': 'WIN32_FIND_DATAA',
+ 'FindNextFileA.lpFindFileData': 'WIN32_FIND_DATAA',
+ 'FindTextA.lpfr': 'FINDREPLACEA',
+ 'FlashWindowEx.pfwi': 'FLASHWINFO',
+ 'FrameRect.lprc': 'RECT',
+ 'GetAdaptersInfo.pAdapterInfo': 'IP_ADAPTER_INFO',
+ 'GetClientRect.lpRect': 'RECT',
+ 'GetClipBox.lprc': 'RECT',
+ 'GetCursorPos.lpPoint': 'POINTAPI',
+ 'GetDCOrgEx.lpPoint': 'POINTAPI',
+ 'GetDIBits.lpbi': 'BITMAPINFO',
+ 'GetDiskFreeSpaceExA.lpFreeBytesAvailableToCaller': 'ULARGE_INTEGER',
+ 'GetDiskFreeSpaceExA.lpTotalNumberOfBytes': 'ULARGE_INTEGER',
+ 'GetDiskFreeSpaceExA.lpTotalNumberOfFreeBytes': 'ULARGE_INTEGER',
+ 'GetFileTime.lpCreationTime': 'FILETIME',
+ 'GetFileTime.lpLastAccessTime': 'FILETIME',
+ 'GetFileTime.lpLastWriteTime': 'FILETIME',
+ 'GetIpAddrTable.pIpAddrTable': 'MIB_IPADDRTABLE',
+ 'GetLocalTime.lpSystemTime': 'SYSTEMTIME',
+ 'GetMessageA.lpMsg': 'MSG',
+ 'GetOpenFileNameA.lpofn': 'OPENFILENAMEA',
+ 'GetProcessMemoryInfo.psmemCounters': 'PROCESS_MEMORY_COUNTERS',
+ 'GetProcessTimes.lpCreationTime': 'FILETIME',
+ 'GetProcessTimes.lpExitTime': 'FILETIME',
+ 'GetProcessTimes.lpKernelTime': 'FILETIME',
+ 'GetProcessTimes.lpUserTime': 'FILETIME',
+ 'GetSaveFileNameA.lpofn': 'OPENFILENAMEA',
+ 'GetStartupInfoA.lpStartupInfo': 'STARTUPINFOA',
+ 'GetSystemInfo.lpSystemInfo': 'SYSTEM_INFO',
+ 'GetSystemTime.lpSystemTime': 'SYSTEMTIME',
+ 'GetSystemTimeAsFileTime.lpSystemTimeAsFileTime': 'FILETIME',
+ 'GetTextExtentPoint32A.lpSize': 'SIZE',
+ 'GetTextMetricsA.lptm': 'TEXTMETRICA',
+ 'GetTimeZoneInformation.lpTimeZoneInformation': 'TIME_ZONE_INFORMATION',
+ 'GetVersionExA.lpVersionInformation': 'OSVERSIONINFOA',
+ 'GetWindowPlacement.lpwndpl': 'WINDOWPLACEMENT',
+ 'GetWindowRect.lpRect': 'RECT',
+ 'GlobalMemoryStatus.lpBuffer': 'MEMORYSTATUS',
+ 'GlobalMemoryStatusEx.lpBuffer': 'MEMORYSTATUSEX',
+ 'GradientFill.pMesh': 'GRADIENT_RECT[]',
+ 'GradientFill.pVertex': 'TRIVERTEX[]',
+ 'IcmpSendEcho.ReplyBuffer': 'ICMP_ECHO_REPLY',
+ 'IcmpSendEcho.RequestOptions': 'IP_OPTION_INFORMATION',
+ 'InitCommonControlsEx.lpInitCtrls': 'INITCOMMONCONTROLSEX',
+ 'InternetCrackUrlA.lpUrlComponents': 'URL_COMPONENTSA',
+ 'InvalidateRect.lpRect': 'RECT',
+ 'InvertRect.lprc': 'RECT',
+ 'LPtoDP.lpPoints': 'POINTAPI[]',
+ 'LoadRegTypeLib.rguid': 'GUID',
+ 'LocalFileTimeToFileTime.lpFileTime': 'FILETIME',
+ 'LocalFileTimeToFileTime.lpLocalFileTime': 'FILETIME',
+ 'LookupAccountNameA.Sid': 'SID',
+ 'LookupAccountSidA.Sid': 'SID',
+ 'LookupPrivilegeValueA.lpLuid': 'LUID',
+ 'MapWindowPoints.lpPoints': 'POINTAPI[]',
+ 'Module32First.lpme': 'MODULEENTRY32',
+ 'Module32Next.lpme': 'MODULEENTRY32',
+ 'MoveToEx.lpPoint': 'POINTAPI',
+ 'OleCreatePictureIndirect.lpPictDesc': 'PICTDESC',
+ 'OleCreatePictureIndirect.riid': 'GUID',
+ 'OleLoadPicture.riid': 'GUID',
+ 'OpenPrinterA.pDefault': 'PRINTER_DEFAULTSA',
+ 'PageSetupDlgA.lppsd': 'PAGESETUPDLGA',
+ 'PeekMessageA.lpMsg': 'MSG',
+ 'PolyBezier.lpPoints': 'POINTAPI[]',
+ 'Polygon.lpPoints': 'POINTAPI[]',
+ 'Polyline.lpPoints': 'POINTAPI[]',
+ 'PrintDlgA.lppd': 'PRINTDLGA',
+ 'Process32First.lppe': 'PROCESSENTRY32',
+ 'Process32Next.lppe': 'PROCESSENTRY32',
+ 'ProgIDFromCLSID.clsid': 'GUID',
+ 'QueryPerformanceCounter.lpPerformanceCount': 'LARGE_INTEGER',
+ 'QueryPerformanceFrequency.lpFrequency': 'LARGE_INTEGER',
+ 'QueryServiceStatus.lpServiceStatus': 'SERVICE_STATUS',
+ 'ReadFile.lpOverlapped': 'OVERLAPPED',
+ 'RectInRegion.lprc': 'RECT',
+ 'RedrawWindow.lprcUpdate': 'RECT',
+ 'RegCreateKeyExA.lpSecurityAttributes': 'SECURITY_ATTRIBUTES',
+ 'RegEnumKeyExA.lpftLastWriteTime': 'FILETIME',
+ 'RegQueryInfoKeyA.lpftLastWriteTime': 'FILETIME',
+ 'RegSaveKeyA.lpSecurityAttributes': 'SECURITY_ATTRIBUTES',
+ 'RegisterClassA.lpWndClass': 'WNDCLASSA',
+ 'ReplaceTextA.lpfr': 'FINDREPLACEA',
+ 'SHBrowseForFolderA.lpbi': 'BROWSEINFOA',
+ 'SHCreateDirectoryExA.psa': 'SECURITY_ATTRIBUTES',
+ 'SHFileOperationA.lpFileOp': 'SHFILEOPSTRUCTA',
+ 'SHGetFileInfoA.psfi': 'SHFILEINFOA',
+ 'SHQueryRecycleBinA.pSHQueryRBInfo': 'SHQUERYRBINFO',
+ 'SafeArrayAccessData.psa': 'SAFEARRAY',
+ 'SafeArrayCreate.rgsabound': 'SAFEARRAYBOUND[]',
+ 'SafeArrayDestroy.psa': 'SAFEARRAY',
+ 'SafeArrayGetElement.psa': 'SAFEARRAY',
+ 'SafeArrayGetLBound.psa': 'SAFEARRAY',
+ 'SafeArrayGetUBound.psa': 'SAFEARRAY',
+ 'SafeArrayPutElement.psa': 'SAFEARRAY',
+ 'SafeArrayUnaccessData.psa': 'SAFEARRAY',
+ 'ScreenToClient.lpPoint': 'POINTAPI',
+ 'SendInput.pInputs': 'INPUT[]',
+ 'SetBrushOrgEx.lppt': 'POINTAPI',
+ 'SetDIBits.lpbi': 'BITMAPINFO',
+ 'SetDIBitsToDevice.lpbmi': 'BITMAPINFO',
+ 'SetFileTime.lpCreationTime': 'FILETIME',
+ 'SetFileTime.lpLastAccessTime': 'FILETIME',
+ 'SetFileTime.lpLastWriteTime': 'FILETIME',
+ 'SetLocalTime.lpSystemTime': 'SYSTEMTIME',
+ 'SetSystemTime.lpSystemTime': 'SYSTEMTIME',
+ 'SetViewportExtEx.lpSize': 'SIZE',
+ 'SetViewportOrgEx.lpPoint': 'POINTAPI',
+ 'SetWindowExtEx.lpSize': 'SIZE',
+ 'SetWindowOrgEx.lpPoint': 'POINTAPI',
+ 'SetWindowPlacement.lpwndpl': 'WINDOWPLACEMENT',
+ 'ShellExecuteExA.lpExecInfo': 'SHELLEXECUTEINFOA',
+ 'Shell_NotifyIconA.lpData': 'NOTIFYICONDATAA',
+ 'StartDocA.lpdi': 'DOCINFOA',
+ 'StartDocPrinterA.pDocInfo': 'DOC_INFO_1A',
+ 'StretchDIBits.lpBitsInfo': 'BITMAPINFO',
+ 'StringFromCLSID.rclsid': 'GUID',
+ 'SystemTimeToFileTime.lpFileTime': 'FILETIME',
+ 'SystemTimeToFileTime.lpSystemTime': 'SYSTEMTIME',
+ 'Thread32First.lpte': 'THREADENTRY32',
+ 'Thread32Next.lpte': 'THREADENTRY32',
+ 'TrackPopupMenu.prcRect': 'RECT',
+ 'TranslateAcceleratorA.lpMsg': 'MSG',
+ 'TranslateMessage.lpMsg': 'MSG',
+ 'UnRegisterTypeLib.libID': 'GUID',
+ 'ValidateRect.lpRect': 'RECT',
+ 'VariantChangeType.pvargDest': 'VARIANT',
+ 'VariantChangeType.pvargSrc': 'VARIANT',
+ 'VariantClear.pvarg': 'VARIANT',
+ 'VariantCopy.pvargDest': 'VARIANT',
+ 'VariantCopy.pvargSrc': 'VARIANT',
+ 'VariantInit.pvarg': 'VARIANT',
+ 'VirtualQuery.lpBuffer': 'MEMORY_BASIC_INFORMATION',
+ 'WNetAddConnection2A.lpNetResource': 'NETRESOURCEA',
+ 'WNetEnumResourceA.lpBuffer': 'NETRESOURCEA[]',
+ 'WNetOpenEnumA.lpNetResource': 'NETRESOURCEA',
+ 'WSAStartup.lpWSAData': 'WSADATA',
+ 'WriteFile.lpOverlapped': 'OVERLAPPED',
+ 'accept.addr': 'SOCKADDR',
+ 'bind.name': 'SOCKADDR',
+ 'connect.name': 'SOCKADDR',
+ 'getpeername.name': 'SOCKADDR',
+ 'getsockname.name': 'SOCKADDR',
+ 'inet_ntoa.inAddr': 'IN_ADDR',
+ 'joyGetDevCapsA.lpCaps': 'JOYCAPSA',
+ 'joyGetPos.lpInfo': 'JOYINFO',
+ 'recvfrom.fromAddr': 'SOCKADDR',
+ 'select.exceptfds': 'FD_SET',
+ 'select.readfds': 'FD_SET',
+ 'select.timeout': 'TIMEVAL',
+ 'select.writefds': 'FD_SET',
+ 'sendto.toAddr': 'SOCKADDR'}
+_API_RETURN_STRUCT = {'gethostbyaddr': 'HOSTENT', 'gethostbyname': 'HOSTENT'}
+_API_PARAM_GENERIC = {'CreateBitmap.lpvBits': '緩衝：點陣位元資料',
+ 'CreateDIBitmap.lpbInit': '緩衝：DIB 位元資料',
+ 'CryptDecrypt.pbData': '緩衝：密文/明文',
+ 'CryptEncrypt.pbData': '緩衝：明文/密文',
+ 'CryptGenRandom.pbBuffer': '緩衝：隨機位元組',
+ 'CryptGetHashParam.pbData': '緩衝：依 dwParam 而定',
+ 'CryptHashData.pbData': '緩衝：待雜湊資料',
+ 'EnumPrintersA.pPrinterEnum': '泛型：依 Level 為 PRINTER_INFO_1A/2A/4A/5A 陣列（變體表）',
+ 'GetDIBits.lpvBits': '緩衝：DIB 位元資料',
+ 'GetFileSecurityA.pSecurityDescriptor': '不透明：SECURITY_DESCRIPTOR_RELATIVE 固定部＋變長尾段（變體表）',
+ 'GetFileVersionInfoA.lpData': '緩衝：版本資源資料',
+ 'GetKeyboardState.pbKeyState': '陣列：Byte[256] 鍵盤狀態',
+ 'GetObjectA.lpvObject': '泛型：依物件型別為 BITMAP/LOGBRUSH/LOGPEN/LOGFONTA 等（變體表）',
+ 'GetTokenInformation.TokenInformation': '泛型：依 TokenInformationClass '
+                                         '而定（TOKEN_* 結構）',
+ 'HttpQueryInfoA.lpBuffer': '緩衝：依 dwInfoLevel 而定',
+ 'HttpSendRequestA.lpOptional': '緩衝：請求本文',
+ 'IcmpSendEcho.RequestData': '緩衝：ICMP 請求資料',
+ 'InternetQueryOptionA.lpBuffer': '緩衝：依 dwOption 而定',
+ 'InternetReadFile.lpBuffer': '緩衝：讀取資料',
+ 'InternetSetOptionA.lpBuffer': '緩衝：依 dwOption 而定',
+ 'InternetWriteFile.lpBuffer': '緩衝：寫入資料',
+ 'MsgWaitForMultipleObjects.pHandles': '陣列：HANDLE 的 Long 陣列',
+ 'ReadFile.lpBuffer': '緩衝：位元組緩衝',
+ 'RegEnumValueA.lpData': '緩衝：依登錄值型別',
+ 'RegQueryValueExA.lpData': '緩衝：依登錄值型別',
+ 'RegSetValueExA.lpData': '緩衝：依登錄值型別',
+ 'ReportEventA.lpRawData': '緩衝：原始事件資料',
+ 'RtlMoveMemory.Destination': '泛型：任意記憶體',
+ 'RtlMoveMemory.Source': '泛型：任意記憶體',
+ 'RtlZeroMemory.Destination': '泛型：任意記憶體',
+ 'SHGetValueA.pvData': '緩衝：依登錄值型別',
+ 'SHSetValueA.pvData': '緩衝：依登錄值型別',
+ 'SafeArrayGetElement.pv': '泛型：依陣列元素型別',
+ 'SafeArrayPutElement.pv': '泛型：依陣列元素型別',
+ 'SendMessageA.lParam': '泛型：依 uMsg 而定（數值/字串/結構指標）',
+ 'SetDIBits.lpvBits': '緩衝：DIB 位元資料',
+ 'SetDIBitsToDevice.lpvBits': '緩衝：DIB 位元資料',
+ 'SetFileSecurityA.pSecurityDescriptor': '不透明：SECURITY_DESCRIPTOR 或 RELATIVE 固定部＋變長尾段（變體表）',
+ 'SetKeyboardState.lpKeyState': '陣列：Byte[256] 鍵盤狀態',
+ 'SetSysColors.lpaElements': '陣列：Long 陣列（元素代號）',
+ 'SetSysColors.lpaRgbValues': '陣列：Long 陣列（COLORREF）',
+ 'StretchDIBits.lpBits': '緩衝：DIB 位元資料',
+ 'SystemParametersInfoA.lpvParam': '泛型：依 uiAction 而定（常見變體表，未列者依文件）',
+ 'ToAscii.lpKeyState': '陣列：Byte[256] 鍵盤狀態',
+ 'VerQueryValueA.pBlock': '泛型：版本資源區塊（依 lpSubBlock 而定，變體表）',
+ 'WaitForMultipleObjects.lpHandles': '陣列：HANDLE 的 Long 陣列',
+ 'WriteFile.lpBuffer': '緩衝：位元組緩衝',
+ 'WritePrinter.pBuf': '緩衝：列印資料',
+ 'getsockopt.optval': '泛型：依 optname 而定（LINGER/TIMEVAL/Long 等，變體表）',
+ 'setsockopt.optval': '泛型：依 optname 而定（LINGER/TIMEVAL/Long 等，變體表）'}
+_API_CALLBACKS = {'BFFCALLBACK': {'header': 'shlobj.h',
+                 'name': 'BFFCALLBACK',
+                 'note': 'BROWSEINFOA.lpfn',
+                 'vb_signature': 'Function(ByVal hwnd As Long, ByVal '
+                                 'uMsg As Long, ByVal lParam As Long, '
+                                 'ByVal lpData As Long) As Long'},
+ 'DLGPROC': {'header': 'winuser.h',
+             'name': 'DLGPROC',
+             'note': '對話方塊程序（回傳 INT_PTR）',
+             'vb_signature': 'Function(ByVal hwndDlg As Long, ByVal '
+                             'uMsg As Long, ByVal wParam As Long, '
+                             'ByVal lParam As Long) As Long'},
+ 'HOOKPROC': {'header': 'winuser.h',
+              'name': 'HOOKPROC',
+              'note': 'SetWindowsHookExA 的 lpfn；lParam 佈局依 idHook '
+                      '而定，須以 CallNextHookEx 轉呼',
+              'vb_signature': 'Function(ByVal nCode As Long, ByVal '
+                              'wParam As Long, ByVal lParam As Long) '
+                              'As Long'},
+ 'IBindStatusCallback': {'header': 'urlmon.h',
+                         'name': 'IBindStatusCallback',
+                         'note': 'COM '
+                                 '介面（非函式指標）：URLDownloadToFileA/URLDownloadToCacheFileA '
+                                 '的 lpfnCB 傳介面指標，VB6 須以 Implements '
+                                 '實作或傳 0；方法含 '
+                                 'OnProgress/OnStopBinding/GetBindInfo '
+                                 '等',
+                         'vb_signature': ''},
+ 'LPCCHOOKPROC': {'header': 'commdlg.h',
+                  'name': 'LPCCHOOKPROC',
+                  'note': 'CHOOSECOLORA.lpfnHook（回傳 UINT_PTR）',
+                  'vb_signature': 'Function(ByVal hdlg As Long, ByVal '
+                                  'uiMsg As Long, ByVal wParam As '
+                                  'Long, ByVal lParam As Long) As '
+                                  'Long'},
+ 'LPCFHOOKPROC': {'header': 'commdlg.h',
+                  'name': 'LPCFHOOKPROC',
+                  'note': 'CHOOSEFONTA.lpfnHook（回傳 UINT_PTR）',
+                  'vb_signature': 'Function(ByVal hdlg As Long, ByVal '
+                                  'uiMsg As Long, ByVal wParam As '
+                                  'Long, ByVal lParam As Long) As '
+                                  'Long'},
+ 'LPFRHOOKPROC': {'header': 'commdlg.h',
+                  'name': 'LPFRHOOKPROC',
+                  'note': 'FINDREPLACEA.lpfnHook（回傳 UINT_PTR）',
+                  'vb_signature': 'Function(ByVal hdlg As Long, ByVal '
+                                  'uiMsg As Long, ByVal wParam As '
+                                  'Long, ByVal lParam As Long) As '
+                                  'Long'},
+ 'LPOFNHOOKPROC': {'header': 'commdlg.h',
+                   'name': 'LPOFNHOOKPROC',
+                   'note': 'OPENFILENAMEA.lpfnHook（回傳 UINT_PTR）',
+                   'vb_signature': 'Function(ByVal hdlg As Long, ByVal '
+                                   'uiMsg As Long, ByVal wParam As '
+                                   'Long, ByVal lParam As Long) As '
+                                   'Long'},
+ 'LPPAGEPAINTHOOK': {'header': 'commdlg.h',
+                     'name': 'LPPAGEPAINTHOOK',
+                     'note': 'PAGESETUPDLGA.lpfnPagePaintHook（回傳 '
+                             'UINT_PTR）',
+                     'vb_signature': 'Function(ByVal hdlg As Long, '
+                                     'ByVal uiMsg As Long, ByVal '
+                                     'wParam As Long, ByVal lParam As '
+                                     'Long) As Long'},
+ 'LPPAGESETUPHOOK': {'header': 'commdlg.h',
+                     'name': 'LPPAGESETUPHOOK',
+                     'note': 'PAGESETUPDLGA.lpfnPageSetupHook（回傳 '
+                             'UINT_PTR）',
+                     'vb_signature': 'Function(ByVal hdlg As Long, '
+                                     'ByVal uiMsg As Long, ByVal '
+                                     'wParam As Long, ByVal lParam As '
+                                     'Long) As Long'},
+ 'LPPRINTHOOKPROC': {'header': 'commdlg.h',
+                     'name': 'LPPRINTHOOKPROC',
+                     'note': 'PRINTDLGA.lpfnPrintHook（回傳 UINT_PTR）',
+                     'vb_signature': 'Function(ByVal hdlg As Long, '
+                                     'ByVal uiMsg As Long, ByVal '
+                                     'wParam As Long, ByVal lParam As '
+                                     'Long) As Long'},
+ 'LPSETUPHOOKPROC': {'header': 'commdlg.h',
+                     'name': 'LPSETUPHOOKPROC',
+                     'note': 'PRINTDLGA.lpfnSetupHook（回傳 UINT_PTR）',
+                     'vb_signature': 'Function(ByVal hdlg As Long, '
+                                     'ByVal uiMsg As Long, ByVal '
+                                     'wParam As Long, ByVal lParam As '
+                                     'Long) As Long'},
+ 'LPTHREAD_START_ROUTINE': {'header': 'processthreadsapi.h',
+                            'name': 'LPTHREAD_START_ROUTINE',
+                            'note': 'CreateThread 的 lpStartAddress；VB6 '
+                                    '執行緒限制多，慎用',
+                            'vb_signature': 'Function(ByVal '
+                                            'lpParameter As Long) As '
+                                            'Long'},
+ 'LPTIMECALLBACK': {'header': 'mmsystem.h',
+                    'name': 'LPTIMECALLBACK',
+                    'note': 'timeSetEvent 的 lpTimeProc',
+                    'vb_signature': 'Sub(ByVal uTimerID As Long, ByVal '
+                                    'uMsg As Long, ByVal dwUser As '
+                                    'Long, ByVal dw1 As Long, ByVal '
+                                    'dw2 As Long)'},
+ 'TIMERPROC': {'header': 'winuser.h',
+               'name': 'TIMERPROC',
+               'note': 'SetTimer 的 lpTimerFunc（idEvent 為 UINT_PTR）',
+               'vb_signature': 'Sub(ByVal hwnd As Long, ByVal uMsg As '
+                               'Long, ByVal idEvent As Long, ByVal '
+                               'dwTime As Long)'},
+ 'WNDENUMPROC': {'header': 'winuser.h',
+                 'name': 'WNDENUMPROC',
+                 'note': 'EnumWindows/EnumChildWindows；回傳 0 停止列舉',
+                 'vb_signature': 'Function(ByVal hwnd As Long, ByVal '
+                                 'lParam As Long) As Long'},
+ 'WNDPROC': {'header': 'winuser.h',
+             'name': 'WNDPROC',
+             'note': '視窗程序；子類化時以 CallWindowProcA 轉呼舊程序',
+             'vb_signature': 'Function(ByVal hwnd As Long, ByVal uMsg '
+                             'As Long, ByVal wParam As Long, ByVal '
+                             'lParam As Long) As Long'}}
+_API_PARAM_CALLBACK = {'CallWindowProcA.lpPrevWndFunc': 'WNDPROC',
+ 'CreateDialogParamA.lpDialogFunc': 'DLGPROC',
+ 'CreateThread.lpStartAddress': 'LPTHREAD_START_ROUTINE',
+ 'DialogBoxParamA.lpDialogFunc': 'DLGPROC',
+ 'EnumChildWindows.lpEnumFunc': 'WNDENUMPROC',
+ 'EnumWindows.lpEnumFunc': 'WNDENUMPROC',
+ 'SetTimer.lpTimerFunc': 'TIMERPROC',
+ 'SetWindowsHookExA.lpfn': 'HOOKPROC',
+ 'URLDownloadToCacheFileA.lpfnCB': 'IBindStatusCallback',
+ 'URLDownloadToFileA.lpfnCB': 'IBindStatusCallback',
+ 'timeSetEvent.lpTimeProc': 'LPTIMECALLBACK'}
+_API_FIELD_CALLBACK = {'BROWSEINFOA.lpfn': 'BFFCALLBACK',
+ 'CHOOSECOLORA.lpfnHook': 'LPCCHOOKPROC',
+ 'CHOOSEFONTA.lpfnHook': 'LPCFHOOKPROC',
+ 'FINDREPLACEA.lpfnHook': 'LPFRHOOKPROC',
+ 'OPENFILENAMEA.lpfnHook': 'LPOFNHOOKPROC',
+ 'PAGESETUPDLGA.lpfnPagePaintHook': 'LPPAGEPAINTHOOK',
+ 'PAGESETUPDLGA.lpfnPageSetupHook': 'LPPAGESETUPHOOK',
+ 'PRINTDLGA.lpfnPrintHook': 'LPPRINTHOOKPROC',
+ 'PRINTDLGA.lpfnSetupHook': 'LPSETUPHOOKPROC',
+ 'WNDCLASSA.lpfnWndProc': 'WNDPROC'}
+# 第二十九輪 C：逐結構證據等級。A=本地 Wine 標頭（第26輪下載
+# 集）欄位名/順序機器核對相符；B=公開 Wine 標頭/IDL 線上核對
+# （本地下載集無此標頭）；C=Microsoft Learn 公開文件核對。
+# 未列於覆寫表者皆為 A（稽核腳本逐支驗證，含 WS() 巨集與
+# union 形式先前解析器漏認的 FD_SET/TIMEVAL/HOSTENT/
+# LARGE_INTEGER/ULARGE_INTEGER，本輪解析器已補）。
+_API_STRUCT_EVIDENCE_OVERRIDE = {
+    # B：Wine windef.h（POINT/RECT/SIZE）
+    "POINTAPI": ("B", "Wine windef.h 線上核對（tagPOINT）"),
+    "RECT": ("B", "Wine windef.h 線上核對（tagRECT，欄位小寫 left/top/right/bottom）"),
+    "SIZE": ("B", "Wine windef.h 線上核對（tagSIZE）"),
+    # B：Wine minwinbase.h
+    "SYSTEMTIME": ("B", "Wine minwinbase.h 線上核對"),
+    "SECURITY_ATTRIBUTES": ("B", "Wine minwinbase.h 線上核對"),
+    "WIN32_FIND_DATAA": ("B", "Wine minwinbase.h 線上核對"),
+    # B：Wine guiddef.h / oaidl.idl
+    "GUID": ("B", "Wine guiddef.h 線上核對"),
+    "VARIANT": ("B", "Wine oaidl.idl 線上核對（union 以 llVal 佔位）"),
+    "SAFEARRAYBOUND": ("B", "Wine oaidl.idl 線上核對"),
+    "SAFEARRAY": ("B", "Wine oaidl.idl 線上核對（rgsabound 變長）"),
+    # B：Wine iptypes.h / ipmib.h / ipexport.h
+    "IP_ADDR_STRING": ("B", "Wine iptypes.h 線上核對"),
+    "IP_ADAPTER_INFO": ("B", "Wine iptypes.h 線上核對（18 欄位）"),
+    "MIB_IPADDRROW": ("B", "Wine ipmib.h 線上核對（wType 為 XP 起名稱）"),
+    "MIB_IPADDRTABLE": ("B", "Wine ipmib.h 線上核對"),
+    "IP_OPTION_INFORMATION": ("B", "Wine ipexport.h 線上核對"),
+    "ICMP_ECHO_REPLY": ("B", "Wine ipexport.h 線上核對"),
+    # C：Microsoft Learn（ws2def.h/inaddr.h 文件頁）
+    "SOCKADDR": ("C", "Microsoft Learn sockaddr 文件核對（ws2def.h）"),
+    "IN_ADDR": ("C", "Microsoft Learn IN_ADDR 文件核對（S_un.S_addr，VB 以 s_addr 承接）"),
+    "SOCKADDR_IN": ("C", "Microsoft Learn SOCKADDR_IN 文件核對（ws2def.h）"),
+    # C：第29輪新增、本地標頭集無此定義
+    "VS_FIXEDFILEINFO": ("C", "Microsoft Learn VS_FIXEDFILEINFO 文件核對"),
+}
+_API_EVIDENCE_LEVELS = {
+    "A": "A（本地 Wine 標頭機器核對）",
+    "B": "B（公開 Wine 標頭/IDL 線上核對）",
+    "C": "C（Microsoft Learn 公開文件核對）",
+}
+# C 端 32 位元大小與 VB UDT 計算不同者（目前無：SHQUERYRBINFO
+# 經查證 C 端為 pack 4 佈局 20 位元組，與 VB 一致，見備註）。
+_API_STRUCT_C_SIZE: Dict[str, int] = {}
+
+# 第二十九輪 C：泛型參數變體表。鍵=API.參數，值=(選擇子,
+# 型別) 序列；型別為結構庫名（可加 []）或 Long/Integer/
+# String/緩衝等純量說明。未列入變體表的泛型參數屬本質泛型
+# （位元組緩衝/純量陣列/任意記憶體），分類文字即完整說明。
+_API_PARAM_VARIANTS = {
+    "EnumPrintersA.pPrinterEnum": [
+        ("Level=1", "PRINTER_INFO_1A[]"),
+        ("Level=2", "PRINTER_INFO_2A[]"),
+        ("Level=4", "PRINTER_INFO_4A[]"),
+        ("Level=5", "PRINTER_INFO_5A[]"),
+    ],
+    "GetTokenInformation.TokenInformation": [
+        ("TokenUser=1", "TOKEN_USER"),
+        ("TokenGroups=2", "TOKEN_GROUPS"),
+        ("TokenPrivileges=3", "TOKEN_PRIVILEGES"),
+        ("TokenOwner=4", "TOKEN_OWNER"),
+        ("TokenPrimaryGroup=5", "TOKEN_PRIMARY_GROUP"),
+        ("TokenDefaultDacl=6", "TOKEN_DEFAULT_DACL"),
+        ("TokenSource=7", "TOKEN_SOURCE"),
+        ("TokenType=8", "Long"),
+        ("TokenImpersonationLevel=9", "Long"),
+        ("TokenStatistics=10", "TOKEN_STATISTICS"),
+        ("TokenRestrictedSids=11", "TOKEN_GROUPS"),
+        ("TokenSessionId=12", "Long"),
+        ("TokenGroupsAndPrivileges=13",
+         "TOKEN_GROUPS_AND_PRIVILEGES"),
+        ("TokenAuditPolicy=16", "TOKEN_AUDIT_POLICY"),
+        ("TokenOrigin=17", "TOKEN_ORIGIN"),
+        ("TokenElevationType=18", "Long"),
+        ("TokenLinkedToken=19", "TOKEN_LINKED_TOKEN"),
+        ("TokenElevation=20", "TOKEN_ELEVATION"),
+        ("TokenHasRestrictions=21", "Long"),
+        ("TokenIntegrityLevel=25", "TOKEN_MANDATORY_LABEL"),
+        ("TokenUIAccess=26", "Long"),
+        ("TokenMandatoryPolicy=27", "TOKEN_MANDATORY_POLICY"),
+        ("TokenLogonSid=28", "TOKEN_GROUPS"),
+        ("TokenIsAppContainer=29", "Long"),
+        ("TokenAppContainerSid=31",
+         "TOKEN_APPCONTAINER_INFORMATION"),
+        ("TokenIsRestricted=40", "Long"),
+    ],
+    "GetObjectA.lpvObject": [
+        ("HBITMAP", "BITMAP"), ("HBRUSH", "LOGBRUSH"),
+        ("HPEN", "LOGPEN"), ("HFONT", "LOGFONTA"),
+        ("HPALETTE", "Integer（項目數）"),
+    ],
+    "SystemParametersInfoA.lpvParam": [
+        ("SPI_GETNONCLIENTMETRICS", "NONCLIENTMETRICSA"),
+        ("SPI_GETICONTITLELOGFONT", "LOGFONTA"),
+        ("SPI_GETWORKAREA", "RECT"),
+        ("多數 SPI_GET* 數值項", "Long/Integer（依 uiAction）"),
+    ],
+    "VerQueryValueA.pBlock": [
+        ("lpSubBlock=\\", "VS_FIXEDFILEINFO"),
+        ("\\VarFileInfo\\Translation", "Integer[]（語言/碼頁對）"),
+        ("\\StringFileInfo\\...", "String（版本字串）"),
+    ],
+    "getsockopt.optval": [
+        ("SO_LINGER", "LINGER"), ("SO_RCVTIMEO/SO_SNDTIMEO",
+         "TIMEVAL"), ("多數 optname", "Long/Integer"),
+    ],
+    "setsockopt.optval": [
+        ("SO_LINGER", "LINGER"), ("SO_RCVTIMEO/SO_SNDTIMEO",
+         "TIMEVAL"), ("多數 optname", "Long/Integer"),
+    ],
+    "GetFileSecurityA.pSecurityDescriptor": [
+        ("回傳格式", "SECURITY_DESCRIPTOR_RELATIVE（自相對，變長）"),
+    ],
+    "SetFileSecurityA.pSecurityDescriptor": [
+        ("絕對格式", "SECURITY_DESCRIPTOR"),
+        ("自相對格式", "SECURITY_DESCRIPTOR_RELATIVE"),
+    ],
+    "SendMessageA.lParam": [
+        ("WM_SETTEXT", "String 指標"), ("WM_GETTEXT", "字串緩衝"),
+        ("其他訊息", "數值/結構指標（依 uMsg，本質泛型）"),
+    ],
+    "SafeArrayGetElement.pv": [
+        ("元素型別", "依 SAFEARRAY 元素型別（本質泛型）"),
+    ],
+    "SafeArrayPutElement.pv": [
+        ("元素型別", "依 SAFEARRAY 元素型別（本質泛型）"),
+    ],
+}
+# 變體表未涵蓋選擇子的明標（誠實邊界，不假裝全覆蓋）
+_API_PARAM_VARIANT_NOTE = {
+    "GetTokenInformation.TokenInformation":
+        "TokenSessionReference=14/TokenSandBoxInert=15/"
+        "TokenAccessInformation=22/TokenVirtualization*=23,24/"
+        "TokenCapabilities=30/TokenAppContainerNumber=32/"
+        "Token*ClaimAttributes=33-36/TokenDeviceGroups=37,38/"
+        "TokenSecurityAttributes=39/TokenProcessTrustLevel=41/"
+        "TokenPrivateNameSpace=42/TokenSingletonAttributes=43/"
+        "TokenBnoIsolation=44/TokenChildProcessFlags=45/"
+        "TokenIsLessPrivilegedAppContainer=46/TokenIsSandboxed=47/"
+        "TokenIsAppSilo=48/TokenLoggingInformation=49/"
+        "TokenLearningMode=50 未收錄（多為 Long 或未公開佈局）",
+    "SystemParametersInfoA.lpvParam":
+        "僅列常見結構型 uiAction，其餘依 uiAction 文件逐項查",
+}
+
+_API_STRUCT_FIELD_SIZE = {"Long": 4, "Integer": 2, "Byte": 1,
+                          "Currency": 8}
+
+
+def _parse_api_struct_fields(spec: str) -> List[Dict[str, Any]]:
+    fields = []
+    for part in spec.split(","):
+        name, _, typ = part.partition(":")
+        array = None
+        m = re.match(r"^(.+)\[(\d+)\]$", typ)
+        if m:
+            typ, array = m.group(1), int(m.group(2))
+        fields.append({"name": name, "type": typ, "array": array})
+    return fields
+
+
+def _api_struct_size(name: str, structs, _seen=None) -> int:
+    """VB6 UDT 佈局大小：欄位依 min(欄位大小,4) 對齊，尾端
+    補齊至最大對齊（與 32 位元 C 結構佈局一致；Currency 欄位
+    對齊 4，個別結構備註有標明與 C 可能差異者）。"""
+    _seen = _seen or set()
+    if name in _seen:
+        raise ValueError(f"API 結構循環引用: {name}")
+    _seen = _seen | {name}
+    offset = 0
+    max_align = 1
+    for f in structs[name]["fields"]:
+        typ, array = f["type"], f["array"] or 1
+        if typ.startswith("String*"):
+            size, align = int(typ.split("*")[1]), 1
+        elif typ in _API_STRUCT_FIELD_SIZE:
+            size = _API_STRUCT_FIELD_SIZE[typ]
+            align = min(size, 4)
+        else:
+            size = _api_struct_size(typ, structs, _seen)
+            align = 4
+        size *= array
+        offset = (offset + align - 1) // align * align + size
+        max_align = max(max_align, align)
+    return (offset + max_align - 1) // max_align * max_align
+
+
+def _build_api_structs() -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for name, header, spec, note in _API_STRUCT_RAW:
+        out[name] = {"name": name, "header": header,
+                     "fields": _parse_api_struct_fields(spec),
+                     "note": note}
+    for name, s in out.items():
+        s["size"] = _api_struct_size(name, out)
+        s["c_size"] = _API_STRUCT_C_SIZE.get(name, s["size"])
+        _ev = _API_STRUCT_EVIDENCE_OVERRIDE.get(name)
+        if _ev is None:
+            _ev = ("A", f"本地 Wine 標頭 {s['header']} 機器核對"
+                        "（第26輪下載集）")
+        s["evidence_level"], s["evidence"] = _ev
+        s["deps"] = sorted({f["type"] for f in s["fields"]
+                            if f["type"] in out})
+        s["callback_fields"] = {
+            k.split(".", 1)[1]: v
+            for k, v in _API_FIELD_CALLBACK.items()
+            if k.split(".", 1)[0] == name}
+    return out
+
+
+_API_STRUCTS: Dict[str, Dict[str, Any]] = _build_api_structs()
+_API_STRUCT_BY_LOWER = {n.lower(): n for n in _API_STRUCTS}
+_API_CALLBACK_BY_LOWER = {n.lower(): n for n in _API_CALLBACKS}
+
+
+def api_struct(name: str) -> Optional[Dict[str, Any]]:
+    """查 API 結構定義（大小寫不敏感）；找不到回傳 None。
+    回傳含 fields（name/type/array）、size（VB6 UDT 位元組）、
+    c_size（32 位元 C 大小）、header（公開標頭來源）、note、
+    deps、callback_fields、evidence_level（A/B/C）與 evidence
+    （證據來源說明）。"""
+    if not name:
+        return None
+    key = _API_STRUCT_BY_LOWER.get(name.strip().lower())
+    return _API_STRUCTS.get(key) if key else None
+
+
+def api_struct_names() -> List[str]:
+    return sorted(_API_STRUCTS, key=str.lower)
+
+
+def _api_struct_field_line(f: Dict[str, Any]) -> str:
+    typ = f["type"]
+    if typ.startswith("String*"):
+        return f'    {f["name"]} As String * {typ.split("*")[1]}'
+    if f["array"]:
+        return f'    {f["name"]}(0 To {f["array"] - 1}) As {typ}'
+    return f'    {f["name"]} As {typ}'
+
+
+def api_struct_type_block(name: str,
+                          include_deps: bool = True) -> Optional[str]:
+    """結構 -> VB6 Public Type 宣告文字（含大小/來源註解）；
+    include_deps 時相依結構先行輸出（去重）。"""
+    s = api_struct(name)
+    if s is None:
+        return None
+    order: List[str] = []
+    seen = set()
+
+    def visit(n: str) -> None:
+        if n in seen:
+            return
+        seen.add(n)
+        if include_deps:
+            for dep in _API_STRUCTS[n]["deps"]:
+                visit(dep)
+        order.append(n)
+
+    visit(s["name"])
+    blocks = []
+    for n in order:
+        st = _API_STRUCTS[n]
+        lines = [f"' {n}（{st['header']}，{st['size']} 位元組）"]
+        if st["note"]:
+            lines.append(f"' {st['note']}")
+        lines.append(f"Public Type {n}")
+        for f in st["fields"]:
+            line = _api_struct_field_line(f)
+            cb = st["callback_fields"].get(f["name"])
+            if cb:
+                line += f"  ' 回呼: {cb}（AddressOf）"
+            lines.append(line)
+        lines.append("End Type")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def api_param_struct(api_name: str,
+                     param_name: str) -> Optional[Dict[str, Any]]:
+    """API 參數對應的結構：{struct, array}；無對應回傳 None
+    （緩衝/陣列/泛型參數見 api_param_generic）。"""
+    p = api_prototype(api_name)
+    if p is None:
+        return None
+    hit = _API_PARAM_STRUCT.get(f'{p["name"]}.{param_name}')
+    if hit is None:
+        return None
+    return {"struct": hit.rstrip("[]"), "array": hit.endswith("[]")}
+
+
+def api_param_generic(api_name: str,
+                      param_name: str) -> Optional[str]:
+    """無結構定義的 As Any 參數分類說明（緩衝/陣列/泛型/
+    不透明）；有結構對應或非 Any 參數回傳 None。"""
+    p = api_prototype(api_name)
+    if p is None:
+        return None
+    return _API_PARAM_GENERIC.get(f'{p["name"]}.{param_name}')
+
+
+def api_param_variants(api_name: str,
+                       param_name: str) -> List[Dict[str, str]]:
+    """泛型參數變體表：[{selector, type}]，依選擇子（Level/
+    TokenInformationClass/物件型別等）對應結構或純量型別；
+    無變體表（本質泛型：緩衝/陣列/任意記憶體）回傳空清單。"""
+    p = api_prototype(api_name)
+    if p is None:
+        return []
+    return [{"selector": sel, "type": typ}
+            for sel, typ in _API_PARAM_VARIANTS.get(
+                f'{p["name"]}.{param_name}', [])]
+
+
+def api_param_generic_info(api_name: str,
+                           param_name: str) -> Optional[Dict[str, Any]]:
+    """泛型參數完整分類：{kind, text, variants, variant_note}。
+    kind 為緩衝/陣列/泛型/不透明；variants 非空表示已可依
+    選擇子對應結構，variant_note 明標未涵蓋的選擇子。"""
+    p = api_prototype(api_name)
+    if p is None:
+        return None
+    key = f'{p["name"]}.{param_name}'
+    text = _API_PARAM_GENERIC.get(key)
+    if text is None:
+        return None
+    return {"kind": text.split("：", 1)[0], "text": text,
+            "variants": api_param_variants(api_name, param_name),
+            "variant_note": _API_PARAM_VARIANT_NOTE.get(key, "")}
+
+
+def api_return_struct(api_name: str) -> Optional[str]:
+    """回傳指標指向的結構名（如 gethostbyname -> HOSTENT）。"""
+    p = api_prototype(api_name)
+    return _API_RETURN_STRUCT.get(p["name"]) if p else None
+
+
+def api_callback(name: str) -> Optional[Dict[str, Any]]:
+    """查回呼型別簽章（大小寫不敏感）；找不到回傳 None。
+    vb_signature 為標準模組 Function/Sub 形狀（AddressOf 取址）；
+    COM 介面型（IBindStatusCallback）vb_signature 為空字串。"""
+    if not name:
+        return None
+    key = _API_CALLBACK_BY_LOWER.get(name.strip().lower())
+    return _API_CALLBACKS.get(key) if key else None
+
+
+def api_callback_names() -> List[str]:
+    return sorted(_API_CALLBACKS, key=str.lower)
+
+
+def api_param_callback(api_name: str,
+                       param_name: str) -> Optional[str]:
+    """API 參數對應的回呼型別名；無對應回傳 None。"""
+    p = api_prototype(api_name)
+    if p is None:
+        return None
+    return _API_PARAM_CALLBACK.get(f'{p["name"]}.{param_name}')
+
+
+def format_api_struct(name: str) -> Optional[str]:
+    """繁中結構說明＋VB6 Type 宣告（CLI --api-struct 用）。"""
+    s = api_struct(name)
+    if s is None:
+        return None
+    lines = [f'{s["name"]}（{s["header"]}，{len(s["fields"])} 欄位，'
+             f'{s["size"]} 位元組）',
+             f'  證據等級: {_API_EVIDENCE_LEVELS[s["evidence_level"]]}'
+             f'—{s["evidence"]}']
+    if s["note"]:
+        lines.append(f'  備註: {s["note"]}')
+    users = sorted(
+        f'{k.split(".")[0]}.{k.split(".")[1]}'
+        for k, v in _API_PARAM_STRUCT.items()
+        if v.rstrip("[]") == s["name"])
+    if users:
+        lines.append(f'  使用參數: {", ".join(users)}')
+    lines.append(api_struct_type_block(name) or "")
+    return "\n".join(lines)
+
+
+def format_api_callback(name: str) -> Optional[str]:
+    """繁中回呼簽章說明（CLI --api-callback 用）。"""
+    c = api_callback(name)
+    if c is None:
+        return None
+    lines = [f'{c["name"]}（{c["header"]}）']
+    if c["vb_signature"]:
+        lines.append(f'  VB 簽章: Public {c["vb_signature"]}')
+        lines.append("  以 AddressOf 取址傳入（須在標準模組）")
+    else:
+        lines.append("  VB 簽章: （COM 介面，非函式指標）")
+    if c["note"]:
+        lines.append(f'  備註: {c["note"]}')
+    users = sorted(k for k, v in _API_PARAM_CALLBACK.items()
+                   if v == c["name"])
+    users += sorted(k for k, v in _API_FIELD_CALLBACK.items()
+                    if v == c["name"])
+    if users:
+        lines.append(f'  使用處: {", ".join(users)}')
+    return "\n".join(lines)
+
+
+def _api_proto_struct_lines(p: Dict[str, Any]) -> List[str]:
+    """format_api_prototype 附加：參數的結構/回呼對應行。"""
+    lines = []
+    for prm in p["params"]:
+        hit = api_param_struct(p["name"], prm["name"])
+        if hit:
+            suffix = " 陣列" if hit["array"] else ""
+            lines.append(f'  結構: {prm["name"]} -> '
+                         f'{hit["struct"]}{suffix}')
+            continue
+        cb = api_param_callback(p["name"], prm["name"])
+        if cb:
+            lines.append(f'  回呼: {prm["name"]} -> {cb}')
+            continue
+        gen = api_param_generic(p["name"], prm["name"])
+        if gen:
+            lines.append(f'  泛型參數: {prm["name"]}（{gen}）')
+            variants = api_param_variants(p["name"], prm["name"])
+            if variants:
+                shown = variants[:8]
+                txt = "; ".join(f'{v["selector"]}->{v["type"]}'
+                                for v in shown)
+                if len(variants) > len(shown):
+                    txt += f'; 等共 {len(variants)} 項'
+                lines.append(f'  變體: {prm["name"]}: {txt}')
+    ret_struct = api_return_struct(p["name"])
+    if ret_struct:
+        lines.append(f'  回傳結構: {ret_struct}（指標）')
+    return lines
+# ── 第二十八輪 C 結束 ──
+
+
 def api_declare_line(name: str) -> Optional[str]:
     """原型 -> VB6 Declare 行（Public）。"""
     p = api_prototype(name)
@@ -23564,6 +26106,7 @@ def format_api_prototype(name: str) -> Optional[str]:
     else:
         lines.append("  參數: （無）")
     lines.append(f'  回傳: {p["return"] or "（無，Sub）"}')
+    lines.extend(_api_proto_struct_lines(p))
     return "\n".join(lines)
 
 
@@ -24225,7 +26768,726 @@ def verify_obfuscation(src_dir: str, out_dir: str) -> Dict[str, Any]:
                                      joined):
                         failures.append(
                             f"事件名未保留: {m.group(3)}")
-    return {"ok": not failures, "checks": checks, "failures": failures}
+    # R26 D：混淆產出語法/結構檢查（替代路徑，非真 VB6 編譯）。
+    # 差分判定：來源本身既有的語法錯誤（如反編譯產出 If/Select
+    # 交錯）不算混淆失敗，只擋混淆新引入的錯誤；來源與產出
+    # 完整錯誤清單分別放在 syntax_source / syntax 揭露。
+    syntax = validate_vb_syntax_dir(str(out))
+    syntax_source = (validate_vb_syntax_dir(str(src))
+                     if src.is_dir() else None)
+    checks += syntax["checks"]
+    _renamed = set((rmap.get("global_rename") or {}).keys()) | \
+        set((rmap.get("global_rename") or {}).values())
+    for _mp in (rmap.get("local_rename") or {}).values():
+        _renamed |= set(_mp.keys()) | set(_mp.values())
+
+    def _syn_key(e: str) -> str:
+        k = re.sub(r"^[^:]+:\d+:\s*", "", e)
+        k = re.sub(r"\bObf(?:[GL]\d{4}|Dec\w*)\b", "OBF", k)
+        for _n in _renamed:
+            k = re.sub(rf"\b{re.escape(_n)}\b", "OBF", k)
+        return k
+
+    _src_keys: Dict[str, int] = {}
+    for _e in (syntax_source or {}).get("errors", []):
+        _src_keys[_syn_key(_e)] = _src_keys.get(_syn_key(_e), 0) + 1
+    for _e in syntax["errors"]:
+        _k = _syn_key(_e)
+        if _src_keys.get(_k, 0) > 0:
+            _src_keys[_k] -= 1
+        else:
+            failures.append(f"語法檢查（混淆新引入）: {_e}")
+    return {"ok": not failures, "checks": checks,
+            "failures": failures, "syntax": syntax,
+            "syntax_source": syntax_source}
+
+# ════════════════════════════════════════════════════════════════════
+# 第二十六輪 D：VB 語法檢查器（混淆產出編譯驗證的替代路徑）
+# 明標：這是靜態語法/結構檢查器，不是 VB6 編譯器；通過只代表
+# 區塊配對、宣告形狀、字串閉合、標籤與混淆改名引用等檢查無誤，
+# 不保證真 VB6 可編譯（型別檢查、控件屬性、參照解析未做）。
+# ════════════════════════════════════════════════════════════════════
+
+def _vb_logical_lines(lines: List[str]) -> List[Tuple[int, str]]:
+    """合併行尾 ' _' 續行，回傳 [(起始行號1-based, 邏輯行)]。"""
+    out: List[Tuple[int, str]] = []
+    buf = ""
+    start = 1
+    for i, ln in enumerate(lines, 1):
+        if not buf:
+            start = i
+        stripped = ln.rstrip()
+        code_part, _comment = _obf_split_code_comment(stripped)
+        if code_part.rstrip().endswith(" _") or \
+                code_part.rstrip() == "_":
+            buf += code_part.rstrip()[:-1] + " "
+            continue
+        buf += ln
+        out.append((start, buf))
+        buf = ""
+    if buf:
+        out.append((start, buf))
+    return out
+
+
+def validate_vb_syntax_text(text: str, filename: str = "") -> Dict[str, Any]:
+    """單檔 VB6 原始碼語法/結構檢查（非真編譯）。
+
+    檢查：字串閉合、括號平衡（字串外）、設計器 Begin/End、
+    Sub/Function/Property/Type/Enum/If/For/Do/While/Select/With
+    區塊配對與巢狀、Else/ElseIf/Case 位置、Exit 目標在對應
+    區塊內、程序/Dim/Const/Declare 宣告形狀與關鍵字誤用、
+    同檔程序重名（Property Get/Let/Set 同名合法）、GoTo 標籤
+    存在。回傳 {ok, errors, warnings, checks, procs, labels}，
+    errors/warnings 為 '檔:行: 訊息' 字串。"""
+    info = _obf_parse_file(text)
+    lines = info["lines"]
+    designer = info["designer"]
+    errors: List[str] = []
+    warnings: List[str] = []
+    checks = 0
+    tag = filename or "<text>"
+
+    def err(ln: int, msg: str) -> None:
+        errors.append(f"{tag}:{ln}: {msg}")
+
+    # 設計器區 Begin/End 平衡（_obf_parse_file 的 depth 邏輯外再驗）
+    depth = 0
+    begin_lines: List[int] = []
+    for i, ln in enumerate(lines, 1):
+        if re.match(r"\s*Begin\s+(?:[\w.]+\s+)?[A-Za-z_]\w*\s*$", ln):
+            depth += 1
+            begin_lines.append(i)
+        elif depth > 0 and re.match(r"\s*End\s*$", ln):
+            depth -= 1
+            begin_lines.pop()
+    checks += 1
+    if depth != 0:
+        err(begin_lines[0] if begin_lines else 1,
+            f"設計器 Begin/End 不平衡（未閉合 {depth} 層）")
+
+    stack: List[Tuple[str, int, str]] = []  # (kind, line, name)
+    procs: Dict[str, List[str]] = {}        # lower -> [kind...]
+    labels: Set[str] = set()
+    goto_refs: List[Tuple[int, str]] = []
+    in_type_enum = False
+
+    def top_kind() -> str:
+        return stack[-1][0] if stack else ""
+
+    def close_block(ln: int, kinds: Tuple[str, ...], what: str) -> None:
+        nonlocal checks
+        checks += 1
+        if not stack or stack[-1][0] not in kinds:
+            err(ln, f"{what} 無對應開頭（目前區塊: "
+                    f"{stack[-1][0] if stack else '無'}）")
+            return
+        stack.pop()
+
+    for ln, logical in _vb_logical_lines(lines):
+        if ln - 1 < len(designer) and designer[ln - 1]:
+            continue
+        code, _comment = _obf_split_code_comment(logical)
+        # 冒號分隔多敘述：逐段檢查（標籤/Case 等），但 If..Then 單行
+        # 形式與字串內冒號需先保護
+        code_nostr = re.sub(r'"(?:[^"]|"")*"', '""', code)
+        # 日期字面值 #12:01:00 AM# 內含冒號，遮罩避免誤切敘述
+        code_nostr = re.sub(r"#[0-9][^#]*#", "##", code_nostr)
+        # 字串閉合檢查
+        checks += 1
+        if code.count('"') % 2 == 1 and \
+                len(_obf_string_literals(code)) >= 0:
+            # 以字面值解析為準：未閉合時最後字面值 end==len 且無尾引號
+            lits = _obf_string_literals(code)
+            if lits and lits[-1][1] >= len(code) and \
+                    not code.rstrip().endswith('"'):
+                err(ln, "字串未閉合")
+        # 括號平衡（字串外）
+        checks += 1
+        if code_nostr.count("(") != code_nostr.count(")"):
+            err(ln, "括號不平衡")
+        stmts = [s.strip() for s in
+                 re.split(r":(?!=)", code_nostr) if s.strip()]
+        for stmt in stmts:
+            low = stmt.lower()
+            # 標籤定義 name:（冒號已被切分，整段為識別字且原行含 name:）
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", stmt) and \
+                    re.search(rf"(?:^|:)\s*{re.escape(stmt)}\s*:",
+                              code_nostr):
+                labels.add(stmt.lower())
+                continue
+            m_goto = re.search(
+                r"\b(?:GoTo|GoSub|Resume)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                stmt, re.I)
+            if m_goto and m_goto.group(1).lower() not in (
+                    "next", "0"):
+                goto_refs.append((ln, m_goto.group(1)))
+            m_onerr = re.search(
+                r"\bOn\s+Error\s+GoTo\s+([A-Za-z_][A-Za-z0-9_]*)",
+                stmt, re.I)
+            if m_onerr and m_onerr.group(1).lower() not in ("0",):
+                goto_refs.append((ln, m_onerr.group(1)))
+            # 條件編譯
+            if re.match(r"#\s*If\b", stmt, re.I):
+                stack.append(("ccif", ln, ""))
+                continue
+            if re.match(r"#\s*End\s+If\b", stmt, re.I):
+                close_block(ln, ("ccif",), "#End If")
+                continue
+            if re.match(r"#\s*(Else|ElseIf)\b", stmt, re.I):
+                checks += 1
+                if top_kind() != "ccif":
+                    err(ln, "#Else/#ElseIf 不在 #If 區塊內")
+                continue
+            if stmt.startswith("#"):
+                continue
+            # End 系列
+            m_end = re.match(
+                r"End\s+(Sub|Function|Property|If|Select|With|Type|"
+                r"Enum)\b", stmt, re.I)
+            if m_end:
+                kind = m_end.group(1).lower()
+                close_block(ln, (kind,), f"End {m_end.group(1)}")
+                if kind in ("type", "enum"):
+                    in_type_enum = any(k in ("type", "enum")
+                                       for k, _l, _n in stack)
+                continue
+            if re.fullmatch(r"End", stmt, re.I):
+                continue  # End 敘述（結束程式）合法
+            if re.match(r"Wend\b", stmt, re.I):
+                close_block(ln, ("while",), "Wend")
+                continue
+            if re.match(r"Loop\b", stmt, re.I):
+                close_block(ln, ("do",), "Loop")
+                continue
+            m_next = re.match(
+                r"Next(?:\s+([A-Za-z_][A-Za-z0-9_]*))?\s*$",
+                stmt, re.I)
+            if m_next:
+                checks += 1
+                if top_kind() != "for":
+                    err(ln, "Next 無對應 For")
+                else:
+                    _k, _l, var = stack.pop()
+                    if m_next.group(1) and var and \
+                            m_next.group(1).lower() != var.lower():
+                        warnings.append(
+                            f"{tag}:{ln}: Next 變數 "
+                            f"{m_next.group(1)} 與 For {var} 不符")
+                continue
+            if re.match(r"(ElseIf\b.*\bThen\s*$|Else\s*$)", stmt,
+                        re.I):
+                checks += 1
+                if top_kind() != "if":
+                    err(ln, "Else/ElseIf 不在 If 區塊內")
+                continue
+            if re.match(r"Case\b", stmt, re.I):
+                checks += 1
+                if top_kind() != "select":
+                    err(ln, "Case 不在 Select Case 區塊內")
+                continue
+            # 程序宣告
+            m_proc = _PROC_RE.match(stmt)
+            if m_proc and not _DECLARE_RE.match(stmt):
+                kind = re.sub(r"\s+", " ",
+                              m_proc.group(2).lower())
+                name = m_proc.group(3)
+                checks += 1
+                if name.lower() in _VB_KEYWORDS:
+                    err(ln, f"程序名為關鍵字: {name}")
+                prev = procs.setdefault(name.lower(), [])
+                # Property Get/Let/Set 同名合法；其餘重名為錯誤
+                if prev and not (kind.startswith("property") and
+                                 all(p.startswith("property")
+                                     for p in prev) and
+                                 kind not in prev):
+                    err(ln, f"程序重名: {name}（已有 {prev}）")
+                prev.append(kind)
+                stack.append((kind.split()[0], ln, name))
+                # 參數形狀
+                for pn in _obf_param_names(stmt):
+                    if pn.lower() in _VB_KEYWORDS:
+                        err(ln, f"參數名為關鍵字: {pn}")
+                continue
+            if _DECLARE_RE.match(stmt):
+                checks += 1
+                if not re.search(r'\bLib\s+"[^"]+"', code, re.I):
+                    err(ln, "Declare 缺 Lib \"...\"")
+                continue
+            if re.match(r"(?:Public\s+|Private\s+)?Type\s+\w+",
+                        stmt, re.I):
+                stack.append(("type", ln, ""))
+                in_type_enum = True
+                continue
+            if re.match(r"(?:Public\s+|Private\s+)?Enum\s+\w+",
+                        stmt, re.I):
+                stack.append(("enum", ln, ""))
+                in_type_enum = True
+                continue
+            if in_type_enum:
+                continue
+            # If：Then 後無敘述 = 區塊 If；Then 後有敘述 = 單行 If
+            m_if = re.match(r"If\b.*\bThen\s*(.*)$", stmt, re.I)
+            if m_if:
+                if not m_if.group(1).strip():
+                    stack.append(("if", ln, ""))
+                continue
+            if re.match(r"Select\s+Case\b", stmt, re.I):
+                stack.append(("select", ln, ""))
+                continue
+            m_for = re.match(
+                r"For\s+(?:Each\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+                stmt, re.I)
+            if m_for:
+                stack.append(("for", ln, m_for.group(1)))
+                continue
+            if re.match(r"Do\b", stmt, re.I):
+                stack.append(("do", ln, ""))
+                continue
+            if re.match(r"While\b", stmt, re.I):
+                stack.append(("while", ln, ""))
+                continue
+            if re.match(r"With\b", stmt, re.I):
+                stack.append(("with", ln, ""))
+                continue
+            m_exit = re.match(
+                r"Exit\s+(Sub|Function|Property|For|Do)\b",
+                stmt, re.I)
+            if m_exit:
+                checks += 1
+                want = m_exit.group(1).lower()
+                if want not in [k for k, _l, _n in stack]:
+                    err(ln, f"Exit {m_exit.group(1)} 不在對應區塊內")
+                continue
+            m_dim = _DIM_RE.match(stmt)
+            if m_dim and (not stack or top_kind() in
+                                       ("sub", "function",
+                                        "property")):
+                checks += 1
+                for nm in _obf_declared_names(m_dim.group(1)):
+                    if nm.lower() in _VB_KEYWORDS:
+                        err(ln, f"宣告名為關鍵字: {nm}")
+                continue
+    checks += 1
+    for kind, ln, name in stack:
+        err(ln, f"區塊未閉合: {kind} {name}".rstrip())
+    for ln, lbl in goto_refs:
+        checks += 1
+        if lbl.lower() not in labels:
+            err(ln, f"GoTo/GoSub 標籤不存在: {lbl}")
+    return {"ok": not errors, "errors": errors,
+            "warnings": warnings, "checks": checks,
+            "procs": {k: v for k, v in procs.items()},
+            "labels": sorted(labels)}
+
+
+def validate_vb_syntax_dir(src_dir: str) -> Dict[str, Any]:
+    """資料夾版語法檢查（.bas/.frm/.cls/.ctl 遞迴）＋跨檔混淆
+    改名引用檢查：ObfG####/ObfDec* 引用須有定義（程序或宣告）。
+    明標非真 VB6 編譯（見檔頭）。"""
+    src = Path(src_dir)
+    if not src.is_dir():
+        raise ValueError(f"來源資料夾不存在: {src_dir}")
+    code_exts = {".bas", ".frm", ".cls", ".ctl"}
+    files = sorted(p for p in src.rglob("*")
+                   if p.is_file() and p.suffix.lower() in code_exts)
+    errors: List[str] = []
+    warnings: List[str] = []
+    checks = 0
+    defined: Set[str] = set()
+    per_file: Dict[str, Dict[str, Any]] = {}
+    texts: Dict[str, str] = {}
+    for p in files:
+        rel = str(p.relative_to(src))
+        text = _obf_read_text(p)
+        texts[rel] = text
+        r = validate_vb_syntax_text(text, rel)
+        per_file[rel] = r
+        errors += r["errors"]
+        warnings += r["warnings"]
+        checks += r["checks"]
+        defined |= {k.lower() for k in r["procs"]}
+        # 模組層宣告名亦算定義
+        info = _obf_parse_file(text)
+        for i, ln in enumerate(info["lines"]):
+            if info["designer"][i]:
+                continue
+            code, _c = _obf_split_code_comment(ln)
+            dm = _DIM_RE.match(code)
+            if dm:
+                defined |= {n.lower() for n in
+                            _obf_declared_names(dm.group(1))}
+    # 跨檔：混淆全域改名/解碼函式引用須有定義
+    for rel, text in texts.items():
+        info = _obf_parse_file(text)
+        for i, ln in enumerate(info["lines"]):
+            if info["designer"][i]:
+                continue
+            code, _c = _obf_split_code_comment(ln)
+            code = re.sub(r'"(?:[^"]|"")*"', '""', code)
+            for m in re.finditer(r"\b(ObfG\d{4}|ObfDec\w*)\b", code):
+                checks += 1
+                if m.group(1).lower() not in defined:
+                    errors.append(
+                        f"{rel}:{i + 1}: 混淆改名引用無定義: "
+                        f"{m.group(1)}")
+    return {"ok": not errors, "files": len(files),
+            "checks": checks, "errors": errors,
+            "warnings": warnings,
+            "note": "VB 語法/結構檢查（替代路徑），非真 VB6 編譯；"
+                    "型別/參照/控件屬性未驗證"}
+
+# ════════════════════════════════════════════════════════════════════
+# 第二十七輪 C：混淆產出真編譯驗證路徑（編譯前檢查清單＋
+# Windows 一鍵診斷產生器）
+# 背景：第26輪只有 VB 語法/結構檢查器（非真編譯）。本輪先檢查
+# 本機環境能否真編譯（Wine + 使用者自己的 VB6.EXE）；本開發環境
+# 無 Wine、非 Windows，不執行原版 VB6.EXE（專有檔案，只供本地，
+# 絕不打包公開），故真編譯改走：編譯前檢查清單（本機可跑）＋
+# 一鍵診斷腳本（使用者在 Windows 真機雙擊，跑 VB6.EXE /make
+# 編譯自己產生的原始碼、產出報告貼回）。明標：清單通過不等於
+# 真編譯通過；診斷腳本只編譯、不執行編譯出的 exe。
+# ════════════════════════════════════════════════════════════════════
+
+def vb6_compile_env_check() -> Dict[str, Any]:
+    """檢查本機真編譯環境（只 stat/which，絕不執行 VB6.EXE 或
+    任何樣本）。回傳平台、Wine 是否存在、VB6.EXE 候選路徑
+    （環境變數 VB6_EXE 與 Windows 常見安裝路徑）是否存在、
+    can_true_compile_here 與原因。"""
+    import platform
+    import shutil
+    is_windows = sys.platform.startswith("win")
+    wine = shutil.which("wine") or shutil.which("wine64")
+    candidates: List[str] = []
+    env_exe = os.environ.get("VB6_EXE")
+    if env_exe:
+        candidates.append(env_exe)
+    if is_windows:
+        for base in (os.environ.get("ProgramFiles", ""),
+                     os.environ.get("ProgramFiles(x86)", ""),
+                     r"C:\Program Files", r"C:\Program Files (x86)"):
+            if base:
+                candidates.append(os.path.join(
+                    base, "Microsoft Visual Studio", "VB98",
+                    "VB6.EXE"))
+    found = [c for c in candidates if Path(c).is_file()]
+    reasons: List[str] = []
+    if not is_windows and not wine:
+        reasons.append("非 Windows 且無 Wine，無法在此執行 "
+                       "VB6.EXE 編譯器")
+    if not found:
+        reasons.append("找不到使用者自己的 VB6.EXE（可設環境變數 "
+                       "VB6_EXE 指向其路徑；原版 VB6.EXE 為專有"
+                       "檔案，本工具不打包、不散布）")
+    can = bool(found and (is_windows or wine))
+    return {
+        "platform": platform.platform(),
+        "is_windows": is_windows,
+        "wine": wine,
+        "vb6_exe_candidates": candidates,
+        "vb6_exe_found": found,
+        "can_true_compile_here": can,
+        "reasons": reasons,
+        "note": "僅環境檢查，未執行 VB6.EXE 或任何樣本；"
+                "can_true_compile_here 為 False 時真編譯須走 "
+                "Windows 一鍵診斷腳本（--write-vb6-compile-"
+                "diagnostic）",
+    }
+
+
+def vb6_precompile_checklist(src_dir: str) -> Dict[str, Any]:
+    """混淆/反編譯產出的編譯前檢查清單（非真編譯）。
+
+    逐項檢查：原始碼檔存在、.vbp 專案檔與其引用檔存在、
+    Reference/Object 外部參照清單（編譯機須已註冊）、VB 語法
+    檢查、Attribute VB_Name、.frm/.ctl 引用的 .frx/.ctx 二進位
+    資源存在、啟動點（Startup/Sub Main）、Declare 的 DLL 清單、
+    obfuscation_map.json 敏感檔提醒、本機真編譯環境。
+    回傳 {ok, items[{name,status,detail}], counts, syntax, env,
+    true_compile: False, note}；status 為 pass/warn/fail，
+    ok = 無 fail。"""
+    src = Path(src_dir)
+    if not src.is_dir():
+        raise ValueError(f"來源資料夾不存在: {src_dir}")
+    items: List[Dict[str, str]] = []
+
+    def item(name: str, status: str, detail: str) -> None:
+        items.append({"name": name, "status": status,
+                      "detail": detail})
+
+    def _exists_ci(path: Path) -> bool:
+        # Windows 檔名不分大小寫（REALCALC.FRX vs Realcalc.frx），
+        # Linux 上須大小寫不敏感比對，否則誤判缺檔
+        if path.exists():
+            return True
+        parent = path.parent
+        if not parent.is_dir():
+            return False
+        want = path.name.lower()
+        return any(c.name.lower() == want
+                   for c in parent.iterdir())
+
+    code_exts = {".bas", ".frm", ".cls", ".ctl"}
+    code_files = sorted(p for p in src.rglob("*")
+                         if p.is_file()
+                         and p.suffix.lower() in code_exts)
+    if code_files:
+        item("原始碼檔", "pass",
+             f"{len(code_files)} 檔（"
+             + "、".join(sorted({p.suffix.lower()
+                                 for p in code_files})) + "）")
+    else:
+        item("原始碼檔", "fail", "找不到 .bas/.frm/.cls/.ctl")
+
+    # .vbp 專案檔與引用
+    vbps = sorted(src.rglob("*.vbp"))
+    startup = ""
+    if not vbps:
+        item("專案檔 .vbp", "warn",
+             "無 .vbp：VB6.EXE /make 需要專案檔，編譯前須在 "
+             "VB6 IDE 建立或補上（診斷腳本會回報此項）")
+    else:
+        item("專案檔 .vbp", "pass",
+             "、".join(str(v.relative_to(src)) for v in vbps))
+        for vbp in vbps:
+            text = _obf_read_text(vbp)
+            missing: List[str] = []
+            refs: List[str] = []
+            for ln in text.splitlines():
+                m = re.match(r"\s*(Form|Module|Class|UserControl|"
+                             r"PropertyPage|Designer)\s*=\s*"
+                             r"(?:[^;]*;\s*)?\"?([^\"\r\n]+)\"?\s*$",
+                             ln, re.I)
+                if m:
+                    rel = m.group(2).strip().replace("\\", "/")
+                    if not _exists_ci(vbp.parent / rel):
+                        missing.append(rel)
+                    continue
+                m = re.match(r"\s*(Reference|Object)\s*=\s*(.+)$",
+                             ln, re.I)
+                if m:
+                    refs.append(m.group(2).strip())
+                    continue
+                m = re.match(r"\s*Startup\s*=\s*\"?([^\"\r\n]+)\"?",
+                             ln, re.I)
+                if m:
+                    startup = m.group(1).strip()
+            if missing:
+                item(f"{vbp.name} 引用檔", "fail",
+                     "缺檔: " + "、".join(missing))
+            else:
+                item(f"{vbp.name} 引用檔", "pass",
+                     "專案引用的原始碼檔皆存在")
+            if refs:
+                item(f"{vbp.name} 外部參照", "warn",
+                     f"{len(refs)} 項 Reference/Object，編譯機須"
+                     "已註冊對應 OCX/DLL，否則 /make 會失敗: "
+                     + "；".join(refs[:5])
+                     + ("…" if len(refs) > 5 else ""))
+
+    # 語法檢查（第26輪檢查器，非真編譯）
+    syntax = None
+    if code_files:
+        syntax = validate_vb_syntax_dir(str(src))
+        item("VB 語法/結構檢查", "pass" if syntax["ok"] else "fail",
+             f"檔案 {syntax['files']}、檢查 {syntax['checks']} 項、"
+             f"錯誤 {len(syntax['errors'])}、警告 "
+             f"{len(syntax['warnings'])}（非真編譯）"
+             + ("" if syntax["ok"] else
+                "；首項: " + syntax["errors"][0]))
+
+    # Attribute VB_Name 與 .frx/.ctx 資源、Declare DLL、Sub Main
+    no_name: List[str] = []
+    missing_res: List[str] = []
+    declare_dlls: Set[str] = set()
+    has_main = False
+    for p in code_files:
+        text = _obf_read_text(p)
+        if not re.search(r'Attribute\s+VB_Name\s*=\s*"', text):
+            no_name.append(str(p.relative_to(src)))
+        for m in re.finditer(r'=\s*"([^"]+\.(?:frx|ctx))"\s*:',
+                             text, re.I):
+            rel = m.group(1).replace("\\", "/")
+            if not _exists_ci(p.parent / rel) and \
+                    not _exists_ci(src / rel):
+                _tag = f"{p.relative_to(src)} -> {rel}"
+                if _tag not in missing_res:
+                    missing_res.append(_tag)
+        for m in re.finditer(r'\bDeclare\s+(?:Function|Sub)\s+\w+'
+                             r'\s+Lib\s+"([^"]+)"', text, re.I):
+            declare_dlls.add(m.group(1))
+        if re.search(r"\bSub\s+Main\s*\(", text, re.I):
+            has_main = True
+    if no_name:
+        item("Attribute VB_Name", "warn",
+             f"{len(no_name)} 檔缺 VB_Name（VB6 IDE 會補、/make "
+             "可能報錯）: " + "、".join(no_name[:5])
+             + ("…" if len(no_name) > 5 else ""))
+    elif code_files:
+        item("Attribute VB_Name", "pass", "每檔皆有 VB_Name")
+    if missing_res:
+        item("設計器二進位資源 .frx/.ctx", "fail",
+             "缺檔: " + "、".join(missing_res[:5]))
+    else:
+        item("設計器二進位資源 .frx/.ctx", "pass",
+             "引用資源皆存在（或無引用）")
+    if startup or has_main:
+        item("啟動點", "pass",
+             f"Startup={startup}" if startup else "有 Sub Main")
+    else:
+        item("啟動點", "warn",
+             "未見 .vbp Startup 或 Sub Main（表單啟動專案可忽略）")
+    if declare_dlls:
+        item("Declare DLL", "pass",
+             "、".join(sorted(declare_dlls)))
+    if (src / "obfuscation_map.json").exists():
+        item("混淆對照表", "warn",
+             "obfuscation_map.json 含原名與原字串，編譯不需要，"
+             "勿隨產出散布")
+
+    env = vb6_compile_env_check()
+    item("本機真編譯環境",
+         "pass" if env["can_true_compile_here"] else "warn",
+         "可真編譯" if env["can_true_compile_here"] else
+         "不可在此真編譯: " + "；".join(env["reasons"])
+         + "。請用 --write-vb6-compile-diagnostic 產生一鍵腳本"
+           "在 Windows 真機驗證")
+    counts = {"pass": 0, "warn": 0, "fail": 0}
+    for it in items:
+        counts[it["status"]] += 1
+    return {
+        "ok": counts["fail"] == 0,
+        "items": items, "counts": counts,
+        "syntax": syntax, "env": env,
+        "true_compile": False,
+        "note": "編譯前檢查清單（非真 VB6 編譯）；全 pass 仍不"
+                "保證 VB6.EXE /make 成功，型別/參照/控件屬性"
+                "須真編譯才驗證",
+    }
+
+
+_VB6_DIAG_BAT = r"""@echo off
+rem ============================================================
+rem VB6 true-compile diagnostic (generated by vb6_tool.py R27 C)
+rem Double-click on Windows with VB6 installed. It compiles YOUR
+rem generated VB source with VB6.EXE /make and writes a report
+rem to paste back. It does NOT run the compiled exe.
+rem Usage: VB6_compile_check.bat [path\to\project.vbp]
+rem        Set VB6_EXE env var if VB6.EXE is in a custom folder.
+rem ============================================================
+setlocal
+cd /d "%~dp0"
+set "REPORT=%~dp0VB6_compile_report.txt"
+set "MAKELOG=%~dp0VB6_make_log.txt"
+> "%REPORT%" echo VB6 compile diagnostic report
+>>"%REPORT%" echo Date: %DATE% %TIME%
+ver >> "%REPORT%" 2>&1
+
+rem --- find VB6.EXE (user's own copy; not bundled) ---
+set "VB6="
+if defined VB6_EXE if exist "%VB6_EXE%" set "VB6=%VB6_EXE%"
+if not defined VB6 if exist "%ProgramFiles%\Microsoft Visual Studio\VB98\VB6.EXE" set "VB6=%ProgramFiles%\Microsoft Visual Studio\VB98\VB6.EXE"
+if not defined VB6 if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\VB98\VB6.EXE" set "VB6=%ProgramFiles(x86)%\Microsoft Visual Studio\VB98\VB6.EXE"
+if not defined VB6 if exist "C:\Program Files\Microsoft Visual Studio\VB98\VB6.EXE" set "VB6=C:\Program Files\Microsoft Visual Studio\VB98\VB6.EXE"
+if not defined VB6 if exist "C:\Program Files (x86)\Microsoft Visual Studio\VB98\VB6.EXE" set "VB6=C:\Program Files (x86)\Microsoft Visual Studio\VB98\VB6.EXE"
+if not defined VB6 (
+  >>"%REPORT%" echo VB6.EXE: NOT FOUND
+  >>"%REPORT%" echo Install VB6 or set VB6_EXE to its full path, then run again.
+  echo VB6.EXE not found. See VB6_compile_report.txt
+  goto :done
+)
+>>"%REPORT%" echo VB6.EXE: %VB6%
+
+rem --- find project .vbp ---
+set "VBP=%~1"
+if not defined VBP for %%F in ("%~dp0*.vbp") do if not defined VBP set "VBP=%%~fF"
+if not defined VBP (
+  >>"%REPORT%" echo Project .vbp: NOT FOUND in script folder
+  >>"%REPORT%" echo Put this .bat next to the .vbp, or pass its path as argument.
+  echo No .vbp found. See VB6_compile_report.txt
+  goto :done
+)
+>>"%REPORT%" echo Project: %VBP%
+for %%F in ("%VBP%") do set "VBP_NAME=%%~nF"
+for %%F in ("%VBP%") do set "VBP_DIR=%%~dpF"
+
+rem --- compile only (never run the output exe) ---
+if exist "%MAKELOG%" del "%MAKELOG%"
+"%VB6%" /make "%VBP%" /out "%MAKELOG%"
+set "RC=%ERRORLEVEL%"
+>>"%REPORT%" echo VB6 /make exit code: %RC%
+>>"%REPORT%" echo --- VB6 make log ---
+if exist "%MAKELOG%" type "%MAKELOG%" >> "%REPORT%"
+if not exist "%MAKELOG%" >>"%REPORT%" echo (no make log produced)
+>>"%REPORT%" echo --- end make log ---
+if exist "%VBP_DIR%%VBP_NAME%.exe" (
+  >>"%REPORT%" echo Output exe EXISTS (not executed):
+  dir "%VBP_DIR%%VBP_NAME%.exe" >> "%REPORT%" 2>&1
+) else (
+  >>"%REPORT%" echo Output exe: NOT produced
+)
+echo Done. Report: %REPORT%
+:done
+echo Paste VB6_compile_report.txt back for analysis.
+pause
+endlocal
+"""
+
+_VB6_DIAG_README = """VB6 真編譯一鍵診斷（第二十七輪 C）
+====================================
+
+為什麼需要這支腳本
+------------------
+開發環境（Linux、無 Wine）無法執行 VB6.EXE，真編譯驗證只能在
+裝有 VB6 的 Windows 真機做。本工具不打包、不散布原版 VB6.EXE
+（微軟專有檔案），請用你自己的 VB6 安裝。
+
+怎麼跑
+------
+1. 把 VB6_compile_check.bat 放到混淆/反編譯產出資料夾裡
+   （與 .vbp 同一層；沒有 .vbp 時先在 VB6 IDE 開啟原始碼
+   建立專案並存檔）。
+2. 雙擊 VB6_compile_check.bat。
+   VB6.EXE 若不在常見路徑，先設環境變數 VB6_EXE 指向它，
+   或在命令列執行：VB6_compile_check.bat "路徑\\專案.vbp"
+3. 腳本會以 VB6.EXE /make 編譯專案，產生
+   VB6_compile_report.txt（VB6 路徑、/make 結束碼、編譯
+   log、產出 exe 是否存在與大小）。
+4. 把 VB6_compile_report.txt 全文貼回給 Muse 分析。
+
+安全邊界
+--------
+- 只編譯你自己產生的原始碼，不執行編譯出的 exe，
+  也不執行任何樣本程式。
+- 編譯前可先跑編譯前檢查清單（非真編譯）：
+  python vb6_tool.py --vb-precompile-check <原始碼資料夾>
+- 清單/語法檢查通過不等於真編譯通過；以本報告的
+  /make 結束碼與 log 為準。
+"""
+
+
+def write_vb6_compile_diagnostic(out_dir: str) -> Dict[str, Any]:
+    """產生 Windows 一鍵真編譯診斷腳本（.bat + 繁中說明）到
+    out_dir。腳本在使用者 Windows 真機以其自己的 VB6.EXE
+    /make 編譯產出原始碼並產出報告貼回；只編譯、不執行產出
+    exe。本函式只寫文字檔，不執行任何東西。"""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    bat = out / "VB6_compile_check.bat"
+    readme = out / "README_真編譯診斷.txt"
+    # .bat 用 ASCII + CRLF，避免 cp950 主控台亂碼；說明用
+    # utf-8-sig 讓記事本正確顯示繁中
+    bat.write_bytes(_VB6_DIAG_BAT.replace("\n", "\r\n")
+                    .encode("ascii"))
+    readme.write_text(_VB6_DIAG_README, encoding="utf-8-sig")
+    return {
+        "files": [str(bat), str(readme)],
+        "bat": str(bat), "readme": str(readme),
+        "true_compile": False,
+        "note": "一鍵診斷腳本已產生，尚未真編譯；須在裝有 VB6 "
+                "的 Windows 真機雙擊執行後貼回 "
+                "VB6_compile_report.txt",
+    }
 
 # 常見 GDI ROP 常數（出現在二進位立即數時還原）
 _KNOWN_ROP_CONSTANTS: Dict[int, str] = {
@@ -25039,6 +28301,51 @@ def decompile_to_source(a: VBAnalysis, out_dir: str) -> List[str]:
             delattr(decompile_to_source, "_decl_host")
         except Exception:
             pass
+
+    if getattr(a, "vb_runtime", "") == "VB4":
+        # 第三十輪 C：VB4 專用匯出——.frm 設計區塊+事件簽名
+        # 骨架、.vbp；程序體未還原（B 線）、.bas 模組物件
+        # 未識別不假造，README 明標能到哪。
+        written_vb4: List[str] = []
+        vbp_path = out / (safe_name(a.project_name or "Project1") + ".vbp")
+        write_vb_source(vbp_path, generate_vbp_source(a), src_enc)
+        written_vb4.append(str(vbp_path))
+        for form in a.forms:
+            bodies = {}
+            for e in (form.extra or {}).get("vb4_events") or []:
+                if e.get("name"):
+                    bodies[e["name"]] = [
+                        f"' VB4 event stub VA 0x{e['stub_va']:08X};"
+                        " body not recovered (P-Code opcode: B line)"]
+            path = out / f"{safe_name(form.name)}.frm"
+            write_vb_source(path, generate_frm_source(form, bodies),
+                            src_enc)
+            written_vb4.append(str(path))
+        report_path = out / "decompile_report.txt"
+        report_path.write_text(format_report(a), encoding="utf-8")
+        written_vb4.append(str(report_path))
+        readme = out / "README_還原說明.txt"
+        readme.write_text(
+            "VB4 32 位元（VB40032.DLL）還原說明\n"
+            "================================================\n\n"
+            "已還原:\n"
+            "  · .vbp 專案檔（表單清單/Startup；OCX Object= "
+            "未還原）\n"
+            "  · .frm 設計區塊（控件類別/名稱/Caption/幾何/"
+            "父層/選單）\n"
+            "  · 事件簽名骨架（Control_Event 名稱與 stub VA，"
+            "見各 .frm 註解）\n\n"
+            "未還原（明標，不假造）:\n"
+            "  · 程序體 P-Code（opcode 還原屬 B 線）\n"
+            "  · .bas 模組（模組物件未識別，未產出）\n"
+            "  · OCX 控件 ProgID/屬性、表單 Icon/Picture blob\n"
+            "  · 未被事件槽位引用的程序（一般程序或走其他"
+            "派發路徑）\n\n"
+            "VB4 16 位元（VB40016.DLL）未支援，排後續。\n"
+            f"表單數: {len(a.forms)}  物件數: {len(a.objects)}\n",
+            encoding="utf-8")
+        written_vb4.append(str(readme))
+        return written_vb4
 
     form_names = [f.name for f in a.forms] if a.forms else []
     if not a.forms and a.pe:
@@ -26987,12 +30294,910 @@ def build_vb5_ops(vb6_ops: Dict[int, Tuple[int, str]]
             if op not in VB6_ONLY_OPCODES}
 
 
+
+# ── 第三十輪 B：VB4 32 位元 P-Code（VB40032.DLL 靜態校正證實）──
+# 分派表 1,034 項（index 0x000-0x409），有效 860、invalid 174
+# （invalid handler 為 SEH 安裝函式，編譯器不發射）；opcode 為
+# WORD，串流存 index*2（dispatch jmp [table+eax*2]），運算元
+# 緊隨其後。運算元長度由 handler CFG 走訪推導（799 支單值）+
+# 特殊/變長逐支判讀（60 支），1 支（0x1B2）未解不入表；
+# 四支真樣本 140 程序走訪全數恰達 descriptor 邊界驗證。
+# 名稱：326 支以 handler 行為與 msvbvm50 同語意 opcode 對照命名
+# （推定，型別寬度變體可能同名），其餘 VB4_XXXX 明標未命名。
+# size = 總長（含 2-byte opcode）；-1 = 變長（公式見
+# _vb4_insn_len）。VB4 16 位元（VB40016/NE）排後續、未支援。
+VB4_TABLE_ENTRIES = 1034
+VB4_VALID_OPCODES = 860
+VB4_INVALID_OPCODES = 174
+VB4_UNRESOLVED_OPCODES = (0x1B2,)
+_PCODE_OPS_VB4: Dict[int, Tuple[int, str]] = {}
+_PCODE_TABLE_VB4_RAW = """
+1,2,ImpUI1
+2,2,ImpI4
+3,2,ImpI4
+7,4,VB4_0007
+9,2,EqvUI1
+A,2,EqvI4
+B,2,EqvI4
+F,4,VB4_000F
+11,2,VB4_0011
+12,2,VB4_0012
+13,2,VB4_0013
+17,4,VB4_0017
+19,2,VB4_0019
+1A,2,VB4_001A
+1B,2,VB4_001B
+1F,4,VB4_001F
+21,2,VB4_0021
+22,2,VB4_0022
+23,2,VB4_0023
+27,4,VB4_0027
+29,2,EqI2
+2A,2,EqI2
+2B,2,EqI4
+2C,2,VB4_002C
+2D,2,VB4_002D
+2E,2,VB4_002E
+2F,4,VB4_002F
+30,2,EqStr
+31,4,VB4_0031
+32,2,VB4_0032
+33,2,VB4_0033
+34,2,VB4_0034
+35,2,VB4_0035
+36,2,NeI4
+37,2,VB4_0037
+38,2,VB4_0038
+39,2,VB4_0039
+3A,4,VB4_003A
+3B,2,VB4_003B
+3C,4,VB4_003C
+3D,2,VB4_003D
+3E,2,VB4_003E
+3F,2,LeUI1
+40,2,LeI2
+41,2,VB4_0041
+42,2,VB4_0042
+43,2,VB4_0043
+44,2,VB4_0044
+45,4,VB4_0045
+46,2,VB4_0046
+47,4,VB4_0047
+48,2,VB4_0048
+49,2,VB4_0049
+4A,2,GeUI1
+4B,2,GeI2
+4C,2,VB4_004C
+4D,2,VB4_004D
+4E,2,VB4_004E
+4F,2,VB4_004F
+50,4,VB4_0050
+51,2,VB4_0051
+52,4,VB4_0052
+53,2,VB4_0053
+54,2,VB4_0054
+55,2,LtUI1
+56,2,LeI2
+57,2,VB4_0057
+58,2,VB4_0058
+59,2,VB4_0059
+5A,2,VB4_005A
+5B,4,VB4_005B
+5C,2,VB4_005C
+5D,4,VB4_005D
+5E,2,VB4_005E
+5F,2,VB4_005F
+60,2,GtUI1
+61,2,VB4_0061
+62,2,GtI4
+63,2,GtR4
+64,2,GtR4
+65,2,VB4_0065
+66,4,VB4_0066
+67,2,VB4_0067
+68,4,VB4_0068
+69,2,VB4_0069
+6A,2,VB4_006A
+71,4,VB4_0071
+72,2,VB4_0072
+73,4,LikeTextVar
+74,2,VB4_0074
+76,2,BetweenUI1
+77,2,BetweenI2
+78,2,BetweenI4
+79,2,BetweenR4
+7A,2,BetweenR4
+7B,2,BetweenCy
+7C,2,VB4_007C
+7D,2,VB4_007D
+7E,2,BetweenTextVar
+7F,2,BetweenTextStr
+80,2,VB4_0080
+81,2,AddI2
+82,2,VB4_0082
+83,2,VB4_0083
+84,2,AddR8
+85,2,AddCy
+86,4,VB4_0086
+88,2,VB4_0088
+89,2,SubI2
+8A,2,VB4_008A
+8B,2,VB4_008B
+8C,2,VB4_008C
+8D,2,SubCy
+8E,4,VB4_008E
+90,2,VB4_0090
+91,2,ModI2
+92,2,ModI4
+96,4,VB4_0096
+98,2,IDvUI1
+99,2,IDvI2
+9A,2,IDvI4
+9E,4,VB4_009E
+A0,2,MulUI1
+A1,2,MulI2
+A2,2,MulI4
+A3,2,VB4_00A3
+A4,2,VB4_00A4
+A5,2,VB4_00A5
+A6,4,VB4_00A6
+AB,2,VB4_00AB
+AC,2,VB4_00AC
+AE,4,VB4_00AE
+B0,2,VB4_00B0
+B1,2,VB4_00B1
+B2,2,VB4_00B2
+B6,4,VB4_00B6
+B9,2,VB4_00B9
+BA,2,VB4_00BA
+BB,2,VB4_00BB
+BC,2,VB4_00BC
+BD,2,UMiCy
+BE,4,VB4_00BE
+C0,4,VB4_00C0
+C1,2,PwrR8R8
+C2,2,PwrR8I2
+C3,2,VB4_00C3
+C4,2,VB4_00C4
+C6,2,FnAbsI2
+C7,2,FnAbsI4
+C8,2,VB4_00C8
+C9,2,VB4_00C9
+CA,2,VB4_00CA
+CB,4,VB4_00CB
+D0,2,VB4_00D0
+D1,2,VB4_00D1
+D2,2,VB4_00D2
+D3,4,VB4_00D3
+D8,2,VB4_00D8
+D9,2,VB4_00D9
+DA,2,VB4_00DA
+DB,4,VB4_00DB
+DD,4,VB4_00DD
+DE,2,VB4_00DE
+DF,4,VB4_00DF
+E0,2,FnLenBStr
+E1,4,VB4_00E1
+E2,2,VB4_00E2
+E3,4,VB4_00E3
+E4,2,FnSgnUI1
+E5,2,FnSgnUI1
+E6,2,FnSgnI4
+E7,2,VB4_00E7
+E8,2,VB4_00E8
+E9,2,FnSgnCy
+EC,2,VB4_00EC
+ED,2,VB4_00ED
+EE,2,VB4_00EE
+EF,2,VB4_00EF
+F0,2,VB4_00F0
+F1,2,CStrR4
+F2,2,VB4_00F2
+F3,2,VB4_00F3
+F4,2,VB4_00F4
+F6,2,CCyI2
+F7,2,CCyI2
+F8,2,CCyI4
+F9,2,CCyR4
+FA,2,CCyR4
+FC,2,VB4_00FC
+FD,2,VB4_00FD
+FF,2,CUI1I2
+100,2,VB4_0100
+101,2,CUI1R4
+102,2,CUI1R4
+103,2,CUI1Cy
+104,2,VB4_0104
+105,2,CUI1Str
+106,2,VB4_0106
+108,2,CI2I4
+109,2,VB4_0109
+10A,2,VB4_010A
+10B,2,VB4_010B
+10C,2,VB4_010C
+10D,2,VB4_010D
+10E,2,VB4_010E
+10F,2,CI4I2
+111,2,VB4_0111
+112,2,VB4_0112
+113,2,VB4_0113
+114,2,VB4_0114
+115,2,VB4_0115
+116,2,VB4_0116
+117,2,VB4_0117
+118,2,VB4_0118
+119,2,VB4_0119
+11A,2,VB4_011A
+11B,2,VB4_011B
+11C,2,VB4_011C
+11D,2,VB4_011D
+11E,2,VB4_011E
+11F,2,VB4_011F
+120,2,VB4_0120
+121,2,VB4_0121
+122,2,VB4_0122
+123,2,VB4_0123
+124,2,VB4_0124
+125,2,VB4_0125
+126,2,CAdVar
+127,2,CRefVarAry
+12A,2,VB4_012A
+12B,2,VB4_012B
+12C,2,VB4_012C
+12D,2,VB4_012D
+12E,2,VB4_012E
+12F,2,VB4_012F
+130,2,VB4_0130
+131,2,VB4_0131
+132,2,VB4_0132
+133,2,VB4_0133
+134,2,VB4_0134
+135,2,VB4_0135
+136,2,VB4_0136
+137,2,VB4_0137
+138,2,VB4_0138
+139,2,VB4_0139
+13A,2,VB4_013A
+13C,2,VB4_013C
+13E,2,VB4_013E
+13F,2,VB4_013F
+140,2,VB4_0140
+141,2,VB4_0141
+142,2,VB4_0142
+143,2,CBoolI4
+144,2,VB4_0144
+145,2,VB4_0145
+146,2,VB4_0146
+147,2,VB4_0147
+148,2,VB4_0148
+149,2,LitSmallI2_0
+14A,2,LitSmallI2_1
+14B,2,LitSmallI2_2
+14C,2,LitSmallI2_3
+14D,2,LitSmallI2_4
+14E,2,LitSmallI2_5
+14F,2,LitSmallI2_6
+150,2,LitSmallI2_7
+151,2,LitSmallI2_8
+152,2,LitSmallI2_9
+153,2,LitSmallI2_10
+154,2,VB4_0154
+155,4,LitVar_NULL
+156,4,VB4_0156
+157,4,VB4_0157
+158,4,LitVar_Empty
+159,4,LitVar_Missing
+15A,8,VCallHresult
+15B,8,VB4_015B
+15E,2,ExitProc
+160,6,VB4_0160
+162,2,CUnkVar
+163,4,CVarUnk
+164,2,LdPrUnkVar
+165,10,FLdLateIdUnkVar
+166,2,VB4_0166
+167,2,VB4_0167
+168,2,VB4_0168
+169,2,VB4_0169
+16A,4,VB4_016A
+16B,4,VB4_016B
+16C,4,VB4_016C
+16D,4,VB4_016D
+16E,2,VB4_016E
+16F,2,VB4_016F
+170,2,VB4_0170
+171,2,InputItemI2
+172,2,InputItemI4
+173,2,VB4_0173
+174,2,InputItemR8
+175,2,InputItemCy
+176,2,InputItemVar
+177,2,VB4_0177
+178,2,VB4_0178
+179,2,VB4_0179
+17A,2,PopFPR4
+17B,2,PopFPR8
+17C,2,VB4_017C
+17D,2,PopAdLdVar
+17E,2,VB4_017E
+17F,2,VB4_017F
+180,2,Ary1LdUI1
+181,2,Ary1LdI2
+182,2,VB4_0182
+183,2,VB4_0183
+184,2,VB4_0184
+185,2,VB4_0185
+186,2,Ary1LdRfVar
+187,2,VB4_0187
+188,2,VB4_0188
+189,2,VB4_0189
+18A,2,VB4_018A
+18B,2,Ary1LdRf
+18C,2,Ary1LdRf
+18D,2,VB4_018D
+190,2,Ary1StUI1
+191,2,VB4_0191
+192,2,VB4_0192
+193,2,VB4_0193
+194,2,VB4_0194
+195,2,VB4_0195
+196,2,VB4_0196
+197,2,Ary1StStr
+198,2,VB4_0198
+199,2,Ary1StFPR4
+19A,2,Ary1StFPR8
+19B,2,VB4_019B
+19C,2,VB4_019C
+19D,2,VB4_019D
+19E,2,Ary1StVarUnkFunc
+19F,2,Ary1StAdFunc
+1A0,2,VB4_01A0
+1A1,2,Ary1StStrCopy
+1A2,6,ParmAry1St
+1A3,4,Ary1LdRfVarg
+1A4,2,Ary1LdVarg
+1A5,2,VB4_01A5
+1A6,2,Ary1StVargCopy
+1A7,2,VB4_01A7
+1A8,2,VB4_01A8
+1A9,2,VB4_01A9
+1AA,2,VB4_01AA
+1AB,2,VB4_01AB
+1AC,4,VB4_01AC
+1AD,2,VB4_01AD
+1AE,4,VB4_01AE
+1AF,2,VB4_01AF
+1B0,2,VB4_01B0
+1B1,2,Error
+1B3,2,VB4_01B3
+1B4,4,Bos
+1B8,2,Error
+1B9,2,Return
+1BA,2,VB4_01BA
+1BB,2,VB4_01BB
+1BC,2,ExitProcUI1
+1BD,2,ExitProcI2
+1BE,2,VB4_01BE
+1BF,2,ExitProcR4
+1C0,2,ExitProcR8
+1C1,2,ExitProcCy
+1C3,2,VB4_01C3
+1C4,2,VB4_01C4
+1C5,2,VB4_01C5
+1D0,4,FLdUI1
+1D1,4,FLdI2
+1D2,4,VB4_01D2
+1D3,4,VB4_01D3
+1D4,4,VB4_01D4
+1D5,4,VB4_01D5
+1D6,4,ILdRf
+1D7,4,VB4_01D7
+1D8,4,VB4_01D8
+1D9,4,FLdR4
+1DA,4,VB4_01DA
+1DB,4,FLdPr
+1DC,4,ILdRf
+1DD,4,VB4_01DD
+1E0,4,FStUI1
+1E1,4,FStI2
+1E2,4,VB4_01E2
+1E3,4,VB4_01E3
+1E4,4,FStCy
+1E5,4,VB4_01E5
+1E6,4,FStVar
+1E7,4,FStStr
+1E8,4,VB4_01E8
+1E9,4,VB4_01E9
+1EA,4,VB4_01EA
+1EB,4,VB4_01EB
+1EC,4,FStVarAdFunc
+1ED,4,VB4_01ED
+1EE,4,FStVarUnkFunc
+1EF,4,FStAdFunc
+1F0,4,VB4_01F0
+1F1,4,FStStrCopy
+1F2,2,VB4_01F2
+1F3,4,Branch
+1F4,4,BranchF
+1F5,4,VB4_01F5
+1F6,4,VB4_01F6
+1F7,4,VB4_01F7
+1F8,4,VB4_01F8
+1F9,4,VB4_01F9
+1FA,4,Gosub
+1FB,4,VB4_01FB
+1FC,4,VB4_01FC
+1FD,4,AryLock
+1FE,4,AryUnlock
+1FF,4,AryDescTemp
+200,4,ILdUI1
+201,4,ILdI2
+202,4,VB4_0202
+203,4,VB4_0203
+204,4,ILdR8
+205,4,ILdR8
+206,6,VB4_0206
+207,4,VB4_0207
+208,4,VB4_0208
+209,4,VB4_0209
+20A,4,VB4_020A
+20B,4,ILdPr
+20C,4,FLdI4
+20D,4,ILdDarg
+210,4,IStUI1
+211,4,IStI2
+212,4,VB4_0212
+213,4,VB4_0213
+214,4,IStR8
+215,4,IStR8
+216,4,VB4_0216
+217,4,IStStr
+218,4,VB4_0218
+219,4,VB4_0219
+21A,4,VB4_021A
+21B,4,VB4_021B
+21C,4,IStDargAdFunc
+21D,4,VB4_021D
+21E,4,IStDargAdFunc
+21F,4,IStAdFunc
+220,4,VB4_0220
+221,4,IStStrCopy
+222,2,VB4_0222
+223,2,VB4_0223
+224,2,VB4_0224
+225,2,VB4_0225
+226,2,PrintNL
+227,2,VB4_0227
+228,2,VB4_0228
+229,2,VB4_0229
+22A,4,VB4_022A
+22B,2,VB4_022B
+22C,2,VB4_022C
+22D,2,VB4_022D
+22E,2,VB4_022E
+22F,4,VB4_022F
+230,4,IWMemLdUI1
+231,4,IWMemLdI2
+232,4,IWMemLdI4
+233,4,IWMemLdI4
+234,4,IWMemLdCy
+235,4,IWMemLdCy
+236,6,IWMemLdRfDarg
+237,4,IWMemLdI4
+238,4,IWMemLdI4
+239,4,VB4_0239
+23A,4,VB4_023A
+23B,4,VB4_023B
+23C,4,IWMemLdRf
+23D,4,VB4_023D
+240,4,IWMemStUI1
+241,4,IWMemStI2
+242,4,IWMemStR4
+243,4,IWMemStR4
+244,4,IWMemStCy
+245,4,IWMemStCy
+246,4,VB4_0246
+247,4,IWMemStStr
+248,4,VB4_0248
+249,4,VB4_0249
+24A,4,VB4_024A
+24B,4,VB4_024B
+24C,4,VB4_024C
+24D,4,VB4_024D
+24E,4,VB4_024E
+24F,4,IWMemStAdFunc
+250,4,IWMemStDargCopy
+251,4,IWMemStStrCopy
+252,4,VB4_0252
+253,4,FStVarNoPop
+254,4,FStStrNoPop
+257,4,VB4_0257
+258,4,VB4_0258
+259,4,CVarI4
+25A,4,CVarR4
+25B,4,VB4_025B
+25C,4,CVarCy
+25E,4,VB4_025E
+25F,4,VB4_025F
+260,4,VB4_0260
+261,4,MemLdI2
+262,4,VB4_0262
+263,4,VB4_0263
+264,4,MemLdI4
+265,4,VB4_0265
+266,4,VB4_0266
+267,4,VB4_0267
+268,4,VB4_0268
+269,4,VB4_0269
+26A,4,VB4_026A
+26B,4,VB4_026B
+26C,4,VB4_026C
+26D,4,VB4_026D
+270,4,VB4_0270
+271,4,VB4_0271
+272,4,VB4_0272
+273,4,VB4_0273
+274,4,MemStI4
+275,4,VB4_0275
+276,4,VB4_0276
+277,4,VB4_0277
+278,4,VB4_0278
+279,4,VB4_0279
+27A,4,VB4_027A
+27B,4,VB4_027B
+27C,4,VB4_027C
+27D,4,VB4_027D
+27E,4,VB4_027E
+27F,4,VB4_027F
+280,4,VB4_0280
+281,4,VB4_0281
+283,4,CDargRef
+284,6,VB4_0284
+285,4,ExitProcCb
+286,4,ExitProcCbStack
+289,4,FFree1Var
+28A,4,FFree1Str
+28B,4,FFree1Ad
+28C,4,FStAdNoPop
+28D,4,FStAdFuncNoPop
+28E,2,VB4_028E
+28F,2,LdPrVar
+290,6,VB4_0290
+291,6,VB4_0291
+292,6,VB4_0292
+293,6,VB4_0293
+294,6,VB4_0294
+295,6,VB4_0295
+296,6,VB4_0296
+297,6,VB4_0297
+298,6,VB4_0298
+299,6,VB4_0299
+29A,6,VB4_029A
+29B,6,VB4_029B
+29C,6,VB4_029C
+29D,6,VB4_029D
+2A0,6,VB4_02A0
+2A1,6,VB4_02A1
+2A2,6,VB4_02A2
+2A3,6,VB4_02A3
+2A4,6,VB4_02A4
+2A5,6,VB4_02A5
+2A6,6,VB4_02A6
+2A7,6,VB4_02A7
+2A8,6,VB4_02A8
+2A9,6,VB4_02A9
+2AA,6,VB4_02AA
+2AB,6,VB4_02AB
+2AC,6,VB4_02AC
+2AD,6,VB4_02AD
+2AE,6,VB4_02AE
+2AF,6,VB4_02AF
+2B0,6,VB4_02B0
+2B1,6,VB4_02B1
+2B2,4,PopTmpLdAd1
+2B3,4,PopTmpLdAd2
+2B4,4,PopTmpLdAdStr
+2B5,4,PopTmpLdAd8
+2B6,4,PopTmpLdAdVar
+2B7,4,PopTmpLdAdStr
+2B8,4,VB4_02B8
+2B9,4,VB4_02B9
+2BA,4,CopyBytes
+2BB,6,ExitForCollObj
+2BC,6,ExitForCollObj
+2BD,6,ExitForCollObj
+2BE,6,ExitForCollObj
+2BF,6,ExitForVar
+2C0,6,FMemLdUI1
+2C1,6,FMemLdI2
+2C2,6,FMemLdR4
+2C3,6,FMemLdR4
+2C4,6,VB4_02C4
+2C5,6,VB4_02C5
+2C6,6,FMemLdRf
+2C7,6,FMemLdR4
+2C8,6,FMemLdR4
+2C9,6,VB4_02C9
+2CA,6,VB4_02CA
+2CB,6,FMemLdPr
+2CC,6,FMemLdRf
+2CD,6,FMemLdVar
+2D0,6,FMemStUI1
+2D1,6,FMemStI2
+2D2,6,VB4_02D2
+2D3,6,VB4_02D3
+2D4,6,FMemStR8
+2D5,6,FMemStR8
+2D6,6,VB4_02D6
+2D7,6,FMemStStr
+2D8,6,VB4_02D8
+2D9,6,VB4_02D9
+2DA,6,VB4_02DA
+2DB,6,VB4_02DB
+2DC,6,FMemStVarAdFunc
+2DD,6,VB4_02DD
+2DE,6,FMemStVarUnkFunc
+2DF,6,FMemStAdFunc
+2E0,6,VB4_02E0
+2E1,6,FMemStStrCopy
+2E2,6,VB4_02E2
+2E3,6,VB4_02E3
+2E4,6,VB4_02E4
+2E5,6,VB4_02E5
+2E6,6,VB4_02E6
+2E7,6,VB4_02E7
+2E8,4,CVarBoolI2
+2E9,4,VB4_02E9
+2EA,4,CVarErrI4
+2EB,4,VB4_02EB
+2EC,4,CVarAryVarg
+2ED,2,CStrVarTmp
+2EE,4,CStrVarVal
+2EF,8,VB4_02EF
+2F0,4,VB4_02F0
+2F1,4,VB4_02F1
+2F2,4,VB4_02F2
+2F3,4,VB4_02F3
+2F4,4,VB4_02F4
+2F5,4,VB4_02F5
+2F7,4,VB4_02F7
+2F8,4,VB4_02F8
+2F9,4,VB4_02F9
+2FA,4,VB4_02FA
+2FC,4,VB4_02FC
+2FD,12,VB4_02FD
+2FE,4,VB4_02FE
+2FF,4,StFixedStrFree
+300,4,VB4_0300
+301,4,VB4_0301
+302,4,VB4_0302
+303,4,VB4_0303
+304,4,VB4_0304
+305,4,VB4_0305
+307,4,VB4_0307
+308,4,VCallAd
+309,4,VB4_0309
+30A,4,VB4_030A
+30C,4,VB4_030C
+30D,10,VB4_030D
+30E,4,VB4_030E
+30F,4,StFixedStrRFree
+310,6,VB4_0310
+311,6,VB4_0311
+312,6,ImpAdCallI4
+313,6,VB4_0313
+314,6,VB4_0314
+315,6,VB4_0315
+317,6,VB4_0317
+318,6,VB4_0318
+319,6,VB4_0319
+31A,6,VB4_031A
+31C,6,VB4_031C
+31D,10,VB4_031D
+31E,4,VB4_031E
+31F,4,VB4_031F
+32F,6,LitVarUI1
+33D,2,VB4_033D
+33E,2,VB4_033E
+33F,6,VB4_033F
+34D,4,VB4_034D
+34E,4,VB4_034E
+350,6,VB4_0350
+351,4,LdFixedStr
+352,6,ForUI1
+353,6,ForI2
+354,6,ForI4
+355,6,ForR4
+356,6,ForR8
+357,6,ForCy
+358,6,VB4_0358
+35A,6,ForStepUI1
+35B,6,ForStepI2
+35C,6,ForStepI4
+35D,6,ForStepR4
+35E,6,ForStepR8
+35F,6,ForStepCy
+360,6,ForStepVar
+362,6,VB4_0362
+363,6,VB4_0363
+364,6,ForEachCollAd
+365,6,NextEachCollAd
+366,8,ForEachAryVar
+367,8,NextEachAryVar
+368,6,VB4_0368
+369,6,NextI2
+36A,6,NextI4
+36B,6,VB4_036B
+36C,6,VB4_036C
+36D,6,NextStepCy
+36E,6,NextStepVar
+370,6,VB4_0370
+371,6,NextStepI2
+372,6,NextStepI4
+373,6,VB4_0373
+374,6,VB4_0374
+375,6,NextStepCy
+376,6,NextStepVar
+378,10,VB4_0378
+379,6,VB4_0379
+37A,6,ForEachVarFree
+37B,10,VB4_037B
+37C,6,VB4_037C
+37D,6,VB4_037D
+37E,12,VB4_037E
+37F,12,VB4_037F
+380,6,RedimVar
+381,6,RedimPreserveVar
+382,6,VB4_0382
+383,6,FDupStr
+385,-1,OnGosub
+386,-1,OnGoto
+387,2,AddRef
+388,8,LateIdCall
+389,8,LateIdLdVar
+38A,10,LateIdCallLdVar
+38B,6,LateIdSt
+38C,8,VB4_038C
+38D,8,LateIdStAd
+38E,6,ExitProcFrameCb
+38F,6,ExitProcFrameCbStack
+390,8,LateIdCall
+391,8,LateIdLdVar
+392,10,LateIdCallLdVar
+393,6,LateIdSt
+394,8,LateIdCallSt
+395,8,LateIdStAd
+396,-1,VB4_0396
+397,-1,VB4_0397
+398,-1,VB4_0398
+399,-1,VB4_0399
+39A,-1,VB4_039A
+39B,-1,VB4_039B
+39C,-1,VB4_039C
+39D,-1,VB4_039D
+39E,6,VarIndexLdVar
+39F,6,VarIndexLdRfVar
+3A0,4,VarIndexSt
+3A1,4,VarIndexStAd
+3A2,-1,FFreeStr
+3A3,-1,FFreeVar
+3A4,-1,FFreeAd
+3A5,4,LitI2
+3A6,4,VB4_03A6
+3A7,6,LitCy4
+3A8,6,LitI4
+3A9,6,VB4_03A9
+3AA,6,VB4_03AA
+3AB,10,VB4_03AB
+3AC,10,VB4_03AC
+3AD,10,LitR8
+3AE,10,VB4_03AE
+3AF,-1,LitStrInline
+3B0,6,LitVarI2
+3B1,8,VB4_03B1
+3B2,8,VB4_03B2
+3B3,12,VB4_03B3
+3B4,12,VB4_03B4
+3B5,12,LitVarDate
+3B6,-1,VB4_03B6
+3B7,2,VB4_03B7
+3B8,2,VB4_03B8
+3B9,2,VB4_03B9
+3BC,2,FreeStrNoPop
+3BD,2,VB4_03BD
+3BE,2,FreeAdNoPop
+3BF,2,EraseNoPop
+3C0,4,WMemLdUI1
+3C1,4,WMemLdI2
+3C2,4,VB4_03C2
+3C3,4,VB4_03C3
+3C4,4,WMemLdCy
+3C5,4,WMemLdCy
+3C6,4,VB4_03C6
+3C7,4,VB4_03C7
+3C8,4,VB4_03C8
+3C9,4,VB4_03C9
+3CA,4,VB4_03CA
+3CB,4,VB4_03CB
+3CC,4,VB4_03CC
+3CD,4,WMemLdVar
+3D0,4,WMemStUI1
+3D1,4,WMemStI2
+3D2,4,VB4_03D2
+3D3,4,VB4_03D3
+3D4,4,WMemStR8
+3D5,4,WMemStR8
+3D6,4,VB4_03D6
+3D7,4,WMemStStr
+3D8,4,VB4_03D8
+3D9,4,VB4_03D9
+3DA,4,VB4_03DA
+3DB,4,VB4_03DB
+3DC,4,WMemStVarAdFunc
+3DD,4,VB4_03DD
+3DE,4,WMemStVarUnkFunc
+3DF,4,WMemStAdFunc
+3E0,4,VB4_03E0
+3E1,4,WMemStStrCopy
+3E2,8,VarIndexLdRfVarLock
+3E6,8,VB4_03E6
+3E7,4,FStVarZero
+3E8,4,VB4_03E8
+3E9,2,VB4_03E9
+3EA,2,VB4_03EA
+3EB,2,VB4_03EB
+3EC,4,VB4_03EC
+3ED,2,VB4_03ED
+3EE,4,VB4_03EE
+3EF,2,VB4_03EF
+3F0,4,VB4_03F0
+3F1,2,VB4_03F1
+3F2,2,VB4_03F2
+3F3,2,VB4_03F3
+3F4,2,VB4_03F4
+3F5,2,VB4_03F5
+3F6,2,VB4_03F6
+3F7,2,VB4_03F7
+3F8,2,VB4_03F8
+3F9,2,VB4_03F9
+3FA,6,VB4_03FA
+3FB,6,VB4_03FB
+3FC,4,VB4_03FC
+3FD,4,VB4_03FD
+3FE,6,CVec2Var
+3FF,2,VB4_03FF
+400,4,VB4_0400
+401,2,StAryCopy
+402,2,StAryCopy
+406,2,VB4_0406
+407,2,Ary1LdRfVargParam
+"""
+
+
+def build_vb4_ops() -> Dict[int, Tuple[int, str]]:
+    """建 VB4 opcode 表（859 支入表；0x1B2 未解明標不入表）。"""
+    global _PCODE_OPS_VB4
+    if _PCODE_OPS_VB4:
+        return _PCODE_OPS_VB4
+    for line in _PCODE_TABLE_VB4_RAW.strip().splitlines():
+        parts = line.strip().split(",", 2)
+        if len(parts) < 3:
+            continue
+        try:
+            _PCODE_OPS_VB4[int(parts[0], 16)] = (int(parts[1]), parts[2])
+        except ValueError:
+            continue
+    return _PCODE_OPS_VB4
+
 def pcode_ops_for_runtime(runtime: Optional[str] = None
                           ) -> Dict[int, Tuple[int, str]]:
-    """依 runtime 版本回傳 P-Code opcode 表（VB5/VB6）。"""
+    """依 runtime 版本回傳 P-Code opcode 表（VB4/VB5/VB6）。"""
     _init_pcode_ops()
     global _PCODE_OPS_VB5
-    v = runtime if runtime in ("VB5", "VB6") else current_vb_runtime()
+    v = runtime if runtime in ("VB4", "VB5", "VB6") \
+        else current_vb_runtime()
+    if v == "VB4":
+        return build_vb4_ops()
     if v == "VB5":
         if not _PCODE_OPS_VB5:
             _PCODE_OPS_VB5 = build_vb5_ops(_PCODE_OPS)
@@ -27538,10 +31743,118 @@ def msvbvm50_handler_va(opcode: int) -> Optional[int]:
     return _MSVBVM50_DISPATCH[base + second]
 
 
+
+# ── 第三十輪 B：VB40032.DLL 分派表靜態校正（只讀 bytes）──
+# VB4 dispatch tail 為 FF 24 45 <tableVA>（jmp [table+eax*2]），
+# 與 VB5/6 的 FF 24 85 不同；定位法改以「指向 ENGINE 區段的
+# 連續 DWORD run」最長者為主表（真檔 1,034 項），再以 tail
+# 引用數與 invalid handler 佔比驗證。DLL 真檔不打包交付，
+# 未提供時用內建表（build_vb4_ops）並明標。
+_VB40032_PATH: Optional[str] = None
+_VB40032_DATA: Optional[bytes] = None
+_VB40032_DISPATCH: Optional[List[int]] = None
+_VB40032_TABLE_VA: Optional[int] = None
+_VB40032_INVALID_HANDLER: Optional[int] = None
+_VB40032_TAIL_REFS: int = 0
+
+
+def load_vb40032(path: Optional[str] = None) -> bool:
+    """靜態定位 VB40032.DLL P-Code 分派表（只讀 bytes，不載入）。"""
+    global _VB40032_PATH, _VB40032_DATA, _VB40032_DISPATCH
+    global _VB40032_TABLE_VA, _VB40032_INVALID_HANDLER
+    global _VB40032_TAIL_REFS
+    if not path:
+        return False
+    try:
+        data = Path(path).read_bytes()
+    except Exception:
+        return False
+    if data[:2] != b"MZ":
+        return False
+    e = u32(data, 0x3C)
+    if data[e:e + 4] != b"PE\0\0":
+        return False
+    opt = e + 24
+    image_base = u32(data, opt + 28)
+    num_sec = u16(data, e + 6)
+    opt_size = u16(data, e + 20)
+    so = e + 24 + opt_size
+    sections = []
+    eng_lo = eng_hi = None
+    for i in range(num_sec):
+        o = so + i * 40
+        name = data[o:o + 8].split(b"\0")[0]
+        sva, vs = u32(data, o + 12), u32(data, o + 8)
+        raw, rs = u32(data, o + 20), u32(data, o + 16)
+        sections.append((name, sva, vs, raw, rs))
+        if name.startswith(b"ENGINE"):
+            eng_lo = image_base + sva
+            eng_hi = eng_lo + max(vs, rs, 1)
+    if eng_lo is None:
+        return False
+
+    def _off_to_va(off: int) -> Optional[int]:
+        for _n, sva, vs, raw, rs in sections:
+            if raw <= off < raw + max(vs, rs, 1):
+                return image_base + sva + (off - raw)
+        return None
+
+    # 最長的 ENGINE 指標 DWORD run
+    best_off, best_len = None, 0
+    run_off, run_len = None, 0
+    for off in range(0, len(data) - 3, 4):
+        v = u32(data, off)
+        if eng_lo <= v < eng_hi:
+            if run_off is None:
+                run_off, run_len = off, 1
+            else:
+                run_len += 1
+            if run_len > best_len:
+                best_off, best_len = run_off, run_len
+        else:
+            run_off, run_len = None, 0
+    if best_off is None or best_len != VB4_TABLE_ENTRIES:
+        return False
+    entries = [u32(data, best_off + i * 4)
+               for i in range(VB4_TABLE_ENTRIES)]
+    table_va = _off_to_va(best_off)
+    if table_va is None:
+        return False
+    # dispatch tail FF 24 45 <tableVA> 引用驗證（真檔 449 處）
+    tail = b"\xff\x24\x45" + struct.pack("<I", table_va)
+    refs = data.count(tail)
+    if refs < 100:
+        return False
+    from collections import Counter as _Counter
+    invalid, invalid_n = _Counter(entries).most_common(1)[0]
+    if invalid_n != VB4_INVALID_OPCODES:
+        return False
+    _VB40032_PATH = path
+    _VB40032_DATA = data
+    _VB40032_DISPATCH = entries
+    _VB40032_TABLE_VA = table_va
+    _VB40032_INVALID_HANDLER = invalid
+    _VB40032_TAIL_REFS = refs
+    return True
+
+
+def vb40032_handler_va(opcode: int) -> Optional[int]:
+    """VB4 opcode index -> VB40032 handler VA（須先 load_vb40032）。"""
+    if not _VB40032_DISPATCH:
+        return None
+    if 0 <= opcode < len(_VB40032_DISPATCH):
+        return _VB40032_DISPATCH[opcode]
+    return None
+
+
 def msvbvm_handler_va(opcode: int,
                       runtime: Optional[str] = None) -> Optional[int]:
-    """依版本回傳 handler VA（VB5 用 msvbvm50、VB6 用 msvbvm60）。"""
-    v = runtime if runtime in ("VB5", "VB6") else current_vb_runtime()
+    """依版本回傳 handler VA（VB4 用 VB40032、VB5 用 msvbvm50、
+    VB6 用 msvbvm60）。"""
+    v = runtime if runtime in ("VB4", "VB5", "VB6") \
+        else current_vb_runtime()
+    if v == "VB4":
+        return vb40032_handler_va(opcode)
     if v == "VB5":
         return msvbvm50_handler_va(opcode)
     return msvbvm60_handler_va(opcode)
@@ -27652,6 +31965,73 @@ class PCodeInsn:
     text: str
 
 
+
+def _vb4_insn_len(code: bytes, i: int, op: int,
+                  size: int) -> Optional[int]:
+    """VB4 指令總長；size=-1 變長公式（handler 證實，見 diag）。"""
+    if size > 0:
+        return size
+    if i + 4 > len(code):
+        return None
+    w0 = struct.unpack_from("<H", code, i + 2)[0]
+    if op in (0x385, 0x386):        # OnGosub/OnGoto 跳表
+        return 4 + struct.unpack_from("<h", code, i + 2)[0]
+    if op in (0x3A2, 0x3A3, 0x3A4):  # FFree* WORD 清單
+        return 4 + struct.unpack_from("<h", code, i + 2)[0]
+    if op in (0x3AF, 0x3B6):        # inline UTF-16 字串
+        return 4 + w0
+    if 0x396 <= op <= 0x39D:        # LateMem 類變長
+        base = 10 if op in (0x397, 0x39B) else 8
+        sub = 8 if op in (0x397, 0x39B) else 6
+        return 2 + base + ((w0 - sub) & ~3)
+    return None
+
+
+def _disassemble_pcode_vb4(code: bytes,
+                           base_va: int = 0) -> List[PCodeInsn]:
+    """VB4 32 位元 P-Code 反組譯：WORD opcode（存 index*2）。
+
+    奇數 word、index 超界或 invalid 槽（不在表內）明標 Unk_ 並
+    以 2 bytes 前進，避免假裝對齊；0x1B2 未解同樣明標。
+    """
+    ops = build_vb4_ops()
+    result: List[PCodeInsn] = []
+    i, n = 0, len(code)
+    while i + 1 < n:
+        word = struct.unpack_from("<H", code, i)[0]
+        op = word // 2
+        info = ops.get(op) if word % 2 == 0 else None
+        if info is None:
+            result.append(PCodeInsn(
+                offset=i, opcode=op, size=2,
+                name=f"Unk_{word:04X}", operands=b"",
+                text=f"Unk_{word:04X}"))
+            i += 2
+            continue
+        size, name = info
+        total = _vb4_insn_len(code, i, op, size)
+        if total is None or total <= 0:
+            total = n - i
+        total = min(total, n - i)
+        operands = code[i + 2:i + total]
+        op_txt = ""
+        if operands:
+            if len(operands) == 2:
+                op_txt = f" 0x{struct.unpack_from('<H', operands)[0]:04X}"
+            elif len(operands) == 4:
+                op_txt = f" 0x{struct.unpack_from('<I', operands)[0]:08X}"
+            else:
+                op_txt = " " + " ".join(
+                    f"{b:02X}" for b in operands[:12])
+                if len(operands) > 12:
+                    op_txt += "..."
+        result.append(PCodeInsn(
+            offset=i, opcode=op, size=total, name=name,
+            operands=operands, text=f"{name}{op_txt}"))
+        i += total
+    return result
+
+
 def disassemble_pcode(code: bytes, base_va: int = 0,
                       runtime: Optional[str] = None) -> List[PCodeInsn]:
     """
@@ -27660,6 +32040,9 @@ def disassemble_pcode(code: bytes, base_va: int = 0,
     全域版本）。size 欄位為整段指令長度; size==-1 表示變長指令
     (WORD 長度在 opcode 後)。Lead bytes 0xFB-0xFF 組成雙位元組 opcode。
     """
+    if runtime == "VB4" or (runtime not in ("VB5", "VB6")
+                             and current_vb_runtime() == "VB4"):
+        return _disassemble_pcode_vb4(code, base_va)
     _ops = pcode_ops_for_runtime(runtime)
     result: List[PCodeInsn] = []
     i = 0
@@ -27758,6 +32141,13 @@ def resolve_pcode_descriptor(pe: PEInfo, method_va: int, _depth: int = 0) -> int
     if off is None or off + 12 > len(pe.data):
         return 0
     data = pe.data
+    # VB4 trampoline: 33 C9 BA <desc> A1 <bss> E9 rel32
+    if (off + 12 <= len(data) and data[off] == 0x33
+            and data[off + 1] == 0xC9 and data[off + 2] == 0xBA
+            and data[off + 7] == 0xA1):
+        desc = u32(data, off + 3)
+        if pe.image_base < desc < pe.image_base + 0x2000000:
+            return desc
     # 33 C0 BA xx xx xx xx 68 yy yy yy yy C3
     if data[off] == 0x33 and data[off + 1] == 0xC0 and data[off + 2] == 0xBA:
         desc = u32(data, off + 3)
@@ -27787,6 +32177,16 @@ def extract_pcode_for_method(pe: PEInfo, method_va: int) -> Tuple[bytes, int]:
     if off is None or off + 0x10 > len(pe.data):
         return b"", 0
     data = pe.data
+    # VB4 descriptor：ProcSize WORD 在 +0x04，P-Code 在其之前；
+    # 以 trampoline 形狀判定，避免誤套 VB5/6 的 +0x08。
+    _moff = pe.va_to_offset(method_va)
+    if (_moff is not None and _moff + 12 <= len(data)
+            and data[_moff] == 0x33 and data[_moff + 1] == 0xC9
+            and data[_moff + 2] == 0xBA and data[_moff + 7] == 0xA1):
+        proc_size = u16(data, off + 4)
+        if 2 <= proc_size <= 0x8000 and off >= proc_size:
+            return data[off - proc_size:off], desc_va - proc_size
+        return b"", 0
     first = u32(data, off)
     looks_rtmi = pe.image_base < first < pe.image_base + 0x2000000
     if looks_rtmi:
@@ -31056,6 +35456,25 @@ def decompile_pcode_to_vb(
             push(ExprNode("LitBool", val=True))
         elif n in ("LitVar_FALSE",):
             push(ExprNode("LitBool", val=False))
+        elif n.startswith("LitSmallI2_"):
+            # VB4 opcode 本身編碼小整數 0-10（handler 證實）
+            try:
+                push(ExprNode("LitInt", val=int(n.rsplit("_", 1)[1])))
+            except ValueError:
+                push(ExprNode("LitInt", val=0))
+        elif n == "LitStrInline":
+            # VB4 inline UTF-16：operands = 總長WORD+字串位元組數
+            # WORD+0 WORD+UTF-16 資料（handler 證實）
+            _ops = ins.operands or b""
+            _s = ""
+            if len(_ops) >= 6:
+                _ln = struct.unpack_from("<H", _ops, 2)[0]
+                try:
+                    _s = _ops[6:6 + _ln].decode(
+                        "utf-16-le", "replace").rstrip("\x00")
+                except Exception:
+                    _s = ""
+            push(ExprNode("LitStr", val=_s))
         elif n in ("LitVar_Missing",):
             # 結構：Missing 僅適用於省略 Optional；表達式中以空字串/0 近似
             push(ExprNode("LitStr", val=""))
@@ -40311,6 +44730,10 @@ def analyze_vb6(path: str) -> VBAnalysis:
         pe = parse_pe(data)
         result.pe = pe
     except Exception as e:
+        if detect_vb4_16bit(data):
+            result.vb_runtime = "VB4-16"
+            result.errors.append(VB4_16BIT_MESSAGE)
+            return result
         result.errors.append(f"PE 解析失敗: {e}")
         return result
     # 第六輪：先偵測 runtime 版本（classify/opcode/ordinal 皆依版本），
@@ -40320,6 +44743,104 @@ def analyze_vb6(path: str) -> VBAnalysis:
     except Exception:
         result.vb_runtime = ""
     set_current_vb_runtime(result.vb_runtime)
+    if result.vb_runtime == "VB4-16":
+        result.errors.append(VB4_16BIT_MESSAGE)
+        return result
+    if result.vb_runtime == "VB4":
+        # 第三十輪整合：A 線 header/ProjectInfo/外部元件/模組物件
+        # + C 線表單串流/事件槽位/預覽欄位，同一 result 合併；
+        # C 線 forms/objects 較完整（事件還原），覆寫 A 線同名項，
+        # A 線模組佔位物件補回。P-Code 屬 B 線 opcode 表。
+        for dll, funcs in pe.imports:
+            for f in funcs:
+                if f and not f.startswith("#"):
+                    result.api_imports.append((dll, f))
+        result.strings = extract_strings(data)
+        try:
+            analyze_vb4(pe, result)
+        except Exception as e:
+            result.errors.append(f"VB4 結構解析失敗: {e}")
+        _a_modules = [o for o in result.objects
+                      if "Module" in (o.object_type_hint or "")]
+        _a_forms = {f.name: f for f in result.forms}
+        try:
+            if analyze_vb4_into(pe, result):
+                # A/C 欄位合併：C 表單串流在部分樣本 client 幾何
+                # 為 0、Caption 含二進位垃圾、OCX 幾何為 0，
+                # A 線同欄位有 GT 證據值時補回（整合實測
+                # atomic/ezftp，test_round30_a）。
+                def _printable(s):
+                    return bool(s) and all(
+                        ch.isprintable() or ch in "\r\n\t"
+                        for ch in s)
+                for _f in result.forms:
+                    _af = _a_forms.get(_f.name)
+                    if _af is None:
+                        continue
+                    if not _f.client_width and _af.client_width:
+                        _f.client_left = _af.client_left
+                        _f.client_top = _af.client_top
+                        _f.client_width = _af.client_width
+                        _f.client_height = _af.client_height
+                    if not _printable(_f.caption):
+                        # C Caption 二進位垃圾時以 A 值取代
+                        # （含空字串，GT 表單 Caption 可為空）
+                        _f.caption = _af.caption
+                    if _af.border_style:
+                        _f.border_style = _af.border_style
+                    for _attr, _val in vars(_af).items():
+                        if _attr in ("name", "controls",
+                                     "event_handlers", "menus",
+                                     "extra", "caption",
+                                     "border_style"):
+                            continue
+                        if _val is not None and \
+                                getattr(_f, _attr, None) is None:
+                            setattr(_f, _attr, _val)
+                    _ac = {c.name: c for c in _af.controls}
+                    _have = {c.name for c in _f.controls}
+                    for _oc in _af.controls:
+                        if _oc.name not in _have:
+                            # C 串流漏掉的控件（atomic 4 支）
+                            # 以 A 線記錄補回
+                            _f.controls.append(_oc)
+                    for _c in _f.controls:
+                        _oc = _ac.get(_c.name)
+                        if _oc is None:
+                            continue
+                        if not (_c.left or _c.top or _c.width
+                                or _c.height) and (
+                                _oc.left or _oc.top or _oc.width
+                                or _oc.height):
+                            _c.left, _c.top = _oc.left, _oc.top
+                            _c.width, _c.height = \
+                                _oc.width, _oc.height
+                        if not _printable(
+                                getattr(_c, "caption", "")) and \
+                                _printable(
+                                    getattr(_oc, "caption", "")):
+                            _c.caption = _oc.caption
+                        if _c.class_name in (
+                                "(OCX/UserControl)", "", None) \
+                                and _oc.class_name:
+                            _c.class_name = _oc.class_name
+                        for _attr, _val in vars(_oc).items():
+                            if _attr in ("name", "class_name",
+                                         "caption", "extra",
+                                         "children"):
+                                continue
+                            if _val is not None and \
+                                    getattr(_c, _attr,
+                                            None) is None:
+                                setattr(_c, _attr, _val)
+                _names = {o.name for o in result.objects}
+                for _m in _a_modules:
+                    if _m.name not in _names:
+                        _m.index = len(result.objects)
+                        result.objects.append(_m)
+        except Exception as e:
+            result.errors.append(f"VB4 事件/預覽解析失敗: {e}")
+        return result
 
     # 嘗試載入 msvbvm60.dll（與 .py / EXE 同目錄即可）以 refinement P-Code opcode 尺寸
     try:
@@ -40560,6 +45081,8 @@ def format_report(a: VBAnalysis) -> str:
     lines.append("VB6 逆向分析報告")
     lines.append("=" * 64)
     lines.append(f"檔案       : {a.path}")
+    if getattr(a, "vb_runtime", ""):
+        lines.append(f"Runtime    : {compile_mode_label(a)}")
     if _MSVBVM60_PATH:
         lines.append(f"Runtime DLL: {_MSVBVM60_PATH}")
         if _MSVBVM60_DISPATCH:
@@ -40601,6 +45124,31 @@ def format_report(a: VBAnalysis) -> str:
         if ctls:
             lines.append(f"  內建控制項      : {', '.join(ctls)}")
         lines.append(f"  檔案偏移        : 0x{h.file_offset:X}")
+        lines.append("")
+
+    if getattr(a, "vb4_header", None):
+        h4 = a.vb4_header
+        lines.append("-" * 64)
+        lines.append("VB4 Header（32 位元）")
+        lines.append("-" * 64)
+        lines.append(f"  簽名            : {h4.signature.hex(' ')}")
+        lines.append(f"  Compiler Version: 0x{h4.compiler_version:04X}")
+        lines.append(f"  Language ID     : 0x{h4.language_id:X}")
+        lines.append(f"  Sub Main VA     : 0x{h4.sub_main_va:08X}" + (" (由 Form 啟動)" if h4.sub_main_va == 0 else ""))
+        lines.append(f"  ProjectInfo VA  : 0x{h4.project_info_va:08X}")
+        lines.append(f"  表單數量        : {h4.form_count}")
+        lines.append(f"  外部元件數量    : {h4.external_count}")
+        lines.append(f"  專案名稱        : {h4.project_name}")
+        lines.append(f"  專案標題        : {h4.project_title}")
+        lines.append(f"  執行檔名稱      : {h4.exe_name}")
+        lines.append(f"  Help 檔         : {h4.help_file}")
+        for _ext in (getattr(a, "vb4_external", None) or []):
+            lines.append(f"  外部元件        : {_ext['progid']} ({_ext['file']})")
+        if getattr(a, "vb4_project", None):
+            _pi4 = a.vb4_project
+            lines.append(f"  模組/類別數量   : {_pi4.module_count}（名稱未儲存）")
+            if _pi4.project_path:
+                lines.append(f"  專案路徑        : {_pi4.project_path}")
         lines.append("")
 
     if a.project_info:
@@ -45033,6 +49581,14 @@ def gui_code_view_availability(a: Optional["VBAnalysis"]) -> Dict[str, Tuple[boo
     """三種 Code 檢視可用性：view -> (可用, 不可用原因)。"""
     if a is None:
         return {v: (False, "尚未開啟檔案") for v in GUI_CODE_VIEWS}
+    if getattr(a, "vb_runtime", "") == "VB4":
+        return {
+            "vb": (True, ""),
+            # B 線整合：VB4 專用 opcode 表（已命名 326/860，
+            # 未命名明標 VB4_XXXX），P-Code 檢視可用。
+            "pcode": (True, ""),
+            "native": (False, "VB4 為 P-Code，無 Native 機器碼程序"),
+        }
     is_native = bool(a.project_info and a.project_info.is_native)
     return {
         "vb": (True, ""),
@@ -45044,9 +49600,15 @@ def gui_code_view_availability(a: Optional["VBAnalysis"]) -> Dict[str, Tuple[boo
 def gui_status_text(a: Optional["VBAnalysis"], selected: str = "") -> str:
     """狀態列文字：模式/表單/物件/方法/字串/匯入數＋目前選取。"""
     if a is None:
-        return "就緒 — 請開啟 VB5/VB6 執行檔"
+        return "就緒 — 請開啟 VB4/VB5/VB6 執行檔"
     is_native = bool(a.project_info and a.project_info.is_native)
-    mode = "Native" if is_native else "P-Code"
+    rt = getattr(a, "vb_runtime", "") or ""
+    if rt == "VB4":
+        mode = "VB4 32 位元（VB40032.DLL）"
+    elif rt == "VB4-16":
+        mode = "VB4 16 位元未支援（排後續）"
+    else:
+        mode = "Native" if is_native else "P-Code"
     n_methods = sum(len(o.method_names or []) for o in (a.objects or []))
     text = (
         f"{a.project_name or Path(a.path).name}  |  {mode}  |  "
@@ -53506,6 +58068,9 @@ def run_gui(
                          "WinForms 控件樹",
                          "async/iterator（推定）",
                          "lambda/closure（推定）",
+                         "delegate 型別推論",
+                         ".NET Analytic 行為分類",
+                         "expression tree（推定）",
                          "WPF/BAML（子集）"]).pack(
                      side=tk.LEFT, padx=2)
     ttk.Label(dotnet_bar, text="方法篩選:").pack(side=tk.LEFT)
@@ -53558,6 +58123,15 @@ def run_gui(
         elif view.startswith("lambda"):
             result = analyze_dotnet_lambdas(raw)
             text = format_dotnet_lambdas_text(result, path)
+        elif view.startswith("delegate"):
+            result = analyze_dotnet_delegates(raw)
+            text = format_dotnet_delegates_text(result, path)
+        elif view.startswith(".NET Analytic"):
+            result = analyze_dotnet_analytic(raw)
+            text = format_dotnet_analytic_text(result, path)
+        elif view.startswith("expression"):
+            result = analyze_dotnet_exprtree(raw)
+            text = format_dotnet_exprtree_text(result, path)
         elif view.startswith("WPF"):
             result = analyze_dotnet_wpf(raw)
             text = format_dotnet_wpf_text(result, path)
@@ -53588,7 +58162,9 @@ def run_gui(
             st = result["stats"]
             dotnet_info_var.set(
                 ".NET 深度檢視完成（完整輸出用 CLI --winforms / "
-                "--dotnet-async / --dotnet-lambda / --wpf）")
+                "--dotnet-async / --dotnet-lambda / "
+                "--dotnet-delegate / --dotnet-analytic / "
+                "--dotnet-exprtree / --wpf）")
         else:
             dotnet_info_var.set(result.get("error", "非 .NET 組件"))
 
@@ -54935,6 +59511,19 @@ def run_gui(
             if cls in _uc_roots:
                 kind = "uc"  # 第十輪：專案內 UC 一律子控件版面
             extra = getattr(c, "extra", None) or {}
+            if kind == "other" and extra.get("evidence_kind") in (
+                    "treeview", "label", "edit", "check"):
+                # 第二十八輪 D：named-bag 屬性證據判定 kind
+                # （treeview/label/edit），非類別名模板；
+                # 內部外觀仍 approx，量測口徑不變
+                kind = extra["evidence_kind"]
+                if kind in ("treeview", "edit"):
+                    bg, fg = "#ffffff", "#000000"
+            if kind == "other" and extra.get("grid_columns"):
+                # 第二十七輪 D：屬性袋欄位證據（colcount+
+                # capN/wdtN）判定 grid 外觀，非類別名模板
+                kind = "grid"
+                bg, fg = "#ffffff", "#000000"
             # 僅對常自訂底色的控制項套用 BackColor；CommandButton 等用系統按鈕色，
             # 避免屬性袋誤掃的 COLORREF 把預覽畫成紅/綠。
             # 第十一輪逐類查證：有 BackColor 屬性且設計期呈現者
@@ -55117,6 +59706,12 @@ def run_gui(
                 continue
 
             if kind == "line":
+                # 第二十六輪整合：不可見 bbox hit-box（設計器選取
+                # 範圍為 min(X1,X2),min(Y1,Y2) 起的矩形；斜線
+                # 端點順序不代表位置，量測/點選以 bbox 為準）
+                preview_canvas.create_rectangle(
+                    x, y, x + w, y + h, fill="", outline="",
+                    tags=tag)
                 # 優先使用屬性袋 X1/Y1/X2/Y2（相對表單或父容器的 twips）
                 exl = getattr(c, "extra", None) or {}
                 if all(k in exl for k in ("x1", "y1", "x2", "y2")):
@@ -56163,7 +60758,7 @@ def run_gui(
                         # ---- 下拉（無 caption 亦畫欄位+箭頭）----
                         if _suffix.endswith(
                                 ("DropDown", "DropDownFont",
-                                 "ComboBox")):
+                                 "ComboBox", "ComboBoxW")):
                             _field = _txt or _cap
                             if _field:
                                 _uc_caption_text(
@@ -56339,8 +60934,14 @@ def run_gui(
                                          6, _p)
 
                     if w == 0 and h == 0 \
-                            and not _uc_surface_kids \
                             and not _uc_cap and not _uc_txt:
+                        # 第二十九輪 D：零尺寸實例（GT 無
+                        # Width/Height，InvisibleAtRuntime）
+                        # 即使定義含 Label/Image 等構成控件
+                        # （czSocket labLogo、EyeDropper
+                        # imgAux），設計期仍為 32px 圖示框；
+                        # 舊版要求無 surface kids 使其走子
+                        # 控件分支畫出 0x0（size fail 4 例）。
                         # 零尺寸非視覺 UC：設計期圖示框（同 Timer
                         # 語意，32px；名稱僅選取時顯示）。構成
                         # 控件全為圖示類者同此（第十九輪 B）。
@@ -56367,7 +60968,11 @@ def run_gui(
                         _uc_picture(x, y, w, h, extra, _uc_props,
                                     _uc_root)
 
-                        def _draw_uc_kids(_root, _x, _y, _w, _h, _depth, _parent_props=()):
+                        def _draw_uc_kids(_root, _x, _y, _w, _h, _depth, _parent_props=(),
+                                          _amb_font=None,
+                                          _amb_font_explicit=False,
+                                          _amb_fore=None,
+                                          _amb_fore_explicit=False):
                             # 第十三輪 D：UC 構成控件不隨實例尺寸
                             # 自動縮放（VB 語意；Resize 程式碼調整
                             # 為執行期行為，靜態不可知，推定明標）。
@@ -56497,32 +61102,127 @@ def run_gui(
                                                 _rk in _parent_props:
                                             _kp[_rk] = \
                                                 _parent_props[_rk]
-                                # 第十九輪 B 整合：VB ambient
-                                # Font 語意——構成控件無明示字體
-                                # 時繼承 UC 實例 Font 屬性（屬性
-                                # 袋 font 物件真值）；舊版只用定義
-                                # root 字級，實例 11.25pt 時子控件
-                                # 文字仍畫 root 9pt（BottoGrid
-                                # font fail x3）。子控件明示
-                                # font/fontname/fontsize* 或
-                                # font_name 者不覆寫。
-                                if not any(_fk in _kp for _fk in
-                                           ("font", "fontname",
-                                            "fontsize",
-                                            "fontsizecaption")) \
-                                        and not _kex.get("font_name") \
-                                        and isinstance(
-                                            _parent_props.get("font")
-                                            if isinstance(
-                                                _parent_props, dict)
-                                            else None, dict):
-                                    _kp["font"] = \
-                                        _parent_props["font"]
+                                # 第十九輪 B＋第三十輪 D：VB
+                                # ambient Font/ForeColor 繼承。
+                                # 證據（GT 原始碼）：UC 實例
+                                # Font/ForeColor 常以 MappingInfo
+                                # 映射至 intrinsic 文字構成控件
+                                # （ucDTPicker Font/ForeColor ->
+                                # txtInput，ReadProperties 覆寫其
+                                # 設計字體 MS Sans Serif 8.25 與
+                                # ForeColor）；巢狀 UC 構成控件
+                                # 無明示 Font 時繼承 Ambient.Font
+                                # （LabelW/ComboBoxW/CheckBoxW
+                                # ReadProperty("Font", Nothing)
+                                # -> Ambient.Font），明示者保留
+                                # （lblMode Segoe UI 7.2）。規則：
+                                # (a) 實例明示 Font/ForeColor
+                                # 覆寫 intrinsic 文字構成控件
+                                # （TextBox/Label/ComboBox/
+                                # ListBox/CommandButton/CheckBox/
+                                # OptionButton/Frame）；(b) 無
+                                # 明示字體/前景的構成控件繼承
+                                # ambient（實例值優先，其次 UC
+                                # 定義 root Font/ForeColor）；
+                                # (c) 巢狀 UC 明示字體/前景保留，
+                                # 並作為其構成控件的 ambient。
+                                _kid_font_explicit = any(
+                                    _fk in _kp for _fk in
+                                    ("font", "fontname", "fontsize",
+                                     "fontsizecaption")) or bool(
+                                    _kex.get("font_name"))
+                                _kid_fore_explicit = (
+                                    "fore_color" in _kex
+                                    or isinstance(
+                                        _kp.get("forecolor"), int))
+                                _is_intrinsic_text = _kc in (
+                                    "TextBox", "Label", "ComboBox",
+                                    "ListBox", "CommandButton",
+                                    "CheckBox", "OptionButton",
+                                    "Frame")
+                                if isinstance(_amb_font, dict) \
+                                        and _amb_font.get("name"):
+                                    if _amb_font_explicit and \
+                                            _is_intrinsic_text:
+                                        _kp["font"] = dict(_amb_font)
+                                        for _fk2 in (
+                                                "fontname", "fontsize",
+                                                "fontsizecaption",
+                                                "fontbold",
+                                                "fontitalic"):
+                                            _kp.pop(_fk2, None)
+                                    elif not _kid_font_explicit:
+                                        _kp["font"] = dict(_amb_font)
+                                if isinstance(_amb_fore, int):
+                                    if _amb_fore_explicit and \
+                                            _is_intrinsic_text:
+                                        try:
+                                            _kfg = _colorref_to_hex(
+                                                _amb_fore)
+                                        except Exception:
+                                            pass
+                                    elif not _kid_fore_explicit and \
+                                            _kroot is None:
+                                        try:
+                                            _kfg = _colorref_to_hex(
+                                                _amb_fore)
+                                        except Exception:
+                                            pass
+                                # 遞迴 ambient：構成控件自身
+                                # 明示值優先（explicit），否則
+                                # 沿用上層 ambient 及其 explicit
+                                # 旗標（實例值穿透無明示巢狀 UC）。
+                                _next_font, _next_font_exp = \
+                                    _amb_font, _amb_font_explicit
+                                if isinstance(_kp.get("font"),
+                                              dict) and \
+                                        _kp["font"].get("name") and \
+                                        (_kid_font_explicit or
+                                         _amb_font_explicit):
+                                    _next_font = _kp["font"]
+                                    _next_font_exp = True
+                                elif _kex.get("font_name"):
+                                    _next_font = {
+                                        "name": _kex["font_name"],
+                                        "size": _kex.get(
+                                            "font_size"),
+                                        "weight": _kex.get(
+                                            "font_weight"),
+                                        "italic": _kex.get(
+                                            "font_italic"),
+                                        "underline": _kex.get(
+                                            "font_underline")}
+                                    _next_font_exp = True
+                                _next_fore, _next_fore_exp = \
+                                    _amb_fore, _amb_fore_explicit
+                                if isinstance(_kp.get("forecolor"),
+                                              int):
+                                    _next_fore = _kp["forecolor"]
+                                    _next_fore_exp = True
+                                elif "fore_color" in _kex and \
+                                        isinstance(
+                                            _kex["fore_color"],
+                                            int):
+                                    _next_fore = _kex["fore_color"]
+                                    _next_fore_exp = True
                                 _kcap = str(_kp.get("caption")
                                             or _k.caption or "")
                                 _ktxt = str(_kp.get("text")
                                             or _kex.get("text")
                                             or "")
+                                # Style=2（DropDownList）下拉
+                                # 設計期顯示名稱：intrinsic
+                                # ComboBox 預設 Text=Name；
+                                # ComboBoxW GT 設計模式加入
+                                # Ambient.DisplayName 項目並選取。
+                                if not _ktxt and not _kcap and \
+                                        _kc.endswith(
+                                            ("ComboBox",
+                                             "ComboBoxW")) and \
+                                        (_kp.get("style") == 2
+                                         or _kex.get("style")
+                                         == 2):
+                                    _ktxt = str(_k.name or "")
                                 _kkids = []
                                 if _kroot is not None:
                                     _kkids = [
@@ -56543,7 +61243,9 @@ def run_gui(
                                         _kroot, _cx0, _cy0,
                                         _cx1 - _cx0,
                                         _cy1 - _cy0,
-                                        _depth + 1, _kp)
+                                        _depth + 1, _kp,
+                                        _next_font, _next_font_exp,
+                                        _next_fore, _next_fore_exp)
                                     if _kcap:
                                         # 巢狀容器 caption 左上
                                         # 標籤（不疊蓋子控件中心）
@@ -56576,8 +61278,38 @@ def run_gui(
                                         _kex,
                                         _kroot or _root,
                                         _kbg, _kfg, _kcap, _ktxt)
+                        _amb_font0 = _uc_props.get("font") \
+                            if isinstance(_uc_props.get("font"),
+                                          dict) else None
+                        _amb_font0_exp = _amb_font0 is not None
+                        if _amb_font0 is None and _uc_root \
+                                is not None and getattr(
+                                    _uc_root, "font_name", None):
+                            _amb_font0 = {
+                                "name": _uc_root.font_name,
+                                "size": getattr(_uc_root,
+                                                "font_size", None),
+                                "weight": getattr(
+                                    _uc_root, "font_weight", None),
+                                "italic": getattr(
+                                    _uc_root, "font_italic", None),
+                                "underline": getattr(
+                                    _uc_root, "font_underline",
+                                    None)}
+                        _amb_fore0 = _uc_props.get("forecolor")
+                        if not isinstance(_amb_fore0, int):
+                            _amb_fore0 = extra.get("fore_color")
+                        _amb_fore0_exp = isinstance(_amb_fore0,
+                                                    int)
+                        if not _amb_fore0_exp and _uc_root \
+                                is not None and isinstance(
+                                    getattr(_uc_root, "fore_color",
+                                            None), int):
+                            _amb_fore0 = _uc_root.fore_color
                         _draw_uc_kids(_uc_root, x, y, w, h, 0,
-                                      _uc_props)
+                                      _uc_props, _amb_font0,
+                                      _amb_font0_exp, _amb_fore0,
+                                      _amb_fore0_exp)
                         # UC 頁籤實例頁籤 Caption 繪製（tabcapcolor/
                         # tabcapfont 真值；多列依 tabs_per_row）
                         _tcaps = extra.get("tab_captions") or []
@@ -58329,12 +63061,13 @@ _R23_PACKER_UNPACK_NOTES = {
               "LZMAT＋unfilter，解析時自動靜態解包；"
               "PE32+ LZMA/.NET 變體僅偵測，"
               "見 unpack_mpress_static）",
-    "PECompact": "僅偵測（detection-only）：真樣本"
-                 "（2.79 fixture、lbop20）stage1 SEH stub、"
-                 "aPLib 解壓主 loader 與 block 表已靜態定位，"
-                 "但 payload 為 PECompact 自訂 LZMA 變體"
-                 "（標準 LZMA 解碼器中段 corrupt），變體"
-                 "細節未驗證，不做假解包",
+    "PECompact": "PECompact 2.x LZMA codec 自動解包"
+                 "（SEH stub→aPLib 主 loader→還原 stub 覆寫"
+                 " bytes→標準 LZMA1 payload＋merged/"
+                 "preprocessed block，解析時自動靜態解包；"
+                 "其他 CODEC plug-in/變體僅偵測"
+                 "（detection-only），"
+                 "見 unpack_pecompact_static）",
     "FSG": "FSG 1.31/1.33/2.0 自動解包（aPLib 多 block，"
            "解析時自動靜態解包；其他變體僅偵測）",
     "MEW": "MEW 11 SE 自動解包（aPPack aPLib 與 LZMA "
@@ -58346,11 +63079,11 @@ _R23_PACKER_UNPACK_NOTES = {
               "＋E8/E9 unfilter＋relocation delta，解析時"
               "自動靜態解包；1.2/未知 stub 僅偵測，"
               "見 unpack_petite_static）",
-    "NSPack": "僅偵測（detection-only）：真樣本"
-              "（2.3 fixture）loader 與 aPLib 變體 stage2 "
-              "已靜態定位，但 stage2 block codec（算術"
-              "編碼系）與參數表佈局未逐版驗證，且區段 raw "
-              "指向 header/重疊，不做假解包",
+    "NSPack": "NSPack 2.3 自動解包（aPLib 變體 stage2"
+              "＋LZMA1 payload＋E8/E9 unfilter，解析時"
+              "自動靜態解包；多 block/其他版本僅偵測"
+              "（detection-only），"
+              "見 unpack_nspack_static）",
 }
 
 
@@ -59692,13 +64425,32 @@ def auto_unpack_packed(data: bytes) -> Optional[Dict[str, Any]]:
                 or f"{_packer} 自動解包失敗"}
     if any(n in sec_names for n in
            ("nsp0", "nsp1", "nsp2", ".nsp0", ".nsp1", ".nsp2")):
+        un = unpack_nspack_static(data)
+        if un.get("ok") and un.get("pe_data"):
+            return {"ok": True, "packer": "NSPack",
+                    "method": un.get("method", "NSPack"),
+                    "pe_data": un["pe_data"],
+                    "notes": un.get("notes", []),
+                    "info": f"已自動解 {un.get('method', 'NSPack')}"
+                            "後解析"}
         return {"ok": False, "packer": "NSPack",
-                "error": _r25_nspack_error(data, ph)}
+                "error": un.get("error")
+                or _r25_nspack_error(data, ph)}
     if b"PECompact2" in data or any(
             n in sec_names for n in
             ("PEC2", "PECompact2", ".pec1", ".pec2")):
+        un = unpack_pecompact_static(data)
+        if un.get("ok") and un.get("pe_data"):
+            return {"ok": True, "packer": "PECompact",
+                    "method": un.get("method", "PECompact"),
+                    "pe_data": un["pe_data"],
+                    "notes": un.get("notes", []),
+                    "info": f"已自動解 "
+                            f"{un.get('method', 'PECompact')}"
+                            "後解析"}
         return {"ok": False, "packer": "PECompact",
-                "error": _r25_pecompact_error(data, ph)}
+                "error": un.get("error")
+                or _r25_pecompact_error(data, ph)}
     _aplib_secs = {".fsg", ".mew", ".upx0", ".upx1",
                    "PEC2", "PECompact2", ".pec1", ".pec2"}
     if _aplib_secs.intersection(sec_names):
@@ -61570,22 +66322,645 @@ def _r25_pecompact_error(data: bytes,
                          hdr: Dict[str, Any]) -> str:
     """PECompact detection-only 原因（第二十五輪 B
     真樣本靜態查證結論，不宣稱解包）。"""
-    return ("PECompact 僅偵測：真樣本（2.79 fixture、"
-            "lbop20）stage1 SEH stub 與 aPLib 解壓主 "
-            "loader、block 表已靜態定位，但 payload 為 "
-            "PECompact 自訂 LZMA 變體（標準 LZMA 解碼器"
-            "於串流中段報 corrupt），變體細節未驗證，"
-            "不做假解包")
+    return ("PECompact 僅偵測：此樣本非已驗證 2.x "
+            "LZMA codec 佈局（其他 CODEC plug-in/變體"
+            "未驗證），不做假解包")
 
 
 def _r25_nspack_error(data: bytes,
                       hdr: Dict[str, Any]) -> str:
     """NSPack detection-only 原因（第二十五輪 B
     真樣本靜態查證結論，不宣稱解包）。"""
-    return ("NSPack 僅偵測：真樣本（2.3 fixture）loader "
-            "與 aPLib 變體 stage2 已靜態定位，但 stage2 "
-            "block codec（算術編碼系）與參數表佈局未逐版"
-            "驗證，且區段 raw 指向 header/重疊，不做假解包")
+    return ("NSPack 僅偵測：此樣本非已驗證 2.3 "
+            "單 block LZMA 佈局（多 block/其他版本"
+            "未驗證），不做假解包")
+
+
+
+# ── 第二十六輪 B：PECompact 2.x LZMA codec 與
+#    NSPack 2.3 LZMA payload 自動解包 ──
+# 證據（真樣本靜態反組譯，樣本絕不執行）：
+# PECompact：EP SEH stub→handler 參數表→aPLib 解壓主
+# loader→PEC_HOST_INFO（0x50 B）+ PEC_BLOCK 陣列
+# （0x1C B/項）。第二十五輪標準 LZMA 中段 corrupt 的
+# 根因不是自訂變體：EP stub 覆寫了壓縮串流中段
+# 0x23 B，原 bytes 存於 host info 指向的 RVA，loader
+# 解碼前先還原；還原後 payload 為標準 LZMA1
+# （props byte=lc+9*lp+45*pb、u32 dict、串流），
+# 2.79 fixture 與 lbop20 皆完整解出且 eof。
+# NSPack：nsp1 loader 入口（pushfd/pushad）→aPLib
+# 變體（gamma 固定 g==2 重用 offset，與既有 aPLib
+# context 語意不同）解壓 stage2→stage2 LZMA wrapper
+# （13 B header：props/dict/inSize/outSize）解 payload。
+# 其他 codec（FFCE/aPLib/JCALG1/BriefLZ 等 PECompact
+# plug-in）與 NSPack 多 block/其他版本未驗證，
+# 維持 detection-only 明示，不做假解包。
+
+
+def _r26_lzma1_decompress(stream: bytes, out_size: int,
+                          props: int,
+                          dict_size: int) -> bytes:
+    """標準 LZMA1 raw 解壓（PECompact/NSPack payload
+    共通；props 編碼 lc+9*lp+45*pb，loader wrapper
+    除法轉寫驗證）。輸出長度恰符才回傳。"""
+    import lzma as _lzma
+    if props > 224:
+        raise ValueError(f"LZMA props 異常: {props}")
+    lc = props % 9
+    lp = (props // 9) % 5
+    pb = props // 45
+    if lc + lp > 4 or pb > 4:
+        raise ValueError(
+            f"LZMA props 異常（lc={lc} lp={lp} pb={pb}）")
+    if not (0 < out_size <= _R24_MAX_IMAGE):
+        raise ValueError(f"LZMA 輸出大小異常: {out_size}")
+    ds = dict_size if 0x1000 <= dict_size <= 0x40000000 \
+        else 1 << 23
+    dec = _lzma.LZMADecompressor(
+        format=_lzma.FORMAT_RAW,
+        filters=[{"id": _lzma.FILTER_LZMA1,
+                  "dict_size": ds, "lc": lc, "lp": lp,
+                  "pb": pb}])
+    try:
+        out = dec.decompress(stream, out_size)
+    except _lzma.LZMAError as e:
+        raise ValueError(f"LZMA1 解壓失敗: {e}")
+    if len(out) != out_size:
+        raise ValueError(
+            f"LZMA1 解壓長度 {len(out)} 與 header "
+            f"{out_size} 不符")
+    return out
+
+
+def _r26_e8_unfilter(image: bytearray, dst_rva: int,
+                     size: int, extra: int,
+                     count_limit: Optional[int] = None,
+                     checksum: bool = False,
+                     sub_operand: bool = False
+                     ) -> Tuple[int, int]:
+    """PECompact/NSPack 共通 E8/E9 unfilter 轉寫。
+
+    掃描 size bytes：byte 為 E8 時 marker=extra 低
+    byte、E9 時 marker=extra 高 byte；次 dword 首
+    byte 等於 marker 才還原（shr ax,8; rol eax,16;
+    xchg al,ah; eax-=掃描偏移）。checksum 模式
+    （PECompact preprocessed block）另累加掃描 byte
+    與每組 dword，與 block checksum 欄位對照。
+    count_limit 給定時（NSPack）還原滿該組數即停；
+    sub_operand 區分兩 loader 減數基準（PECompact
+    減 opcode 偏移、NSPack 減 operand 偏移，皆逐
+    指令轉寫驗證）。
+    回傳 (還原組數, checksum)。"""
+    cks = 0
+    count = 0
+    i = 0
+    while i < size:
+        if count_limit is not None and count >= count_limit:
+            break
+        al = image[dst_rva + i]
+        if checksum:
+            cks = (cks + al) & 0xFFFFFFFF
+        i += 1
+        if al not in (0xE8, 0xE9):
+            continue
+        if i + 4 > size + 4 or dst_rva + i + 4 > len(image):
+            break
+        marker = (extra & 0xFF) if al == 0xE8 \
+            else (extra >> 8) & 0xFF
+        eax = struct.unpack_from(
+            "<I", image, dst_rva + i)[0]
+        if (eax & 0xFF) == marker:
+            eax = (eax & 0xFFFF0000) | ((eax & 0xFFFF) >> 8)
+            eax = ((eax << 16) | (eax >> 16)) & 0xFFFFFFFF
+            eax = (eax & 0xFFFF0000) | ((eax & 0xFF) << 8) \
+                | ((eax >> 8) & 0xFF)
+            eax = (eax - (i if sub_operand else i - 1)) \
+                & 0xFFFFFFFF
+            struct.pack_into("<I", image, dst_rva + i, eax)
+            count += 1
+        if checksum:
+            cks = (cks + eax) & 0xFFFFFFFF
+        i += 4
+    return count, cks
+
+
+def unpack_pecompact_static(data: bytes) -> Dict[str, Any]:
+    """PECompact 2.x 靜態解包（LZMA codec 變體，
+    真樣本驗證：2.79 fixture、lbop20）。
+
+    路徑：EP SEH stub 簽名→handler 參數表→aPLib
+    解壓主 loader→PEC_HOST_INFO/PEC_BLOCK→還原 EP
+    stub 覆寫的 0x23 B 原串流 bytes→encoded block
+    標準 LZMA1 解壓→merged block 搬移→preprocessed
+    E8/E9 unfilter（checksum 對照）。非 LZMA codec
+    （decoder 簽名不符）、overkill/word-write block
+    等未驗證變體回 detection-only 明示。匯入/reloc
+    為自訂表，不重建目錄（揭露）；重建 PE 供靜態
+    解析、不宣稱可執行。"""
+    try:
+        hdr = parse_pe_header_raw(data)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    if hdr["is64"]:
+        return {"ok": False,
+                "error": "PECompact PE32+ 變體未驗證，僅偵測"}
+    notes: List[str] = []
+    blocks: List[Dict[str, Any]] = []
+    try:
+        image = _r24_image_from_packed(data, hdr)
+        ep = hdr["entry_rva"]
+        stub = bytes(image[ep:ep + 0x30])
+        # mov eax,handlerVA; push eax; push fs:[0];
+        # mov fs:[0],esp; xor eax,eax; mov [eax],ecx;
+        # push eax; "PECompact2\0"
+        if len(stub) < 0x23 or stub[0] != 0xB8 or \
+                stub[5:0x18] != bytes.fromhex(
+                    "5064ff350000000064892500000000"
+                    "33c08908") or \
+                stub[0x18:0x23] != b"PECompact2\0":
+            return {"ok": False,
+                    "error": "偵測到 PECompact 簽名但 EP "
+                             "SEH stub 非已驗證 2.x 佈局，"
+                             "僅偵測"}
+        handler_rva = struct.unpack_from("<I", stub, 1)[0] \
+            - hdr["image_base"]
+        if not (0 < handler_rva < len(image) - 0x60):
+            raise ValueError("handler RVA 異常")
+        handler = bytes(image[handler_rva:handler_rva + 0x80])
+        # handler: mov eax,imm; lea ecx,[eax+disp];
+        # mov [ecx+1],eax; ... lea ebx,[eax+disp2]
+        if handler[0] != 0xB8 or handler[5:7] != b"\x8d\x88":
+            return {"ok": False,
+                    "error": "PECompact handler 簽名不符，"
+                             "僅偵測"}
+        imm = struct.unpack_from("<I", handler, 1)[0]
+        lea_idx = handler.find(b"\x8d\x98", 0x20, 0x60)
+        if lea_idx < 0:
+            return {"ok": False,
+                    "error": "PECompact 參數表 lea 未定位，"
+                             "僅偵測"}
+        disp = struct.unpack_from(
+            "<I", handler, lea_idx + 2)[0]
+        params_rva = ((imm + disp) & 0xFFFFFFFF) \
+            - hdr["image_base"]
+        if not (0 < params_rva < len(image) - 0x24):
+            raise ValueError("參數表 RVA 異常")
+        params = [struct.unpack_from(
+            "<I", image, params_rva + i * 4)[0]
+            for i in range(9)]
+        src_rva, alloc_size, entry_off, dec_rva = params[:4]
+        if params[6] != hdr["image_base"]:
+            raise ValueError("參數表 image base 不符")
+        if not (0 < src_rva < len(image)) or \
+                not (0 < alloc_size <= 0x1000000):
+            raise ValueError("loader 來源/大小異常")
+        loader, loader_cons = aplib_decompress_ex(
+            bytes(image[src_rva:]))
+        if len(loader) != alloc_size:
+            raise ValueError(
+                f"主 loader 解壓長度 {len(loader)} 與"
+                f"參數表 {alloc_size} 不符")
+        notes.append(
+            f"aPLib 解壓主 loader {len(loader)} B"
+            f"（串流消耗 {loader_cons} B）")
+        if not (4 <= entry_off < len(loader)):
+            raise ValueError("loader 入口偏移異常")
+        delta = struct.unpack_from(
+            "<I", loader, entry_off - 4)[0]
+        host_off = entry_off - 4 - delta
+        if not (0 <= host_off < len(loader) - 0x50):
+            raise ValueError("PEC_HOST_INFO 偏移異常")
+        host = [struct.unpack_from(
+            "<I", loader, host_off + i * 4)[0]
+            for i in range(0x50 // 4)]
+        struct_size = host[0] & 0xFFFF
+        total_decoders = (host[0] >> 16) & 0xFFFF
+        oep_rva = host[3]
+        working_size = host[0x2C // 4]
+        decode_array_off = host[0x30 // 4]
+        num_blocks = host[0x3C // 4]
+        stub_rva = host[0x40 // 4]
+        orig_bytes_rva = host[0x44 // 4]
+        new_entry_flag = host[0x48 // 4]
+        if struct_size != 0x50 or total_decoders < 1 or \
+                not (1 <= num_blocks <= 256) or \
+                host_off + 0x50 + num_blocks * 0x1C \
+                > len(loader):
+            raise ValueError("PEC_HOST_INFO 欄位異常")
+        # decoder 陣列：host_off-decode_array_off 起
+        # dword 偏移表（0 結尾），decoder 入口為跳板
+        array_off = host_off - decode_array_off
+        if not (0 <= array_off < len(loader) - 4):
+            raise ValueError("decoder 陣列偏移異常")
+        dec_entry = struct.unpack_from(
+            "<I", loader, array_off)[0]
+        dec_region = loader[array_off:host_off]
+        # LZMA codec 簽名：LzmaDecode prob 數常數
+        # 0x300<<(lc+lp)+0x736 與 wrapper props 除法
+        if dec_entry >= len(dec_region) or \
+                b"\xb8\x00\x03\x00\x00" not in dec_region or \
+                b"\x05\x36\x07\x00\x00" not in dec_region:
+            return {"ok": False,
+                    "error": "PECompact decoder 非已驗證 "
+                             "LZMA codec（其他 CODEC "
+                             "plug-in 未驗證），僅偵測"}
+        notes.append(
+            f"PEC_HOST_INFO OEP RVA 0x{oep_rva:X}、"
+            f"block {num_blocks}、decoder {total_decoders}"
+            "（LZMA codec 簽名驗證）")
+        # 還原 EP stub 覆寫的原串流 bytes（0x23 B）；
+        # 未還原時標準 LZMA 於串流中段 corrupt，
+        # 此為第二十五輪誤判自訂變體的根因。
+        if new_entry_flag != 1 and orig_bytes_rva and \
+                stub_rva:
+            if orig_bytes_rva + 0x23 > len(image) or \
+                    stub_rva + 0x23 > len(image):
+                raise ValueError("原 bytes RVA 異常")
+            image[stub_rva:stub_rva + 0x23] = \
+                image[orig_bytes_rva:orig_bytes_rva + 0x23]
+            notes.append(
+                f"還原 EP stub 覆寫的 0x23 B 原串流 "
+                f"bytes（RVA 0x{orig_bytes_rva:X}→"
+                f"0x{stub_rva:X}）")
+        pec_blocks = []
+        for i in range(num_blocks):
+            o = host_off + 0x50 + i * 0x1C
+            f = [struct.unpack_from("<I", loader, o + j * 4)[0]
+                 for j in range(7)]
+            pec_blocks.append({
+                "dst": f[0], "src": f[1], "size": f[2],
+                "out_size": f[3], "flags": f[4] & 0xFFFF,
+                "extra": (f[4] >> 16) & 0xFFFF,
+                "checksum": f[5],
+                "decoder_index": (f[6] >> 16) & 0xFFFF})
+        # 1) encoded block（flags 0x10）：LZMA1 解壓
+        for i, b in enumerate(pec_blocks):
+            if not (b["flags"] & 0x10):
+                continue
+            if b["checksum"] != 0:
+                return {"ok": False,
+                        "error": "PECompact encoded block "
+                                 "overkill 非零變體未驗證，"
+                                 "僅偵測"}
+            src = b["src"]
+            if src + 9 > len(image):
+                raise ValueError(f"block{i} 來源 RVA 異常")
+            out_size = struct.unpack_from(
+                "<I", image, src)[0]
+            props = image[src + 4]
+            dict_size = struct.unpack_from(
+                "<I", image, src + 5)[0]
+            if b["out_size"] and out_size != b["out_size"]:
+                raise ValueError(
+                    f"block{i} 解壓大小欄位不一致")
+            blob = _r26_lzma1_decompress(
+                bytes(image[src + 9:src + 9 + b["size"]]),
+                out_size, props, dict_size)
+            _r24_put_block(image, src, blob)
+            blocks.append({
+                "dest_rva": src, "unpacked_size": out_size,
+                "stream_rva": src, "flags": b["flags"],
+                "sha256": hashlib.sha256(blob).hexdigest()})
+            notes.append(
+                f"encoded block{i} LZMA1 解壓 {out_size} B"
+                f"（props {props}、dict 0x{dict_size:X}）"
+                f"至 RVA 0x{src:X}")
+        # 2) merged block（flags 0x02）：經暫存搬移、
+        #    來源清零（與 loader 相同順序）
+        for i, b in enumerate(pec_blocks):
+            if not (b["flags"] & 0x02):
+                continue
+            if b["src"] + b["size"] > len(image) or \
+                    b["dst"] + b["size"] > _R24_MAX_IMAGE:
+                raise ValueError(f"block{i} 搬移範圍異常")
+            tmp = bytes(image[b["src"]:b["src"] + b["size"]])
+            image[b["src"]:b["src"] + b["size"]] = \
+                b"\0" * b["size"]
+            _r24_put_block(image, b["dst"], tmp)
+            blocks.append({
+                "dest_rva": b["dst"],
+                "unpacked_size": b["size"],
+                "stream_rva": b["src"], "flags": b["flags"],
+                "sha256": hashlib.sha256(tmp).hexdigest()})
+            notes.append(
+                f"merged block{i} 搬移 {b['size']} B"
+                f"（RVA 0x{b['src']:X}→0x{b['dst']:X}）")
+        # 3) preprocessed block（flags 0x08 E8/E9、
+        #    0x200 word-write 未驗證）
+        for i, b in enumerate(pec_blocks):
+            if b["flags"] & 0x200:
+                return {"ok": False,
+                        "error": "PECompact word-write "
+                                 "preprocessed block 變體"
+                                 "未驗證，僅偵測"}
+            if not (b["flags"] & 0x08):
+                continue
+            if b["dst"] + b["size"] > len(image):
+                raise ValueError(f"block{i} unfilter 範圍異常")
+            count, cks = _r26_e8_unfilter(
+                image, b["dst"], b["size"], b["extra"],
+                checksum=True)
+            if b["checksum"] and cks != b["checksum"]:
+                raise ValueError(
+                    f"block{i} unfilter checksum 不符"
+                    f"（0x{cks:08X} != "
+                    f"0x{b['checksum']:08X}）")
+            notes.append(
+                f"preprocessed block{i} E8/E9 unfilter "
+                f"{count} 組（checksum 0x{cks:08X} 對照"
+                "通過）")
+        unknown = [b["flags"] for b in pec_blocks
+                   if not (b["flags"] & (0x10 | 0x02 | 0x08))]
+        if unknown:
+            return {"ok": False,
+                    "error": "PECompact 未知 block flags "
+                             + ",".join(hex(x) for x in unknown)
+                             + "，僅偵測"}
+        notes.append(
+            "匯入/reloc 為 PECompact 自訂表，import/reloc "
+            "目錄不重建、清零揭露")
+        pe_data = _r24_rebuild_pe(
+            data, hdr, bytes(image), oep_rva, notes)
+        return {"ok": True, "method": "PECompact 2.x LZMA",
+                "pe_data": pe_data, "image": bytes(image),
+                "notes": notes, "oep_rva": oep_rva,
+                "blocks": blocks,
+                "loader_size": len(loader),
+                "loader_consumed": loader_cons,
+                "host_info_offset": host_off}
+    except (ValueError, struct.error) as e:
+        return {"ok": False,
+                "error": f"PECompact 解包失敗: {e}"}
+
+
+def _r26_nsp_aplib_decompress(stream: bytes,
+                              max_out: int = 0x1000000
+                              ) -> Tuple[bytes, int]:
+    """NSPack stage1 aPLib 變體解壓（loader stub
+    逐指令轉寫）。
+
+    與既有 aplib_decompress 的差異：normal match
+    gamma 固定等於 2 時重用上一 offset（無 context
+    區分），offset=(gamma-3)<<8|byte，length=gamma
+    加距離 bonus（<128 或 >=32000 時 +2、>=1280
+    時 +1）；short match/111 語意相同。回傳
+    (解壓 bytes, 串流消耗 bytes)，結束標記驗證。"""
+    if not stream:
+        raise ValueError("NSPack aPLib 串流為空")
+    esi = 1
+    out = bytearray(stream[:1])
+    tag = 0
+    tag_bits = 0
+    last_off = 0
+
+    def getbit():
+        nonlocal esi, tag, tag_bits
+        if tag_bits == 0:
+            if esi >= len(stream):
+                raise ValueError("NSPack aPLib 串流截斷")
+            tag = stream[esi]
+            esi += 1
+            tag_bits = 8
+        tag_bits -= 1
+        return (tag >> tag_bits) & 1
+
+    def getbyte():
+        nonlocal esi
+        if esi >= len(stream):
+            raise ValueError("NSPack aPLib 串流截斷")
+        b = stream[esi]
+        esi += 1
+        return b
+
+    def gamma():
+        v = 1
+        while True:
+            v = v * 2 + getbit()
+            if getbit() == 0:
+                return v
+            if v > 0x1000000:
+                raise ValueError("NSPack aPLib gamma 異常")
+
+    def copy_match(off, length):
+        if off <= 0 or off > len(out):
+            raise ValueError(
+                f"NSPack aPLib offset {off} 超出已解壓 "
+                f"{len(out)} B")
+        if len(out) + length > max_out:
+            raise ValueError("NSPack aPLib 輸出超過上限")
+        for _ in range(length):
+            out.append(out[-off])
+
+    while True:
+        if getbit() == 0:
+            out.append(getbyte())
+            continue
+        if getbit() == 0:
+            g = gamma()
+            if g == 2:
+                copy_match(last_off, gamma())
+            else:
+                off = ((g - 3) << 8) | getbyte()
+                length = gamma()
+                if off >= 32000 or off < 128:
+                    length += 2
+                elif off >= 1280:
+                    length += 1
+                last_off = off
+                copy_match(off, length)
+            continue
+        if getbit() == 0:
+            b = getbyte()
+            off = b >> 1
+            if off == 0:
+                break
+            last_off = off
+            copy_match(off, 2 + (b & 1))
+            continue
+        off = 0
+        for _ in range(4):
+            off = off * 2 + getbit()
+        if off == 0:
+            out.append(0)
+        else:
+            copy_match(off, 1)
+    return bytes(out), esi
+
+
+def unpack_nspack_static(data: bytes) -> Dict[str, Any]:
+    """NSPack 2.3 靜態解包（LZMA payload，真樣本
+    驗證：2.3 fixture）。
+
+    路徑：nsp1 loader 入口簽名（pushfd/pushad）→
+    參數表→aPLib 變體解壓 stage2（消耗恰至 payload
+    block 表）→stage2 LZMA wrapper 簽名驗證→payload
+    13 B header 標準 LZMA1 解壓→E8/E9 unfilter
+    （組數由參數表給定）。多 block、其他版本/stub
+    佈局未驗證，維持 detection-only 明示。匯入/
+    reloc 為自訂表，不重建目錄（揭露）；重建 PE
+    供靜態解析、不宣稱可執行。"""
+    try:
+        hdr = parse_pe_header_raw(data)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    if hdr["is64"]:
+        return {"ok": False,
+                "error": "NSPack PE32+ 變體未驗證，僅偵測"}
+    notes: List[str] = []
+    try:
+        image = _r24_image_from_packed(data, hdr)
+        # loader 入口：pushfd; pushad; call +0; pop ebp;
+        # mov eax,7; sub ebp,eax
+        sig = bytes.fromhex(
+            "9c60e8000000005db8070000002be8")
+        # 入口簽名可能在 nsp0 raw 重疊區重複出現，
+        # 以參數表 loader 入口欄位逐一驗證取真入口
+        entry_rva = None
+        params = None
+        pos = 0
+        img_bytes = bytes(image)
+        while True:
+            cand = img_bytes.find(sig, pos)
+            if cand < 0:
+                break
+            if cand >= 0x178:
+                cand_params = [struct.unpack_from(
+                    "<I", image, cand - 0x178 + i * 4)[0]
+                    for i in range(0x90 // 4)]
+                if cand_params[0x10 // 4] == cand:
+                    entry_rva = cand
+                    params = cand_params
+                    break
+            pos = cand + 1
+        if entry_rva is None or params is None:
+            return {"ok": False,
+                    "error": "偵測到 NSPack 區段但 loader "
+                             "入口非已驗證 2.3 佈局，僅偵測"}
+        loader = bytes(image[entry_rva:entry_rva + 0x600])
+        # stage2 來源：call +0; pop ebx; mov ecx,imm;
+        # add ebx,ecx; push eax; push ebx; call decoder
+        m = loader.find(bytes.fromhex(
+            "e8000000005bb9"))
+        if m < 0 or loader[m + 11:m + 16] != \
+                bytes.fromhex("03d95053e8"):
+            return {"ok": False,
+                    "error": "NSPack stage2 來源簽名未定位，"
+                             "僅偵測"}
+        imm = struct.unpack_from("<I", loader, m + 7)[0]
+        stage2_src = entry_rva + m + 5 + imm
+        # stage2 入口偏移：add eax,imm; call eax
+        m2 = loader.find(b"\x05", 0x80)
+        stage2_entry = None
+        while 0 <= m2 < len(loader) - 7:
+            if loader[m2 + 5:m2 + 7] == b"\xff\xd0":
+                stage2_entry = struct.unpack_from(
+                    "<I", loader, m2 + 1)[0]
+                break
+            m2 = loader.find(b"\x05", m2 + 1)
+        if stage2_entry is None or \
+                not (0 < stage2_src < len(image)):
+            return {"ok": False,
+                    "error": "NSPack stage2 入口/來源異常，"
+                             "僅偵測"}
+        stage2, stage2_cons = _r26_nsp_aplib_decompress(
+            bytes(image[stage2_src:]))
+        notes.append(
+            f"aPLib 變體解壓 stage2 {len(stage2)} B"
+            f"（串流消耗 {stage2_cons} B）")
+        if stage2_entry + 0x20 > len(stage2) or \
+                stage2[stage2_entry:stage2_entry + 11] != \
+                bytes.fromhex(
+                    "558bec83ec10578bf98a0f") or \
+                b"\xbb\x00\x03\x00\x00" not in stage2 or \
+                b"\x6c\x0e\x00\x00" not in stage2:
+            return {"ok": False,
+                    "error": "NSPack stage2 非已驗證 LZMA "
+                             "wrapper，僅偵測"}
+        block_hdr_rva = entry_rva + params[0]
+        if block_hdr_rva + 4 > len(image) or \
+                struct.unpack_from(
+                    "<I", image, block_hdr_rva)[0] != 0:
+            return {"ok": False,
+                    "error": "NSPack 多 block 變體未驗證，"
+                             "僅偵測"}
+        if stage2_src + stage2_cons != block_hdr_rva:
+            notes.append(
+                "stage2 串流消耗與 payload block 表位置"
+                "不一致（揭露）")
+        payload_src = block_hdr_rva + 4
+        dst_rva = params[0x84 // 4]
+        if payload_src + 13 > len(image) or \
+                not (0 < dst_rva < _R24_MAX_IMAGE):
+            raise ValueError("payload 來源/目的異常")
+        props = image[payload_src]
+        dict_size = struct.unpack_from(
+            "<I", image, payload_src + 1)[0]
+        in_size = struct.unpack_from(
+            "<I", image, payload_src + 5)[0]
+        out_size = struct.unpack_from(
+            "<I", image, payload_src + 9)[0]
+        blob = _r26_lzma1_decompress(
+            bytes(image[payload_src + 13:
+                        payload_src + 13 + in_size + 16]),
+            out_size, props, dict_size)
+        _r24_put_block(image, dst_rva, blob)
+        notes.append(
+            f"payload LZMA1 解壓 {out_size} B（props "
+            f"{props}、dict 0x{dict_size:X}）至 RVA "
+            f"0x{dst_rva:X}")
+        # E8/E9 unfilter：目的/組數/marker 由參數表
+        unf_dst = params[0x40 // 4]
+        unf_count = params[0x48 // 4]
+        unf_extra = params[0x50 // 4] & 0xFFFF
+        count = 0
+        if unf_count:
+            if unf_dst + out_size > len(image):
+                raise ValueError("unfilter 範圍異常")
+            count, _cks = _r26_e8_unfilter(
+                image, unf_dst, out_size, unf_extra,
+                count_limit=unf_count, sub_operand=True)
+            if count != unf_count:
+                raise ValueError(
+                    f"E8/E9 unfilter 組數 {count} 與參數表"
+                    f" {unf_count} 不符")
+            notes.append(
+                f"E8/E9 unfilter {count} 組（參數表組數"
+                "對照通過）")
+        # OEP：popad; popfd; jmp rel32（loader 尾端）
+        oep_rva = None
+        tail = loader.find(bytes.fromhex("619de9"))
+        if tail >= 0:
+            rel = struct.unpack_from(
+                "<i", loader, tail + 3)[0]
+            cand = entry_rva + tail + 7 + rel
+            if 0 < cand < hdr["size_of_image"]:
+                oep_rva = cand
+        if oep_rva is None:
+            notes.append("OEP 未由 loader jmp 定位（揭露）")
+        else:
+            notes.append(f"OEP RVA 0x{oep_rva:X}"
+                         "（loader 尾端 jmp 驗證）")
+        notes.append(
+            "匯入/reloc 為 NSPack 自訂表，import/reloc "
+            "目錄不重建、清零揭露；原區段邊界遺失，"
+            "重建沿用加殼檔區段表")
+        pe_data = _r24_rebuild_pe(
+            data, hdr, bytes(image), oep_rva, notes)
+        return {"ok": True, "method": "NSPack 2.3 LZMA",
+                "pe_data": pe_data, "image": bytes(image),
+                "notes": notes, "oep_rva": oep_rva,
+                "blocks": [{
+                    "dest_rva": dst_rva,
+                    "unpacked_size": out_size,
+                    "stream_rva": payload_src,
+                    "sha256": hashlib.sha256(
+                        blob).hexdigest()}],
+                "stage2_size": len(stage2),
+                "stage2_consumed": stage2_cons,
+                "unfilter_count": count}
+    except (ValueError, struct.error) as e:
+        return {"ok": False,
+                "error": f"NSPack 解包失敗: {e}"}
 
 
 # ── .NET metadata 基礎解析（ECMA-335 靜態，不執行、不需 runtime）──
@@ -63229,6 +68604,19 @@ def format_dotnet_il_text(result: Dict[str, Any],
             lines.append(f"  // 錯誤: {err}")
     lines.append("")
     lines.append(result["note"])
+    lines.append(
+        f"known 名稱還原：type {stats.get('known_type_resolved', 0)}"
+        f"/{stats.get('known_type_refs', 0)}、property "
+        f"{stats.get('known_property_resolved', 0)}"
+        f"/{stats.get('known_property_refs', 0)}、string "
+        f"{stats.get('known_string_resolved', 0)}"
+        f"/{stats.get('known_string_refs', 0)}、serializer "
+        f"{stats.get('serializer_resolved', 0)}"
+        f"/{stats.get('serializer_refs', 0)}；XAML "
+        f"{stats.get('xaml_lines', 0)} 行含未解 known id "
+        f"{stats.get('xaml_lines_with_unresolved_known', 0)} 行；"
+        f"靜態成員未解 "
+        f"{stats.get('extension_static_unresolved', 0)} 處")
     return "\n".join(lines)
 
 
@@ -67319,6 +72707,7 @@ def analyze_dotnet_lambdas(data: bytes, max_lambdas=None
             })
     # ldftn 建立點掃描（全方法解碼；只記 lambda 目標）
     creation_total = 0
+    delegate_typed_sites = 0
     cached_field_refs = 0
     for rid, vals in enumerate(ctx["rows"].get(6, []), start=1):
         if not vals[0]:
@@ -67330,10 +72719,28 @@ def analyze_dotnet_lambdas(data: bytes, max_lambdas=None
                 target = ins["token"] & 0xFFFFFF
                 if (ins["token"] >> 24) == 0x06 \
                         and target in lambda_rids:
+                    # 第二十六輪 A：ldftn 後接 newobj 的
+                    # delegate 型別（建立點證據）
+                    delegate_type = None
+                    _ins_list = method["instructions"]
+                    _idx = _ins_list.index(ins)
+                    for _y in _ins_list[_idx + 1:_idx + 4]:
+                        if _y["opcode"] == "nop":
+                            continue
+                        if _y["opcode"] == "newobj" \
+                                and "token" in _y:
+                            _created = _r23b_resolve_token(
+                                ctx, _y["token"])
+                            delegate_type = _created.get(
+                                "parent")
+                        break
+                    if delegate_type:
+                        delegate_typed_sites += 1
                     lambda_rids[target]["creation_sites"].append({
                         "in_method": method["name"],
                         "in_type": method["type"],
                         "offset": ins["offset"],
+                        "delegate_type": delegate_type,
                     })
                     creation_total += 1
             elif ins["opcode"] in ("ldsfld", "stsfld") \
@@ -67344,6 +72751,10 @@ def analyze_dotnet_lambdas(data: bytes, max_lambdas=None
     lambdas = []
     for rid in sorted(lambda_rids):
         lam = lambda_rids[rid]
+        lam["delegate_types"] = sorted({
+            site["delegate_type"]
+            for site in lam["creation_sites"]
+            if site.get("delegate_type")})
         if lam["rva"] and (max_lambdas is None
                            or len(lambdas) < max_lambdas):
             method = _r23b_decode_method_body(ctx, rid)
@@ -67373,7 +72784,11 @@ def analyze_dotnet_lambdas(data: bytes, max_lambdas=None
                 [f"// lambda 還原（推定）：{lam['owner_type']}::"
                  f"{lam['name']}，來源方法 "
                  f"{lam['source_method']}，建立點 "
-                 f"{len(lam['creation_sites'])}",
+                 f"{len(lam['creation_sites'])}"
+                 + (f"，delegate 型別 "
+                    f"{', '.join(lam['delegate_types'])}"
+                    "（建立點證實）"
+                    if lam["delegate_types"] else ""),
                  f"({params}) => /*回傳 {msig['return_type']}*/",
                  "{"] + body + ["}"])
             lam["decl"] = decl
@@ -67391,6 +72806,10 @@ def analyze_dotnet_lambdas(data: bytes, max_lambdas=None
         "cached_delegate_fields": sum(
             len(d["cached_delegate_fields"])
             for d in display_classes),
+        "delegate_typed_creation_sites": delegate_typed_sites,
+        "lambdas_with_delegate_type": sum(
+            1 for lam in lambdas
+            if lam.get("delegate_types")),
     }
     return {
         "is_dotnet": True,
@@ -67399,8 +72818,9 @@ def analyze_dotnet_lambdas(data: bytes, max_lambdas=None
         "lambdas": lambdas, "local_functions": local_functions,
         "display_classes": display_classes, "stats": stats,
         "note": ("lambda/closure 還原基礎（推定）：方法名/DisplayClass/"
-                 "快取欄位/ldftn 建立點為證據；捕捉變數原名以欄位名"
-                 "為準，delegate 型別推論未做"),
+                 "快取欄位/ldftn 建立點為證據；建立點 delegate 型別"
+                 "已對應（第二十六輪 A，完整推論見 "
+                 "--dotnet-delegate）；捕捉變數原名以欄位名為準"),
     }
 
 
@@ -67833,13 +73253,34 @@ def _r25a_resource_value(blob, pos, code):
 def parse_baml(blob: bytes) -> Dict[str, Any]:
     """BAML 記錄串流解析子集 -> XAML 樹。
 
-    known type/property 負 id 未對照名稱表（KnownType#N 明標）；
-    PropertyCustom 緊湊值未解碼。"""
+    known type/property 負 id 以第二十六輪 A 名稱表對照
+    （759 type / 268 property，見 _R26A_BAML_KNOWN_*）；
+    表外 id 仍以 KnownType#N / KnownProperty#N 明標。
+    PropertyCustom 緊湊值以第二十七輪 A 解碼器還原
+    （DependencyProperty/Brush/Path/Point 等 serializer，
+    未支援者明標未解碼）；靜態成員（x:Static）正 id 查
+    AttributeInfo 成員表、負 id 查系統資源表。"""
     result: Dict[str, Any] = {
         "ok": False, "records": 0, "record_counts": {},
         "assemblies": {}, "types": {}, "attributes": {},
         "strings": {}, "tree": None, "xaml_lines": [],
         "errors": [], "elements": 0, "properties": 0,
+        "known_name_stats": {
+            "known_type_refs": 0, "known_type_resolved": 0,
+            "known_property_refs": 0,
+            "known_property_resolved": 0,
+            "known_string_refs": 0, "known_string_resolved": 0,
+            "serializer_refs": 0, "serializer_resolved": 0,
+            "extension_static_unresolved": 0,
+            "custom_total": 0, "custom_decoded": 0,
+            "custom_undecoded": 0, "custom_by_serializer": {},
+            "static_member_refs": 0,
+            "static_member_resolved": 0,
+            "static_member_unresolved": 0,
+            "system_resource_refs": 0,
+            "system_resource_resolved": 0,
+            "system_resource_resource_block": 0,
+        },
     }
     if len(blob) < 28:
         result["errors"].append("BAML 太短")
@@ -67863,21 +73304,111 @@ def parse_baml(blob: bytes) -> Dict[str, Any]:
                             "text": []}
     stack = [root]
 
+    kstats = result["known_name_stats"]
+
     def type_name(tid):
         if tid >= 0:
             return types.get(tid, f"Type#{tid}")
+        kstats["known_type_refs"] += 1
+        name = _r26a_baml_known_type_name(tid)
+        if name:
+            kstats["known_type_resolved"] += 1
+            return name
         return f"KnownType#{-tid}"
 
     def attr_name(pid):
         if pid >= 0:
             info = attributes.get(pid)
             return info["name"] if info else f"Property#{pid}"
+        kstats["known_property_refs"] += 1
+        known = _r26a_baml_known_property(pid)
+        if known:
+            kstats["known_property_resolved"] += 1
+            owner, prop = known
+            # 附屬屬性（Grid.Row/DockPanel.Dock）保留 Owner.
+            # 前綴；繼承的 DependencyProperty 只寫屬性名
+            # （XAML 慣例，owner 全名見 ContentProperty 註記）
+            if owner in ("Grid", "DockPanel"):
+                return f"{owner}.{prop}"
+            return prop
         return f"KnownProperty#{-pid}"
+
+    def known_property_full(pid):
+        known = _r26a_baml_known_property(pid)
+        if known:
+            kstats["known_property_refs"] += 1
+            kstats["known_property_resolved"] += 1
+            return f"{known[0]}.{known[1]}"
+        if pid < 0:
+            kstats["known_property_refs"] += 1
+            return f"KnownProperty#{-pid}"
+        info = attributes.get(pid)
+        return info["name"] if info else f"Property#{pid}"
 
     def string_value(sid):
         if sid >= 0:
             return strings.get(sid, f"String#{sid}")
-        return { -1: "Name", -2: "Uid"}.get(sid, f"String#{sid}")
+        kstats["known_string_refs"] += 1
+        name = _R26A_BAML_KNOWN_STRINGS.get(sid)
+        if name:
+            kstats["known_string_resolved"] += 1
+            return name
+        return f"String#{sid}"
+
+    def type_name_plain(tid):
+        """不計數型別名（PropertyCustom 內部 id 用）。"""
+        if tid >= 0:
+            return types.get(tid)
+        return _r26a_baml_known_type_name(tid)
+
+    def property_name_plain(pid):
+        """不計數屬性全名 Owner.Prop（同上）。"""
+        if pid >= 0:
+            info = attributes.get(pid)
+            if not info:
+                return None
+            owner = type_name_plain(info["owner_type_id"])
+            if owner:
+                short = owner.split(".")[-1].split("+")[-1]
+                return f"{short}.{info['name']}"
+            return info["name"]
+        known = _r26a_baml_known_property(pid)
+        if known:
+            return f"{known[0]}.{known[1]}"
+        return None
+
+    def static_member_name(vid):
+        """靜態成員 id -> (文字, 是否還原)。
+
+        正 id = AttributeInfo 成員（owner 型別 + 成員名）；
+        負 id = 系統資源（SystemColors/Fonts/Parameters/
+        主題樣式鍵，見 _r27a_system_resource_name）。
+        """
+        kstats["static_member_refs"] += 1
+        if vid >= 0:
+            info = attributes.get(vid)
+            if info:
+                owner = type_name_plain(info["owner_type_id"])
+                if owner:
+                    short = owner.split(".")[-1].split("+")[-1]
+                    kstats["static_member_resolved"] += 1
+                    return f"{short}.{info['name']}", True
+            kstats["static_member_unresolved"] += 1
+            kstats["extension_static_unresolved"] += 1
+            return f"Member#{vid}", False
+        kstats["system_resource_refs"] += 1
+        resolved = _r27a_system_resource_name(vid)
+        if resolved:
+            name, kind = resolved
+            kstats["static_member_resolved"] += 1
+            kstats["system_resource_resolved"] += 1
+            if kind == "resource":
+                kstats["system_resource_resource_block"] += 1
+                return f"{name} /*資源本身，推定偏移*/", True
+            return name, True
+        kstats["static_member_unresolved"] += 1
+        kstats["extension_static_unresolved"] += 1
+        return f"Member#{vid}", False
 
     def current():
         return stack[-1]
@@ -67887,7 +73418,16 @@ def parse_baml(blob: bytes) -> Dict[str, Any]:
         return node
 
     def set_attr(name, value):
-        current()["attributes"][name] = value
+        # 同一元素重複屬性記錄不靜默覆蓋：首值入 attributes，
+        # 後續同名值保序存 duplicate_attributes，渲染時一併
+        # 輸出（來源若真有重複屬性，XAML 形式雖不合法，
+        # 但反編譯證據不遺失）。
+        node = current()
+        if name in node["attributes"]:
+            node.setdefault("duplicate_attributes",
+                            []).append([name, value])
+        else:
+            node["attributes"][name] = value
         result["properties"] += 1
 
     def read_i16(p):
@@ -67946,8 +73486,9 @@ def parse_baml(blob: bytes) -> Dict[str, Any]:
                           "PropertyIListStart",
                           "PropertyIDictionaryStart"):
                 pid, pos = read_i16(pos)
-                node = {"element": f"{current()['element']}."
-                        f"{attr_name(pid)}",
+                _an = attr_name(pid)
+                node = {"element": _an if "." in _an else
+                        f"{current()['element']}.{_an}",
                         "property_element": True,
                         "attributes": {}, "children": [],
                         "text": []}
@@ -67964,7 +73505,8 @@ def parse_baml(blob: bytes) -> Dict[str, Any]:
                 current()["attributes"]["x:Type"] = type_name(tid)
             elif name == "ContentProperty":
                 pid, pos = read_i16(pos)
-                current()["content_property"] = attr_name(pid)
+                current()["content_property"] = \
+                    known_property_full(pid)
             elif name == "ConnectionId":
                 cid, pos = read_i32(pos)
                 current()["connection_id"] = cid
@@ -67992,20 +73534,63 @@ def parse_baml(blob: bytes) -> Dict[str, Any]:
                 ext_id, pos = read_i16(pos)
                 vid, pos = read_i16(pos)
                 ext_tid = -(ext_id & 0x0FFF)
-                if ext_id & 0x4000:
+                ext_name = type_name(ext_tid)
+                # XAML 慣例：{StaticResource} 省略 Extension
+                # 後綴；Static/Type 為 x: 命名空間擴充
+                if ext_name == "StaticExtension":
+                    ext_short = "x:Static"
+                elif ext_name == "TypeExtension":
+                    ext_short = "x:Type"
+                else:
+                    ext_short = ext_name[:-9] \
+                        if ext_name.endswith("Extension") \
+                        and len(ext_name) > 9 else ext_name
+                if ext_name == "TemplateBindingExtension":
+                    # TemplateBinding 的值是 DependencyProperty
+                    # 成員 id（負=known property、正=
+                    # AttributeInfo），與靜態旗標無關
+                    if True:
+                        if vid < 0:
+                            known = _r26a_baml_known_property(vid)
+                            kstats["known_property_refs"] += 1
+                            if known:
+                                kstats[
+                                    "known_property_resolved"] += 1
+                                value = known[1]
+                            else:
+                                value = f"KnownProperty#{-vid}"
+                        else:
+                            info = attributes.get(vid)
+                            value = (info["name"] if info
+                                     else f"Property#{vid}")
+                elif ext_name == "StaticExtension":
+                    # 值為靜態成員 id（正=AttributeInfo 成員、
+                    # 負=系統資源鍵）
+                    value, _ok = static_member_name(vid)
+                elif ext_name == "TypeExtension":
                     value = type_name(vid)
+                elif ext_id & 0x4000:
+                    # 值為型別 id（資源鍵為型別）
+                    value = f"{{x:Type {type_name(vid)}}}"
                 elif ext_id & 0x2000:
-                    value = string_value(vid)
+                    # 值為靜態成員 id（資源鍵為 x:Static）
+                    member, _ok = static_member_name(vid)
+                    value = f"{{x:Static {member}}}"
                 else:
                     value = string_value(vid)
                 set_attr(attr_name(pid),
-                         f"{{{type_name(ext_tid)} {value}}}")
+                         f"{{{ext_short} {value}}}")
             elif name == "OptimizedStaticResource":
                 flags = blob[pos]
                 pos += 1
                 vid, pos = read_i16(pos)
-                key = (type_name(vid) if flags & 1
-                       else string_value(vid))
+                if flags & 1:
+                    key = f"{{x:Type {type_name(vid)}}}"
+                elif flags & 2:
+                    member, _ok = static_member_name(vid)
+                    key = f"{{x:Static {member}}}"
+                else:
+                    key = string_value(vid)
                 add_child({"element": "(static-resource-key)",
                            "attributes": {"key": key},
                            "children": [], "text": []})
@@ -68078,10 +73663,51 @@ def parse_baml(blob: bytes) -> Dict[str, Any]:
                     pid, p = read_i16(p)
                     serializer, p = read_i16(p)
                     nbytes = max(0, rec_end - p)
-                    set_attr(attr_name(pid),
-                             f"/*custom serializer "
-                             f"{type_name(serializer & 0x3FFF)}, "
-                             f"{nbytes} bytes 未解碼*/")
+                    # serializer id：正值為 known type id
+                    # （0x4000 為 value-is-type 旗標），負值
+                    # 為 known type 負 id；表外明標未解。
+                    kstats["serializer_refs"] += 1
+                    ser_id = serializer & 0x3FFF
+                    if serializer < 0:
+                        ser_name = _r26a_baml_known_type_name(
+                            serializer)
+                    elif 1 <= ser_id <= len(
+                            _R26A_BAML_KNOWN_TYPES):
+                        ser_name = _R26A_BAML_KNOWN_TYPES[
+                            ser_id - 1]
+                    else:
+                        ser_name = None
+                    if ser_name:
+                        kstats["serializer_resolved"] += 1
+                    payload = blob[p:rec_end]
+                    decoded_text, decoded = \
+                        _r27a_baml_decode_custom(
+                            ser_name, serializer, payload,
+                            type_name_plain, property_name_plain)
+                    kstats["custom_total"] += 1
+                    by_ser = kstats["custom_by_serializer"] \
+                        .setdefault(ser_name or f"Type#{ser_id}",
+                                    {"total": 0, "decoded": 0})
+                    by_ser["total"] += 1
+                    if decoded:
+                        kstats["custom_decoded"] += 1
+                        by_ser["decoded"] += 1
+                        set_attr(
+                            attr_name(pid),
+                            f"{decoded_text} /*custom "
+                            f"serializer {ser_name}*/")
+                    elif decoded_text:
+                        kstats["custom_undecoded"] += 1
+                        set_attr(
+                            attr_name(pid),
+                            f"{decoded_text} /*custom "
+                            f"serializer {ser_name}*/")
+                    else:
+                        kstats["custom_undecoded"] += 1
+                        set_attr(attr_name(pid),
+                                 f"/*custom serializer "
+                                 f"{ser_name or f'Type#{ser_id}'}, "
+                                 f"{nbytes} bytes 未解碼*/")
                 elif name == "Text":
                     text, p = read_str(p)
                     current()["text"].append(text or "")
@@ -68172,6 +73798,9 @@ def _r25a_baml_xaml_lines(root):
         attrs = "".join(
             f' {k}="{esc(v)}"'
             for k, v in node["attributes"].items())
+        attrs += "".join(
+            f' {k}="{esc(v)}"'
+            for k, v in node.get("duplicate_attributes") or [])
         extra = ""
         if "connection_id" in node:
             extra += f" /*ConnectionId {node['connection_id']}*/"
@@ -68212,6 +73841,19 @@ def analyze_dotnet_wpf(data: bytes) -> Dict[str, Any]:
         "baml_documents": 0, "baml_records": 0,
         "baml_elements": 0, "baml_properties": 0,
         "baml_errors": 0, "xaml_text_resources": 0,
+        "known_type_refs": 0, "known_type_resolved": 0,
+        "known_property_refs": 0, "known_property_resolved": 0,
+        "known_string_refs": 0, "known_string_resolved": 0,
+        "serializer_refs": 0, "serializer_resolved": 0,
+        "extension_static_unresolved": 0,
+        "custom_total": 0, "custom_decoded": 0,
+        "custom_undecoded": 0, "custom_by_serializer": {},
+        "static_member_refs": 0, "static_member_resolved": 0,
+        "static_member_unresolved": 0,
+        "system_resource_refs": 0,
+        "system_resource_resolved": 0,
+        "system_resource_resource_block": 0,
+        "xaml_lines": 0, "xaml_lines_with_unresolved_known": 0,
     }
     for res in resources:
         info = {k: res[k] for k in
@@ -68255,6 +73897,35 @@ def analyze_dotnet_wpf(data: bytes) -> Dict[str, Any]:
         stats["baml_elements"] += doc["elements"]
         stats["baml_properties"] += doc["properties"]
         stats["baml_errors"] += len(doc["errors"])
+        for key, value in (doc.get("known_name_stats")
+                           or {}).items():
+            if key == "custom_by_serializer":
+                merged = stats.setdefault(key, {})
+                for ser, row in value.items():
+                    dst = merged.setdefault(
+                        ser, {"total": 0, "decoded": 0})
+                    dst["total"] += row["total"]
+                    dst["decoded"] += row["decoded"]
+            else:
+                stats[key] = stats.get(key, 0) + value
+        stats["xaml_lines"] += len(doc["xaml_lines"])
+        stats["xaml_lines_with_unresolved_known"] += sum(
+            1 for line in doc["xaml_lines"]
+            if "KnownType#" in line
+            or "KnownProperty#" in line)
+    for kind in ("known_type", "known_property",
+                 "known_string", "serializer"):
+        refs = stats.get(f"{kind}_refs", 0)
+        stats[f"{kind}_resolution_rate"] = (
+            round(stats.get(f"{kind}_resolved", 0) / refs, 4)
+            if refs else None)
+    stats["custom_decode_rate"] = (
+        round(stats["custom_decoded"] / stats["custom_total"], 4)
+        if stats["custom_total"] else None)
+    stats["static_member_resolution_rate"] = (
+        round(stats["static_member_resolved"]
+              / stats["static_member_refs"], 4)
+        if stats["static_member_refs"] else None)
     return {
         "is_dotnet": True,
         "runtime_version": ctx["runtime_version"],
@@ -68263,10 +73934,13 @@ def analyze_dotnet_wpf(data: bytes) -> Dict[str, Any]:
         "resources": resource_infos,
         "baml_documents": baml_docs,
         "stats": stats,
-        "note": ("WPF/BAML 基礎解析（子集）：.g.resources 條目與 "
+        "note": ("WPF/BAML 解析（子集）：.g.resources 條目與 "
                  "BAML 記錄/XAML 樹；known type/property 負 id "
-                 "未對照名稱表（KnownType#N 明標）、PropertyCustom "
-                 "緊湊值未解碼、markup extension 僅近似"),
+                 "以名稱表對照（759/268，表外明標）、"
+                 "TemplateBinding 屬性 id 已解碼、PropertyCustom "
+                 "緊湊值已解碼（未支援 serializer 明標）、"
+                 "靜態成員正 id 查 AttributeInfo、負 id 查"
+                 "系統資源表（延伸色區塊未解明標）"),
     }
 
 
@@ -68278,7 +73952,7 @@ def format_dotnet_wpf_text(result: Dict[str, Any],
     stats = result["stats"]
     det = result["detection"]
     lines = ["=" * 64,
-             ".NET WPF/BAML 基礎解析（第二十五輪 A，子集）",
+             ".NET WPF/BAML 解析（第二十五/二十六輪 A，子集）",
              "=" * 64]
     if path:
         lines.append(f"檔案: {path}（靜態分析，未執行）")
@@ -68296,6 +73970,17 @@ def format_dotnet_wpf_text(result: Dict[str, Any],
         f"{stats['baml_errors']}）、XAML 文字資源 "
         f"{stats['xaml_text_resources']}")
     lines.append(result["note"])
+    if stats.get("custom_total") or \
+            stats.get("static_member_refs"):
+        lines.append(
+            f"PropertyCustom 解碼 {stats.get('custom_decoded', 0)}"
+            f"/{stats.get('custom_total', 0)}"
+            f"（未解碼 {stats.get('custom_undecoded', 0)}）；"
+            f"靜態成員還原 "
+            f"{stats.get('static_member_resolved', 0)}"
+            f"/{stats.get('static_member_refs', 0)}"
+            f"（系統資源 {stats.get('system_resource_resolved', 0)}"
+            f"/{stats.get('system_resource_refs', 0)}）")
     for res in result["resources"]:
         lines.append("")
         lines.append(
@@ -68335,6 +74020,4012 @@ def format_dotnet_wpf_text(result: Dict[str, Any],
             lines.append(
                 f"<!-- XAML 其餘 {len(xaml) - max_xaml_lines} 行"
                 "省略（JSON 輸出完整樹）-->")
+    return "\n".join(lines)
+
+
+# BAML known type/property 名稱表（第二十六輪 A）
+# 來源：dotnet/wpf 公開原始碼（MIT）PresentationFramework
+# System/Windows/Markup/KnownTypes.cs 的 KnownElements /
+# KnownProperties enum 順序（BAML 內以負 id 儲存；MaxKnownType=759、
+# MaxKnownProperty=268，見 Baml2006KnownTypes.cs 公開常數）。
+# 本表僅取名稱與順序，未複製其程式碼邏輯。id = 索引+1。
+_R26A_BAML_KNOWN_TYPES = (
+    "AccessText AdornedElementPlaceholder Adorner AdornerDecorator "
+    "AdornerLayer AffineTransform3D AmbientLight AnchoredBlock "
+    "Animatable AnimationClock AnimationTimeline Application "
+    "ArcSegment ArrayExtension AxisAngleRotation3D "
+    "BaseIListConverter BeginStoryboard BevelBitmapEffect "
+    "BezierSegment Binding BindingBase BindingExpression "
+    "BindingExpressionBase BindingListCollectionView BitmapDecoder "
+    "BitmapEffect BitmapEffectCollection BitmapEffectGroup "
+    "BitmapEffectInput BitmapEncoder BitmapFrame BitmapImage "
+    "BitmapMetadata BitmapPalette BitmapSource Block "
+    "BlockUIContainer BlurBitmapEffect BmpBitmapDecoder "
+    "BmpBitmapEncoder Bold BoolIListConverter Boolean "
+    "BooleanAnimationBase BooleanAnimationUsingKeyFrames "
+    "BooleanConverter BooleanKeyFrame BooleanKeyFrameCollection "
+    "BooleanToVisibilityConverter Border BorderGapMaskConverter "
+    "Brush BrushConverter BulletDecorator Button ButtonBase Byte "
+    "ByteAnimation ByteAnimationBase ByteAnimationUsingKeyFrames "
+    "ByteConverter ByteKeyFrame ByteKeyFrameCollection CachedBitmap "
+    "Camera Canvas Char CharAnimationBase "
+    "CharAnimationUsingKeyFrames CharConverter CharIListConverter "
+    "CharKeyFrame CharKeyFrameCollection CheckBox Clock "
+    "ClockController ClockGroup CollectionContainer CollectionView "
+    "CollectionViewSource Color ColorAnimation ColorAnimationBase "
+    "ColorAnimationUsingKeyFrames ColorConvertedBitmap "
+    "ColorConvertedBitmapExtension ColorConverter ColorKeyFrame "
+    "ColorKeyFrameCollection ColumnDefinition CombinedGeometry "
+    "ComboBox ComboBoxItem CommandConverter ComponentResourceKey "
+    "ComponentResourceKeyConverter CompositionTarget Condition "
+    "ContainerVisual ContentControl ContentElement ContentPresenter "
+    "ContentPropertyAttribute ContentWrapperAttribute ContextMenu "
+    "ContextMenuService Control ControlTemplate "
+    "ControllableStoryboardAction CornerRadius CornerRadiusConverter "
+    "CroppedBitmap CultureInfo CultureInfoConverter "
+    "CultureInfoIetfLanguageTagConverter Cursor CursorConverter "
+    "DashStyle DataChangedEventManager DataTemplate DataTemplateKey "
+    "DataTrigger DateTime DateTimeConverter DateTimeConverter2 "
+    "Decimal DecimalAnimation DecimalAnimationBase "
+    "DecimalAnimationUsingKeyFrames DecimalConverter DecimalKeyFrame "
+    "DecimalKeyFrameCollection Decorator DefinitionBase "
+    "DependencyObject DependencyProperty DependencyPropertyConverter "
+    "DialogResultConverter DiffuseMaterial DirectionalLight "
+    "DiscreteBooleanKeyFrame DiscreteByteKeyFrame DiscreteCharKeyFrame "
+    "DiscreteColorKeyFrame DiscreteDecimalKeyFrame "
+    "DiscreteDoubleKeyFrame DiscreteInt16KeyFrame "
+    "DiscreteInt32KeyFrame DiscreteInt64KeyFrame DiscreteMatrixKeyFrame "
+    "DiscreteObjectKeyFrame DiscretePoint3DKeyFrame "
+    "DiscretePointKeyFrame DiscreteQuaternionKeyFrame "
+    "DiscreteRectKeyFrame DiscreteRotation3DKeyFrame "
+    "DiscreteSingleKeyFrame DiscreteSizeKeyFrame DiscreteStringKeyFrame "
+    "DiscreteThicknessKeyFrame DiscreteVector3DKeyFrame "
+    "DiscreteVectorKeyFrame DockPanel DocumentPageView "
+    "DocumentReference DocumentViewer DocumentViewerBase Double "
+    "DoubleAnimation DoubleAnimationBase DoubleAnimationUsingKeyFrames "
+    "DoubleAnimationUsingPath DoubleCollection "
+    "DoubleCollectionConverter DoubleConverter DoubleIListConverter "
+    "DoubleKeyFrame DoubleKeyFrameCollection Drawing DrawingBrush "
+    "DrawingCollection DrawingContext DrawingGroup DrawingImage "
+    "DrawingVisual DropShadowBitmapEffect Duration DurationConverter "
+    "DynamicResourceExtension DynamicResourceExtensionConverter Ellipse "
+    "EllipseGeometry EmbossBitmapEffect EmissiveMaterial EnumConverter "
+    "EventManager EventSetter EventTrigger Expander Expression "
+    "ExpressionConverter Figure FigureLength FigureLengthConverter "
+    "FixedDocument FixedDocumentSequence FixedPage Floater "
+    "FlowDocument FlowDocumentPageViewer FlowDocumentReader "
+    "FlowDocumentScrollViewer FocusManager FontFamily "
+    "FontFamilyConverter FontSizeConverter FontStretch "
+    "FontStretchConverter FontStyle FontStyleConverter FontWeight "
+    "FontWeightConverter FormatConvertedBitmap Frame "
+    "FrameworkContentElement FrameworkElement FrameworkElementFactory "
+    "FrameworkPropertyMetadata FrameworkPropertyMetadataOptions "
+    "FrameworkRichTextComposition FrameworkTemplate "
+    "FrameworkTextComposition Freezable GeneralTransform "
+    "GeneralTransformCollection GeneralTransformGroup Geometry "
+    "Geometry3D GeometryCollection GeometryConverter GeometryDrawing "
+    "GeometryGroup GeometryModel3D GestureRecognizer GifBitmapDecoder "
+    "GifBitmapEncoder GlyphRun GlyphRunDrawing GlyphTypeface Glyphs "
+    "GradientBrush GradientStop GradientStopCollection Grid GridLength "
+    "GridLengthConverter GridSplitter GridView GridViewColumn "
+    "GridViewColumnHeader GridViewHeaderRowPresenter "
+    "GridViewRowPresenter GridViewRowPresenterBase GroupBox GroupItem "
+    "Guid GuidConverter GuidelineSet HeaderedContentControl "
+    "HeaderedItemsControl HierarchicalDataTemplate HostVisual "
+    "Hyperlink IAddChild IAddChildInternal ICommand IComponentConnector "
+    "INameScope IStyleConnector IconBitmapDecoder Image ImageBrush "
+    "ImageDrawing ImageMetadata ImageSource ImageSourceConverter "
+    "InPlaceBitmapMetadataWriter InkCanvas InkPresenter Inline "
+    "InlineCollection InlineUIContainer InputBinding InputDevice "
+    "InputLanguageManager InputManager InputMethod InputScope "
+    "InputScopeConverter InputScopeName InputScopeNameConverter Int16 "
+    "Int16Animation Int16AnimationBase Int16AnimationUsingKeyFrames "
+    "Int16Converter Int16KeyFrame Int16KeyFrameCollection Int32 "
+    "Int32Animation Int32AnimationBase Int32AnimationUsingKeyFrames "
+    "Int32Collection Int32CollectionConverter Int32Converter "
+    "Int32KeyFrame Int32KeyFrameCollection Int32Rect "
+    "Int32RectConverter Int64 Int64Animation Int64AnimationBase "
+    "Int64AnimationUsingKeyFrames Int64Converter Int64KeyFrame "
+    "Int64KeyFrameCollection Italic ItemCollection ItemsControl "
+    "ItemsPanelTemplate ItemsPresenter JournalEntry "
+    "JournalEntryListConverter JournalEntryUnifiedViewConverter "
+    "JpegBitmapDecoder JpegBitmapEncoder KeyBinding KeyConverter "
+    "KeyGesture KeyGestureConverter KeySpline KeySplineConverter KeyTime "
+    "KeyTimeConverter KeyboardDevice Label LateBoundBitmapDecoder "
+    "LengthConverter Light Line LineBreak LineGeometry LineSegment "
+    "LinearByteKeyFrame LinearColorKeyFrame LinearDecimalKeyFrame "
+    "LinearDoubleKeyFrame LinearGradientBrush LinearInt16KeyFrame "
+    "LinearInt32KeyFrame LinearInt64KeyFrame LinearPoint3DKeyFrame "
+    "LinearPointKeyFrame LinearQuaternionKeyFrame LinearRectKeyFrame "
+    "LinearRotation3DKeyFrame LinearSingleKeyFrame LinearSizeKeyFrame "
+    "LinearThicknessKeyFrame LinearVector3DKeyFrame "
+    "LinearVectorKeyFrame List ListBox ListBoxItem ListCollectionView "
+    "ListItem ListView ListViewItem Localization LostFocusEventManager "
+    "MarkupExtension Material MaterialCollection MaterialGroup Matrix "
+    "Matrix3D Matrix3DConverter MatrixAnimationBase "
+    "MatrixAnimationUsingKeyFrames MatrixAnimationUsingPath "
+    "MatrixCamera MatrixConverter MatrixKeyFrame "
+    "MatrixKeyFrameCollection MatrixTransform MatrixTransform3D "
+    "MediaClock MediaElement MediaPlayer MediaTimeline Menu MenuBase "
+    "MenuItem MenuScrollingVisibilityConverter MeshGeometry3D Model3D "
+    "Model3DCollection Model3DGroup ModelVisual3D "
+    "ModifierKeysConverter MouseActionConverter MouseBinding "
+    "MouseDevice MouseGesture MouseGestureConverter MultiBinding "
+    "MultiBindingExpression MultiDataTrigger MultiTrigger NameScope "
+    "NavigationWindow NullExtension NullableBoolConverter "
+    "NullableConverter NumberSubstitution Object ObjectAnimationBase "
+    "ObjectAnimationUsingKeyFrames ObjectDataProvider ObjectKeyFrame "
+    "ObjectKeyFrameCollection OrthographicCamera OuterGlowBitmapEffect "
+    "Page PageContent PageFunctionBase Panel Paragraph "
+    "ParallelTimeline ParserContext PasswordBox Path PathFigure "
+    "PathFigureCollection PathFigureCollectionConverter PathGeometry "
+    "PathSegment PathSegmentCollection PauseStoryboard Pen "
+    "PerspectiveCamera PixelFormat PixelFormatConverter PngBitmapDecoder "
+    "PngBitmapEncoder Point Point3D Point3DAnimation "
+    "Point3DAnimationBase Point3DAnimationUsingKeyFrames "
+    "Point3DCollection Point3DCollectionConverter Point3DConverter "
+    "Point3DKeyFrame Point3DKeyFrameCollection Point4D "
+    "Point4DConverter PointAnimation PointAnimationBase "
+    "PointAnimationUsingKeyFrames PointAnimationUsingPath "
+    "PointCollection PointCollectionConverter PointConverter "
+    "PointIListConverter PointKeyFrame PointKeyFrameCollection "
+    "PointLight PointLightBase PolyBezierSegment PolyLineSegment "
+    "PolyQuadraticBezierSegment Polygon Polyline Popup "
+    "PresentationSource PriorityBinding PriorityBindingExpression "
+    "ProgressBar ProjectionCamera PropertyPath PropertyPathConverter "
+    "QuadraticBezierSegment Quaternion QuaternionAnimation "
+    "QuaternionAnimationBase QuaternionAnimationUsingKeyFrames "
+    "QuaternionConverter QuaternionKeyFrame QuaternionKeyFrameCollection "
+    "QuaternionRotation3D RadialGradientBrush RadioButton RangeBase "
+    "Rect Rect3D Rect3DConverter RectAnimation RectAnimationBase "
+    "RectAnimationUsingKeyFrames RectConverter RectKeyFrame "
+    "RectKeyFrameCollection Rectangle RectangleGeometry RelativeSource "
+    "RemoveStoryboard RenderOptions RenderTargetBitmap RepeatBehavior "
+    "RepeatBehaviorConverter RepeatButton ResizeGrip ResourceDictionary "
+    "ResourceKey ResumeStoryboard RichTextBox RotateTransform "
+    "RotateTransform3D Rotation3D Rotation3DAnimation "
+    "Rotation3DAnimationBase Rotation3DAnimationUsingKeyFrames "
+    "Rotation3DKeyFrame Rotation3DKeyFrameCollection RoutedCommand "
+    "RoutedEvent RoutedEventConverter RoutedUICommand RoutingStrategy "
+    "RowDefinition Run RuntimeNamePropertyAttribute SByte "
+    "SByteConverter ScaleTransform ScaleTransform3D ScrollBar "
+    "ScrollContentPresenter ScrollViewer Section SeekStoryboard "
+    "Selector Separator SetStoryboardSpeedRatio Setter SetterBase Shape "
+    "Single SingleAnimation SingleAnimationBase "
+    "SingleAnimationUsingKeyFrames SingleConverter SingleKeyFrame "
+    "SingleKeyFrameCollection Size Size3D Size3DConverter SizeAnimation "
+    "SizeAnimationBase SizeAnimationUsingKeyFrames SizeConverter "
+    "SizeKeyFrame SizeKeyFrameCollection SkewTransform "
+    "SkipStoryboardToFill Slider SolidColorBrush SoundPlayerAction Span "
+    "SpecularMaterial SpellCheck SplineByteKeyFrame SplineColorKeyFrame "
+    "SplineDecimalKeyFrame SplineDoubleKeyFrame SplineInt16KeyFrame "
+    "SplineInt32KeyFrame SplineInt64KeyFrame SplinePoint3DKeyFrame "
+    "SplinePointKeyFrame SplineQuaternionKeyFrame SplineRectKeyFrame "
+    "SplineRotation3DKeyFrame SplineSingleKeyFrame SplineSizeKeyFrame "
+    "SplineThicknessKeyFrame SplineVector3DKeyFrame "
+    "SplineVectorKeyFrame SpotLight StackPanel StaticExtension "
+    "StaticResourceExtension StatusBar StatusBarItem StickyNoteControl "
+    "StopStoryboard Storyboard StreamGeometry StreamGeometryContext "
+    "StreamResourceInfo String StringAnimationBase "
+    "StringAnimationUsingKeyFrames StringConverter StringKeyFrame "
+    "StringKeyFrameCollection StrokeCollection "
+    "StrokeCollectionConverter Style Stylus StylusDevice TabControl "
+    "TabItem TabPanel Table TableCell TableColumn TableRow TableRowGroup "
+    "TabletDevice TemplateBindingExpression "
+    "TemplateBindingExpressionConverter TemplateBindingExtension "
+    "TemplateBindingExtensionConverter TemplateKey TemplateKeyConverter "
+    "TextBlock TextBox TextBoxBase TextComposition "
+    "TextCompositionManager TextDecoration TextDecorationCollection "
+    "TextDecorationCollectionConverter TextEffect TextEffectCollection "
+    "TextElement TextSearch ThemeDictionaryExtension Thickness "
+    "ThicknessAnimation ThicknessAnimationBase "
+    "ThicknessAnimationUsingKeyFrames ThicknessConverter "
+    "ThicknessKeyFrame ThicknessKeyFrameCollection Thumb TickBar "
+    "TiffBitmapDecoder TiffBitmapEncoder TileBrush TimeSpan "
+    "TimeSpanConverter Timeline TimelineCollection TimelineGroup "
+    "ToggleButton ToolBar ToolBarOverflowPanel ToolBarPanel ToolBarTray "
+    "ToolTip ToolTipService Track Transform Transform3D "
+    "Transform3DCollection Transform3DGroup TransformCollection "
+    "TransformConverter TransformGroup TransformedBitmap TranslateTransform "
+    "TranslateTransform3D TreeView TreeViewItem Trigger TriggerAction "
+    "TriggerBase TypeExtension TypeTypeConverter Typography UIElement "
+    "UInt16 UInt16Converter UInt32 UInt32Converter UInt64 "
+    "UInt64Converter UShortIListConverter Underline UniformGrid Uri "
+    "UriTypeConverter UserControl Validation Vector Vector3D "
+    "Vector3DAnimation Vector3DAnimationBase "
+    "Vector3DAnimationUsingKeyFrames Vector3DCollection "
+    "Vector3DCollectionConverter Vector3DConverter Vector3DKeyFrame "
+    "Vector3DKeyFrameCollection VectorAnimation VectorAnimationBase "
+    "VectorAnimationUsingKeyFrames VectorCollection "
+    "VectorCollectionConverter VectorConverter VectorKeyFrame "
+    "VectorKeyFrameCollection VideoDrawing ViewBase Viewbox Viewport3D "
+    "Viewport3DVisual VirtualizingPanel VirtualizingStackPanel Visual "
+    "Visual3D VisualBrush VisualTarget WeakEventManager "
+    "WhitespaceSignificantCollectionAttribute Window WmpBitmapDecoder "
+    "WmpBitmapEncoder WrapPanel WriteableBitmap XamlBrushSerializer "
+    "XamlInt32CollectionSerializer XamlPathDataSerializer "
+    "XamlPoint3DCollectionSerializer XamlPointCollectionSerializer "
+    "XamlReader XamlStyleSerializer XamlTemplateSerializer "
+    "XamlVector3DCollectionSerializer XamlWriter XmlDataProvider "
+    "XmlLangPropertyAttribute XmlLanguage XmlLanguageConverter "
+    "XmlNamespaceMapping ZoomPercentageConverter"
+).split()
+# KnownProperties：id 137 與 269 為 enum 標記
+# （MaxDependencyProperty / MaxProperty），非真實屬性；
+# 270/271 在 MaxKnownProperty=268 之外，保留對照但量化另計。
+_R26A_BAML_KNOWN_PROPERTIES = (
+    "AccessText_Text BeginStoryboard_Storyboard "
+    "BitmapEffectGroup_Children Border_Background Border_BorderBrush "
+    "Border_BorderThickness ButtonBase_Command "
+    "ButtonBase_CommandParameter ButtonBase_CommandTarget "
+    "ButtonBase_IsPressed ColumnDefinition_MaxWidth "
+    "ColumnDefinition_MinWidth ColumnDefinition_Width "
+    "ContentControl_Content ContentControl_ContentTemplate "
+    "ContentControl_ContentTemplateSelector ContentControl_HasContent "
+    "ContentElement_Focusable ContentPresenter_Content "
+    "ContentPresenter_ContentSource ContentPresenter_ContentTemplate "
+    "ContentPresenter_ContentTemplateSelector "
+    "ContentPresenter_RecognizesAccessKey Control_Background "
+    "Control_BorderBrush Control_BorderThickness Control_FontFamily "
+    "Control_FontSize Control_FontStretch Control_FontStyle "
+    "Control_FontWeight Control_Foreground "
+    "Control_HorizontalContentAlignment Control_IsTabStop "
+    "Control_Padding Control_TabIndex Control_Template "
+    "Control_VerticalContentAlignment DockPanel_Dock "
+    "DockPanel_LastChildFill DocumentViewerBase_Document "
+    "DrawingGroup_Children FlowDocumentReader_Document "
+    "FlowDocumentScrollViewer_Document FrameworkContentElement_Style "
+    "FrameworkElement_FlowDirection FrameworkElement_Height "
+    "FrameworkElement_HorizontalAlignment FrameworkElement_Margin "
+    "FrameworkElement_MaxHeight FrameworkElement_MaxWidth "
+    "FrameworkElement_MinHeight FrameworkElement_MinWidth "
+    "FrameworkElement_Name FrameworkElement_Style "
+    "FrameworkElement_VerticalAlignment FrameworkElement_Width "
+    "GeneralTransformGroup_Children GeometryGroup_Children "
+    "GradientBrush_GradientStops Grid_Column Grid_ColumnSpan Grid_Row "
+    "Grid_RowSpan GridViewColumn_Header "
+    "HeaderedContentControl_HasHeader HeaderedContentControl_Header "
+    "HeaderedContentControl_HeaderTemplate "
+    "HeaderedContentControl_HeaderTemplateSelector "
+    "HeaderedItemsControl_HasHeader HeaderedItemsControl_Header "
+    "HeaderedItemsControl_HeaderTemplate "
+    "HeaderedItemsControl_HeaderTemplateSelector Hyperlink_NavigateUri "
+    "Image_Source Image_Stretch ItemsControl_ItemContainerStyle "
+    "ItemsControl_ItemContainerStyleSelector ItemsControl_ItemTemplate "
+    "ItemsControl_ItemTemplateSelector ItemsControl_ItemsPanel "
+    "ItemsControl_ItemsSource MaterialGroup_Children "
+    "Model3DGroup_Children Page_Content Panel_Background Path_Data "
+    "PathFigure_Segments PathGeometry_Figures Popup_Child Popup_IsOpen "
+    "Popup_Placement Popup_PopupAnimation RowDefinition_Height "
+    "RowDefinition_MaxHeight RowDefinition_MinHeight "
+    "ScrollViewer_CanContentScroll "
+    "ScrollViewer_HorizontalScrollBarVisibility "
+    "ScrollViewer_VerticalScrollBarVisibility Shape_Fill Shape_Stroke "
+    "Shape_StrokeThickness TextBlock_Background TextBlock_FontFamily "
+    "TextBlock_FontSize TextBlock_FontStretch TextBlock_FontStyle "
+    "TextBlock_FontWeight TextBlock_Foreground TextBlock_Text "
+    "TextBlock_TextDecorations TextBlock_TextTrimming "
+    "TextBlock_TextWrapping TextBox_Text TextElement_Background "
+    "TextElement_FontFamily TextElement_FontSize TextElement_FontStretch "
+    "TextElement_FontStyle TextElement_FontWeight TextElement_Foreground "
+    "TimelineGroup_Children Track_IsDirectionReversed Track_Maximum "
+    "Track_Minimum Track_Orientation Track_Value Track_ViewportSize "
+    "Transform3DGroup_Children TransformGroup_Children "
+    "UIElement_ClipToBounds UIElement_Focusable UIElement_IsEnabled "
+    "UIElement_RenderTransform UIElement_Visibility Viewport3D_Children "
+    "MaxDependencyProperty AdornedElementPlaceholder_Child "
+    "AdornerDecorator_Child AnchoredBlock_Blocks ArrayExtension_Items "
+    "BlockUIContainer_Child Bold_Inlines "
+    "BooleanAnimationUsingKeyFrames_KeyFrames Border_Child "
+    "BulletDecorator_Child Button_Content ButtonBase_Content "
+    "ByteAnimationUsingKeyFrames_KeyFrames Canvas_Children "
+    "CharAnimationUsingKeyFrames_KeyFrames CheckBox_Content "
+    "ColorAnimationUsingKeyFrames_KeyFrames ComboBox_Items "
+    "ComboBoxItem_Content ContextMenu_Items ControlTemplate_VisualTree "
+    "DataTemplate_VisualTree DataTrigger_Setters "
+    "DecimalAnimationUsingKeyFrames_KeyFrames Decorator_Child "
+    "DockPanel_Children DocumentViewer_Document "
+    "DoubleAnimationUsingKeyFrames_KeyFrames EventTrigger_Actions "
+    "Expander_Content Figure_Blocks FixedDocument_Pages "
+    "FixedDocumentSequence_References FixedPage_Children Floater_Blocks "
+    "FlowDocument_Blocks FlowDocumentPageViewer_Document "
+    "FrameworkTemplate_VisualTree Grid_Children GridView_Columns "
+    "GridViewColumnHeader_Content GroupBox_Content GroupItem_Content "
+    "HeaderedContentControl_Content HeaderedItemsControl_Items "
+    "HierarchicalDataTemplate_VisualTree Hyperlink_Inlines "
+    "InkCanvas_Children InkPresenter_Child InlineUIContainer_Child "
+    "InputScopeName_NameValue Int16AnimationUsingKeyFrames_KeyFrames "
+    "Int32AnimationUsingKeyFrames_KeyFrames "
+    "Int64AnimationUsingKeyFrames_KeyFrames Italic_Inlines "
+    "ItemsControl_Items ItemsPanelTemplate_VisualTree Label_Content "
+    "LinearGradientBrush_GradientStops List_ListItems ListBox_Items "
+    "ListBoxItem_Content ListItem_Blocks ListView_Items "
+    "ListViewItem_Content MatrixAnimationUsingKeyFrames_KeyFrames "
+    "Menu_Items MenuBase_Items MenuItem_Items ModelVisual3D_Children "
+    "MultiBinding_Bindings MultiDataTrigger_Setters MultiTrigger_Setters "
+    "ObjectAnimationUsingKeyFrames_KeyFrames PageContent_Child "
+    "PageFunctionBase_Content Panel_Children Paragraph_Inlines "
+    "ParallelTimeline_Children Point3DAnimationUsingKeyFrames_KeyFrames "
+    "PointAnimationUsingKeyFrames_KeyFrames PriorityBinding_Bindings "
+    "QuaternionAnimationUsingKeyFrames_KeyFrames "
+    "RadialGradientBrush_GradientStops RadioButton_Content "
+    "RectAnimationUsingKeyFrames_KeyFrames RepeatButton_Content "
+    "RichTextBox_Document Rotation3DAnimationUsingKeyFrames_KeyFrames "
+    "Run_Text ScrollViewer_Content Section_Blocks Selector_Items "
+    "SingleAnimationUsingKeyFrames_KeyFrames "
+    "SizeAnimationUsingKeyFrames_KeyFrames Span_Inlines "
+    "StackPanel_Children StatusBar_Items StatusBarItem_Content "
+    "Storyboard_Children StringAnimationUsingKeyFrames_KeyFrames "
+    "Style_Setters TabControl_Items TabItem_Content TabPanel_Children "
+    "Table_RowGroups TableCell_Blocks TableRow_Cells TableRowGroup_Rows "
+    "TextBlock_Inlines ThicknessAnimationUsingKeyFrames_KeyFrames "
+    "ToggleButton_Content ToolBar_Items ToolBarOverflowPanel_Children "
+    "ToolBarPanel_Children ToolBarTray_ToolBars ToolTip_Content "
+    "TreeView_Items TreeViewItem_Items Trigger_Setters Underline_Inlines "
+    "UniformGrid_Children UserControl_Content "
+    "Vector3DAnimationUsingKeyFrames_KeyFrames "
+    "VectorAnimationUsingKeyFrames_KeyFrames Viewbox_Child "
+    "Viewport3DVisual_Children VirtualizingPanel_Children "
+    "VirtualizingStackPanel_Children Window_Content WrapPanel_Children "
+    "XmlDataProvider_XmlSerializer MaxProperty TextBox_IsReadOnly "
+    "RichTextBox_IsReadOnly"
+).split()
+_R26A_BAML_KNOWN_PROPERTY_MARKERS = {137, 269}
+_R26A_BAML_KNOWN_STRINGS = {-1: "Name", -2: "Uid"}
+
+
+def _r26a_baml_known_type_name(type_id):
+    """負 id -> known type 名；非 known 回 None。"""
+    if type_id is None or type_id >= 0:
+        return None
+    n = -type_id
+    if 1 <= n <= len(_R26A_BAML_KNOWN_TYPES):
+        return _R26A_BAML_KNOWN_TYPES[n - 1]
+    return None
+
+
+def _r26a_baml_known_property(property_id):
+    """負 id -> (owner, property)；標記/超出表回 None。"""
+    if property_id is None or property_id >= 0:
+        return None
+    n = -property_id
+    if n in _R26A_BAML_KNOWN_PROPERTY_MARKERS:
+        return None
+    if 1 <= n <= len(_R26A_BAML_KNOWN_PROPERTIES):
+        full = _R26A_BAML_KNOWN_PROPERTIES[n - 1]
+        owner, _, prop = full.partition("_")
+        return owner, prop
+    return None
+
+
+# ── 第二十六輪 A：delegate 型別推論 + .NET Analytic ──
+# delegate 證據分級：證實 = TypeDef 基底 System.MulticastDelegate
+# （Invoke 簽章即宣告）、ldftn 後接 newobj delegate 建構子
+# （簽章 (object, IntPtr)）的建立點、公開 BCL delegate 型別名
+# 出現在欄位/參數/屬性/事件簽章；推定 = 名稱以 EventHandler/
+# Callback/Delegate 結尾等啟發式。外部 delegate 宣告不在本組件
+# 時 Invoke 簽章未知，相容性標 unknown，不捏造。
+_R26A_BCL_DELEGATES = {
+    "System.Action", "System.Func", "System.Predicate",
+    "System.Comparison", "System.Converter", "System.EventHandler",
+    "System.AsyncCallback", "System.WaitCallback",
+    "System.Threading.ThreadStart",
+    "System.Threading.ParameterizedThreadStart",
+    "System.Threading.TimerCallback",
+    "System.ComponentModel.PropertyChangedEventHandler",
+    "System.ComponentModel.CancelEventHandler",
+    "System.UnhandledExceptionEventHandler",
+    "System.ResolveEventHandler",
+    "System.Reflection.AssemblyLoadEventHandler",
+    "System.ConsoleCancelEventHandler",
+    "System.IO.FileSystemEventHandler",
+    "System.IO.RenamedEventHandler",
+    "System.Net.DownloadDataCompletedEventHandler",
+    "System.Net.DownloadProgressChangedEventHandler",
+    "System.Net.UploadDataCompletedEventHandler",
+    "System.Net.UploadProgressChangedEventHandler",
+    "System.Timers.ElapsedEventHandler",
+    "System.Windows.RoutedEventHandler",
+    "System.Windows.PropertyChangedCallback",
+    "System.Windows.CoerceValueCallback",
+    "System.Windows.ValidateValueCallback",
+    "System.Windows.DependencyPropertyChangedEventHandler",
+    "System.Windows.Input.KeyEventHandler",
+    "System.Windows.Input.MouseEventHandler",
+    "System.Windows.Input.MouseButtonEventHandler",
+    "System.Windows.Input.MouseWheelEventHandler",
+    "System.Windows.Input.TextCompositionEventHandler",
+    "System.Windows.SizeChangedEventHandler",
+    "System.Windows.RoutedPropertyChangedEventHandler",
+    "System.Windows.Controls.SelectionChangedEventHandler",
+    "System.Windows.Controls.TextChangedEventHandler",
+    "System.Windows.Controls.Primitives.DragDeltaEventHandler",
+    "System.Windows.Controls.Primitives.DragStartedEventHandler",
+    "System.Windows.Controls.Primitives.DragCompletedEventHandler",
+    "System.Windows.Forms.FormClosedEventHandler",
+    "System.Windows.Forms.FormClosingEventHandler",
+    "System.Windows.Forms.KeyEventHandler",
+    "System.Windows.Forms.KeyPressEventHandler",
+    "System.Windows.Forms.MouseEventHandler",
+    "System.Windows.Forms.PaintEventHandler",
+    "System.Windows.Forms.LinkLabelLinkClickedEventHandler",
+    "System.Windows.Forms.DrawItemEventHandler",
+    "System.Windows.Forms.MeasureItemEventHandler",
+    "System.Windows.Forms.ListViewItemSelectionChangedEventHandler",
+    "System.Windows.Forms.ColumnClickEventHandler",
+    "System.Windows.Forms.ItemCheckEventHandler",
+    "System.Windows.Forms.TreeViewEventHandler",
+    "System.Windows.Forms.TreeViewCancelEventHandler",
+    "System.Windows.Forms.NodeLabelEditEventHandler",
+    "System.Windows.Forms.DataGridViewCellEventHandler",
+    "System.Windows.Forms.DataGridViewCellCancelEventHandler",
+    "System.Windows.Forms.DataGridViewCellValidatingEventHandler",
+    "System.Windows.Forms.DataGridViewCellValueEventHandler",
+    "System.Windows.Forms.DataGridViewRowEventHandler",
+    "System.Windows.Forms.DataGridViewRowCancelEventHandler",
+    "System.Windows.Forms.DataGridViewRowsAddedEventHandler",
+    "System.Windows.Forms.DataGridViewRowsRemovedEventHandler",
+    "System.Windows.Forms.DataGridViewColumnEventHandler",
+    "System.Windows.Forms.DataGridViewDataErrorEventHandler",
+    "System.Windows.Forms.DataGridViewBindingCompleteEventHandler",
+    "System.Windows.Forms.DataGridViewCellFormattingEventHandler",
+    "System.Windows.Forms.DataGridViewCellMouseEventHandler",
+    "System.Windows.Forms.DataGridViewCellPaintingEventHandler",
+    "System.Windows.Forms.ToolStripItemClickedEventHandler",
+    "System.Windows.Forms.HelpEventHandler",
+    "System.Windows.Forms.InputLanguageChangingEventHandler",
+    "System.Windows.Forms.UICuesEventHandler",
+    "System.Windows.Forms.QueryAccessibilityHelpEventHandler",
+    "System.Windows.Forms.LayoutEventHandler",
+    "System.Windows.Forms.ControlEventHandler",
+    "System.Windows.Forms.DragEventHandler",
+    "System.Windows.Forms.GiveFeedbackEventHandler",
+    "System.Windows.Forms.QueryContinueDragEventHandler",
+    "System.Windows.Forms.ScrollEventHandler",
+    "System.Windows.Forms.InvalidatedEventHandler",
+    "System.Windows.Forms.MouseEventHandler",
+    "System.Windows.Forms.PreviewKeyDownEventHandler",
+    "System.Windows.Forms.KeyEventHandler",
+    "System.Windows.Forms.AccessibleEvents",
+}
+_R26A_DELEGATE_NAME_SUFFIXES = ("EventHandler", "Callback",
+                                "Delegate")
+
+
+def _r26a_split_generic_args(text):
+    """'Ns.Type<A, B<C>>' -> ('Ns.Type', ['A', 'B<C>'])。"""
+    if not text:
+        return "", []
+    text = text.strip()
+    for prefix in ("ref ", "out ", "in "):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    while text.endswith("[]") or text.endswith("*"):
+        text = text[:-2] if text.endswith("[]") else text[:-1]
+    lt = text.find("<")
+    if lt < 0 or not text.endswith(">"):
+        return _r23b_strip_arity(text), []
+    head = _r23b_strip_arity(text[:lt])
+    inner = text[lt + 1:-1]
+    args = []
+    depth = 0
+    cur = ""
+    for ch in inner:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        if ch == "," and depth == 0:
+            args.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        args.append(cur.strip())
+    return head, args
+
+
+def _r26a_delegate_evidence(type_text, delegate_typedef_names):
+    """型別文字是否為 delegate：回 (confidence, evidence) 或 None。"""
+    head, _args = _r26a_split_generic_args(type_text or "")
+    if not head:
+        return None
+    if head in delegate_typedef_names:
+        return "證實", "typedef_multicast_delegate"
+    if head in _R26A_BCL_DELEGATES:
+        return "證實", "bcl_known_delegate"
+    short = head.split("+")[-1].split(".")[-1]
+    if short.endswith(_R26A_DELEGATE_NAME_SUFFIXES) \
+            and short not in ("EventHandler",):
+        return "推定", "name_suffix_heuristic"
+    if short == "EventHandler":
+        return "推定", "name_suffix_heuristic"
+    return None
+
+
+def _r26a_generic_params(ctx, type_rid):
+    """TypeDef 泛型參數 [{number, name, variance, constraints}]。"""
+    params = ctx["generic_type_params"].get(type_rid, {})
+    # GenericParam rid 對照（owner coded tag0）
+    rid_by_number = {}
+    for grid, vals in enumerate(ctx["rows"].get(42, []), start=1):
+        if (vals[2] & 1) == 0 and (vals[2] >> 1) == type_rid:
+            rid_by_number[vals[0]] = (grid, vals[1])
+    constraints = {}
+    for vals in ctx["rows"].get(44, []):
+        coded = vals[1]
+        tag, rid = coded & 3, coded >> 2
+        if tag == 1:
+            name = _r23b_typeref_name(ctx, rid)
+        elif tag == 0 and rid:
+            name = _r23b_typedef_name(ctx, rid)
+        elif tag == 2:
+            name = _r23b_coded_type_name(ctx, coded)
+        else:
+            continue
+        constraints.setdefault(vals[0], []).append(name)
+    out = []
+    for number in sorted(params):
+        grid, flags = rid_by_number.get(number, (None, 0))
+        variance = ("out" if flags & 1 else
+                    "in" if flags & 2 else "")
+        out.append({
+            "number": number, "name": params[number],
+            "variance": variance,
+            "constraints": constraints.get(grid, []),
+        })
+    return out
+
+
+def _r26a_delegate_typedefs(ctx):
+    """基底 MulticastDelegate 的 TypeDef 清單（含宣告還原）。"""
+    out = []
+    for rid, vals in enumerate(ctx["rows"].get(2, []), start=1):
+        ext = vals[3]
+        tag, erid = ext & 3, ext >> 2
+        if tag == 1:
+            base = _r23b_typeref_name(ctx, erid)
+        elif tag == 0 and erid:
+            base = _r23b_typedef_name(ctx, erid)
+        else:
+            base = ""
+        if base != "System.MulticastDelegate":
+            continue
+        full = _r23b_typedef_name(ctx, rid)
+        short = _r23b_strip_arity(
+            full.split("+")[-1].split(".")[-1])
+        gen_params = _r26a_generic_params(ctx, rid)
+        invoke = None
+        begin_invoke = None
+        for m in _r25a_type_methods(ctx, rid):
+            if m["name"] in ("Invoke", "BeginInvoke"):
+                method = _r23b_decode_method_body(ctx, m["rid"])
+                entry = {
+                    "rid": m["rid"], "sig": method["sig"],
+                    "param_names": {
+                        str(k): v for k, v in
+                        method["param_names"].items()},
+                }
+                if m["name"] == "Invoke":
+                    invoke = entry
+                else:
+                    begin_invoke = entry
+        decl = None
+        if invoke and invoke["sig"]:
+            sig = invoke["sig"]
+            gen_text = ""
+            if gen_params:
+                gen_text = "<" + ", ".join(
+                    ((g["variance"] + " ") if g["variance"] else "")
+                    + g["name"] for g in gen_params) + ">"
+            params = []
+            for i, ptype in enumerate(sig["params"]):
+                pname = invoke["param_names"].get(str(i + 1))
+                params.append(f"{ptype} {pname}" if pname
+                              else ptype)
+            decl = (f"delegate {sig['return_type']} "
+                    f"{short}{gen_text}({', '.join(params)});")
+            where = []
+            for g in gen_params:
+                if g["constraints"]:
+                    where.append(
+                        f"where {g['name']} : "
+                        + ", ".join(g["constraints"]))
+            if where:
+                decl += " " + " ".join(where)
+        access = {0: "internal", 1: "public", 2: "public",
+                  3: "private", 4: "protected",
+                  5: "internal", 6: "private protected",
+                  7: "protected internal"}.get(vals[0] & 7, "")
+        out.append({
+            "type": full, "type_rid": rid, "short_name": short,
+            "access": access, "flags": vals[0],
+            "generic_params": gen_params,
+            "invoke": invoke, "has_begin_invoke": bool(begin_invoke),
+            "declaration": decl,
+            "confidence": "證實",
+            "evidence": "typedef_multicast_delegate",
+        })
+    return out
+
+
+def _r26a_bcl_delegate_invoke(type_text):
+    """BCL 已知 delegate 的 Invoke 簽章（公開 API）或 None。"""
+    head, args = _r26a_split_generic_args(type_text or "")
+    if head == "System.Func" and args:
+        return {"params": args[:-1], "return_type": args[-1]}
+    if head == "System.Action":
+        return {"params": args, "return_type": "void"}
+    if head == "System.Predicate" and len(args) == 1:
+        return {"params": args, "return_type": "bool"}
+    if head == "System.Comparison" and len(args) == 1:
+        return {"params": [args[0], args[0]],
+                "return_type": "int"}
+    if head == "System.Converter" and len(args) == 2:
+        return {"params": [args[0]], "return_type": args[1]}
+    if head == "System.EventHandler":
+        return {"params": ["object",
+                           args[0] if args
+                           else "System.EventArgs"],
+                "return_type": "void"}
+    if head == "System.AsyncCallback":
+        return {"params": ["System.IAsyncResult"],
+                "return_type": "void"}
+    if head in ("System.WaitCallback",
+                "System.Threading.ParameterizedThreadStart",
+                "System.Threading.TimerCallback"):
+        return {"params": ["object"], "return_type": "void"}
+    if head == "System.Threading.ThreadStart":
+        return {"params": [], "return_type": "void"}
+    known = {
+        "System.Windows.RoutedEventHandler":
+            (["object", "System.Windows.RoutedEventArgs"], "void"),
+        "System.Windows.PropertyChangedCallback":
+            (["System.Windows.DependencyObject",
+              "System.Windows.DependencyPropertyChangedEventArgs"],
+             "void"),
+        "System.Windows.CoerceValueCallback":
+            (["System.Windows.DependencyObject", "object"],
+             "object"),
+        "System.Windows.ValidateValueCallback":
+            (["object"], "bool"),
+        "System.Windows.Input.KeyEventHandler":
+            (["object", "System.Windows.Input.KeyEventArgs"],
+             "void"),
+        "System.Windows.Input.MouseEventHandler":
+            (["object", "System.Windows.Input.MouseEventArgs"],
+             "void"),
+        "System.Windows.Input.MouseButtonEventHandler":
+            (["object",
+              "System.Windows.Input.MouseButtonEventArgs"],
+             "void"),
+        "System.Windows.Input.MouseWheelEventHandler":
+            (["object",
+              "System.Windows.Input.MouseWheelEventArgs"],
+             "void"),
+        "System.Windows.Controls.TextChangedEventHandler":
+            (["object",
+              "System.Windows.Controls.TextChangedEventArgs"],
+             "void"),
+        "System.Windows.Controls.SelectionChangedEventHandler":
+            (["object",
+              "System.Windows.Controls.SelectionChangedEventArgs"],
+             "void"),
+        "System.Windows.SizeChangedEventHandler":
+            (["object", "System.Windows.SizeChangedEventArgs"],
+             "void"),
+        "System.Windows.Controls.Primitives.DragDeltaEventHandler":
+            (["object",
+              "System.Windows.Controls.Primitives."
+              "DragDeltaEventArgs"], "void"),
+        "System.ComponentModel.CancelEventHandler":
+            (["object", "System.ComponentModel.CancelEventArgs"],
+             "void"),
+        "System.ComponentModel.PropertyChangedEventHandler":
+            (["object",
+              "System.ComponentModel.PropertyChangedEventArgs"],
+             "void"),
+        "System.Windows.Forms.FormClosedEventHandler":
+            (["object",
+              "System.Windows.Forms.FormClosedEventArgs"], "void"),
+        "System.Windows.Forms.FormClosingEventHandler":
+            (["object",
+              "System.Windows.Forms.FormClosingEventArgs"],
+             "void"),
+        "System.Windows.Forms.KeyEventHandler":
+            (["object", "System.Windows.Forms.KeyEventArgs"],
+             "void"),
+        "System.Windows.Forms.MouseEventHandler":
+            (["object", "System.Windows.Forms.MouseEventArgs"],
+             "void"),
+        "System.Windows.Forms.PaintEventHandler":
+            (["object", "System.Windows.Forms.PaintEventArgs"],
+             "void"),
+        "System.Windows.Forms.LinkLabelLinkClickedEventHandler":
+            (["object",
+              "System.Windows.Forms.LinkLabelLinkClickedEventArgs"],
+             "void"),
+    }
+    if head in known:
+        params, ret = known[head]
+        return {"params": list(params), "return_type": ret}
+    if head == "System.Windows.RoutedPropertyChangedEventHandler" \
+            and len(args) == 1:
+        return {"params": [
+            "object",
+            f"System.Windows.RoutedPropertyChangedEventArgs"
+            f"<{args[0]}>"], "return_type": "void"}
+    return None
+
+
+def _r26a_delegate_invoke_sig(type_text, typedef_by_head):
+    """delegate 型別文字 -> Invoke 簽章（泛型代入）或 None。"""
+    head, args = _r26a_split_generic_args(type_text or "")
+    entry = typedef_by_head.get((head, len(args)))
+    if entry and entry.get("invoke") and entry["invoke"]["sig"]:
+        sig = entry["invoke"]["sig"]
+        subst = {}
+        param_names = {g["name"]
+                       for g in entry["generic_params"]}
+        for i, g in enumerate(entry["generic_params"]):
+            if i < len(args):
+                subst[g["name"]] = args[i]
+                # 簽章解析器以 T{i} 表示未命名型別參數；
+                # 與具名 T1/T2 碰撞時不加入，避免誤代入
+                if f"T{i}" not in param_names:
+                    subst[f"T{i}"] = args[i]
+
+        def sub(text):
+            return re.sub(
+                r"[A-Za-z_]\w*",
+                lambda mm: subst.get(mm.group(0), mm.group(0)),
+                text)
+        return {"params": [sub(p) for p in sig["params"]],
+                "return_type": sub(sig["return_type"])}
+    return _r26a_bcl_delegate_invoke(type_text)
+
+
+def _r26a_sig_compatibility(target_sig, invoke_sig):
+    """目標方法簽章 vs delegate Invoke：exact/variance/mismatch/
+    unknown。文字比對子集，泛型未代入或缺簽章標 unknown。"""
+    if not target_sig or not invoke_sig:
+        return "unknown"
+    t_params = target_sig.get("params") or []
+    d_params = invoke_sig.get("params") or []
+    if len(t_params) != len(d_params):
+        return "mismatch"
+    joined = " ".join(t_params + d_params
+                      + [target_sig.get("return_type", ""),
+                         invoke_sig.get("return_type", "")])
+    if re.search(r"\bTM?\d+\b", joined):
+        return "unknown"
+    primitive = {"bool", "byte", "sbyte", "char", "short",
+                 "ushort", "int", "uint", "long", "ulong",
+                 "float", "double", "decimal", "string",
+                 "IntPtr", "UIntPtr", "void"}
+    variance = False
+    differs = False
+    for tp, dp in zip(t_params, d_params):
+        if tp == dp:
+            continue
+        if tp in ("object", "System.Object"):
+            variance = True
+            continue
+        if tp in primitive or dp in primitive:
+            return "mismatch"
+        # 參數型別不同但皆為參考型別：可能為逆變
+        # （目標參數為基底型別），無繼承階層證據不宣稱
+        differs = True
+    t_ret = target_sig.get("return_type", "")
+    d_ret = invoke_sig.get("return_type", "")
+    if t_ret != d_ret:
+        if d_ret in ("object", "System.Object") \
+                and t_ret != "void":
+            variance = True
+        elif t_ret in primitive or d_ret in primitive:
+            return "mismatch"
+        else:
+            differs = True
+    if differs:
+        return "differs_unverified"
+    return "variance_compatible" if variance else "exact"
+
+
+def analyze_dotnet_delegates(data: bytes) -> Dict[str, Any]:
+    """delegate 型別推論：宣告還原、ldftn/newobj 建立點、
+    lambda 參數型別、欄位/參數/屬性/事件簽章使用點。
+
+    證實/推定分級見模組註解；外部 delegate Invoke 未知明標。"""
+    try:
+        ctx = _r23b_load_context(data)
+    except ValueError as e:
+        return {"is_dotnet": False, "error": str(e)}
+    typedefs = _r26a_delegate_typedefs(ctx)
+    typedef_by_head = {
+        (_r23b_strip_arity(d["type"]),
+         len(d["generic_params"])): d for d in typedefs}
+    typedef_names = {_r23b_strip_arity(d["type"])
+                     for d in typedefs}
+    # lambda 方法索引
+    lambda_rids = {}
+    for rid, vals in enumerate(ctx["rows"].get(6, []), start=1):
+        name = _r23b_heap_string(ctx, vals[3])
+        if _R25A_LAMBDA_NAME_RE.match(name):
+            lambda_rids[rid] = name
+    # 建立點掃描：ldftn/ldvirtftn 後接 newobj
+    creation_sites = []
+    ldftn_total = 0
+    for rid, vals in enumerate(ctx["rows"].get(6, []), start=1):
+        if not vals[0]:
+            continue
+        method = _r23b_decode_method_body(ctx, rid)
+        ins = method["instructions"]
+        for i, x in enumerate(ins):
+            if x["opcode"] not in ("ldftn", "ldvirtftn") \
+                    or "token" not in x:
+                continue
+            ldftn_total += 1
+            target = _r23b_resolve_token(
+                ctx, x["token"],
+                _r23b_gen_ctx_for_method(ctx, rid))
+            delegate_type = None
+            ctor_sig_ok = False
+            cached_field = None
+            for y in ins[i + 1:i + 4]:
+                if y["opcode"] == "nop":
+                    continue
+                if y["opcode"] == "newobj" and "token" in y:
+                    created = _r23b_resolve_token(
+                        ctx, y["token"],
+                        _r23b_gen_ctx_for_method(ctx, rid))
+                    delegate_type = created.get("parent")
+                    csig = created.get("sig") or {}
+                    ctor_sig_ok = (
+                        created.get("name") == ".ctor"
+                        and (csig.get("params") or [])
+                        == ["object", "IntPtr"])
+                    # 快取欄位：newobj 後 stsfld/stfld <>9__
+                    for z in ins[i + 2:i + 6]:
+                        if z["opcode"] in ("dup", "nop"):
+                            continue
+                        if z["opcode"] in ("stsfld", "stfld") \
+                                and "token" in z:
+                            fres = _r23b_resolve_token(
+                                ctx, z["token"])
+                            if fres.get("name", "").startswith(
+                                    "<>9"):
+                                cached_field = {
+                                    "name": fres["name"],
+                                    "type": fres.get("field_type"),
+                                    "parent": fres.get("parent"),
+                                }
+                            break
+                        if z["opcode"] != "nop":
+                            break
+                break
+            invoke_sig = (_r26a_delegate_invoke_sig(
+                delegate_type, typedef_by_head)
+                if delegate_type else None)
+            target_rid = (x["token"] & 0xFFFFFF
+                          if (x["token"] >> 24) == 0x06 else None)
+            creation_sites.append({
+                "in_type": method["type"],
+                "in_method": method["name"],
+                "offset": x["offset"],
+                "opcode": x["opcode"],
+                "target": target.get("display"),
+                "target_name": target.get("name"),
+                "target_parent": target.get("parent"),
+                "target_rid": target_rid,
+                "target_is_lambda": target_rid in lambda_rids,
+                "target_sig": target.get("sig"),
+                "delegate_type": delegate_type,
+                "delegate_ctor_sig_ok": ctor_sig_ok,
+                "invoke_sig": invoke_sig,
+                "compatibility": _r26a_sig_compatibility(
+                    target.get("sig"), invoke_sig),
+                "cached_field": cached_field,
+                "confidence": ("證實" if delegate_type
+                               and ctor_sig_ok else "推定"),
+                "evidence": ("ldftn_newobj_delegate_ctor"
+                             if delegate_type else
+                             "ldftn_without_newobj"),
+            })
+    # lambda 參數型別（自身簽章證實）+ delegate 型別（建立點）
+    lambdas = []
+    sites_by_target = {}
+    for site in creation_sites:
+        if site["target_rid"]:
+            sites_by_target.setdefault(
+                site["target_rid"], []).append(site)
+    for rid in sorted(lambda_rids):
+        method = _r23b_decode_method_body(ctx, rid)
+        sig = method["sig"] or {"params": [],
+                                 "return_type": "?"}
+        params = []
+        has_this = bool(sig.get("has_this")) \
+            and not (method["flags"] & 0x10)
+        for i, ptype in enumerate(sig["params"]):
+            seq = i + 1
+            params.append({
+                "type": ptype,
+                "name": method["param_names"].get(seq),
+            })
+        sites = sites_by_target.get(rid, [])
+        delegate_types = sorted({
+            s["delegate_type"] for s in sites
+            if s["delegate_type"]})
+        lambdas.append({
+            "rid": rid, "name": lambda_rids[rid],
+            "owner_type": method["type"],
+            "params": params,
+            "return_type": sig.get("return_type"),
+            "delegate_types": delegate_types,
+            "creation_sites": len(sites),
+            "compatibilities": sorted({
+                s["compatibility"] for s in sites}),
+            "param_types_confidence": "證實",
+            "param_types_evidence": "methoddef_signature",
+        })
+    # 簽章使用點：欄位 / 方法參數與回傳 / 屬性 / 事件
+    usages = []
+
+    def add_usage(kind, owner, member, type_text):
+        ev = _r26a_delegate_evidence(type_text, typedef_names)
+        if ev is None:
+            return
+        usages.append({
+            "kind": kind, "owner": owner, "member": member,
+            "type": type_text, "confidence": ev[0],
+            "evidence": ev[1],
+        })
+
+    for type_rid in range(1, len(ctx["rows"].get(2, [])) + 1):
+        owner = _r23b_typedef_name(ctx, type_rid)
+        gen_ctx = {
+            "type_params": ctx["generic_type_params"].get(
+                type_rid, {}),
+            "method_params": {},
+        }
+        for f in _r25a_type_fields(ctx, type_rid):
+            vals = _r23b_row(ctx, 4, f["rid"])
+            ftype = _r23b_field_type_of(ctx, vals[2], gen_ctx) \
+                if vals else None
+            add_usage("field", owner, f["name"], ftype)
+    for rid, vals in enumerate(ctx["rows"].get(6, []), start=1):
+        name = _r23b_heap_string(ctx, vals[3])
+        if name in ("Invoke", "BeginInvoke", "EndInvoke"):
+            owner_rid = ctx["method_owner"].get(rid)
+            if owner_rid and _r23b_strip_arity(
+                    _r23b_typedef_name(ctx, owner_rid)) \
+                    in typedef_names:
+                continue
+        sig = _r23b_method_sig_of(
+            ctx, vals[4], _r23b_gen_ctx_for_method(ctx, rid))
+        if not sig:
+            continue
+        owner_rid = ctx["method_owner"].get(rid)
+        owner = (_r23b_typedef_name(ctx, owner_rid)
+                 if owner_rid else "?")
+        add_usage("method_return", owner, name,
+                  sig.get("return_type"))
+        for i, ptype in enumerate(sig.get("params") or []):
+            add_usage("method_param", owner,
+                      f"{name}({i})", ptype)
+    property_owner = {}
+    prop_maps = ctx["rows"].get(21, [])
+    for i, mvals in enumerate(prop_maps):
+        start = mvals[1]
+        end = (prop_maps[i + 1][1] if i + 1 < len(prop_maps)
+               else len(ctx["rows"].get(23, [])) + 1)
+        for prid in range(start, end):
+            property_owner[prid] = mvals[0]
+    event_owner = {}
+    event_maps = ctx["rows"].get(18, [])
+    for i, mvals in enumerate(event_maps):
+        start = mvals[1]
+        end = (event_maps[i + 1][1] if i + 1 < len(event_maps)
+               else len(ctx["rows"].get(20, [])) + 1)
+        for erid in range(start, end):
+            event_owner[erid] = mvals[0]
+    for rid, vals in enumerate(ctx["rows"].get(23, []), start=1):
+        sig_blob = _r23b_heap_blob(ctx, vals[2])
+        if not sig_blob:
+            continue
+        try:
+            psig, _ = _r23b_parse_method_sig(ctx, sig_blob, 0)
+        except _R23BSigError:
+            continue
+        owner_rid = property_owner.get(rid)
+        add_usage("property",
+                  _r23b_typedef_name(ctx, owner_rid)
+                  if owner_rid else "?",
+                  _r23b_heap_string(ctx, vals[1]),
+                  psig.get("return_type"))
+    for rid, vals in enumerate(ctx["rows"].get(20, []), start=1):
+        coded = vals[2]
+        type_text = _r23b_coded_type_name(ctx, coded)
+        owner_rid = event_owner.get(rid)
+        add_usage("event",
+                  _r23b_typedef_name(ctx, owner_rid)
+                  if owner_rid else "?",
+                  _r23b_heap_string(ctx, vals[1]), type_text)
+    compat_counts = {}
+    for site in creation_sites:
+        compat_counts[site["compatibility"]] = \
+            compat_counts.get(site["compatibility"], 0) + 1
+    stats = {
+        "delegate_typedefs": len(typedefs),
+        "declarations_recovered": sum(
+            1 for d in typedefs if d["declaration"]),
+        "ldftn_total": ldftn_total,
+        "creation_sites": len(creation_sites),
+        "creation_sites_with_delegate_type": sum(
+            1 for s in creation_sites if s["delegate_type"]),
+        "creation_sites_ctor_sig_ok": sum(
+            1 for s in creation_sites
+            if s["delegate_ctor_sig_ok"]),
+        "distinct_delegate_types_at_sites": len({
+            s["delegate_type"] for s in creation_sites
+            if s["delegate_type"]}),
+        "lambda_methods": len(lambdas),
+        "lambdas_with_creation_site": sum(
+            1 for lam in lambdas if lam["creation_sites"]),
+        "lambdas_with_delegate_type": sum(
+            1 for lam in lambdas if lam["delegate_types"]),
+        "lambda_params_typed": sum(
+            len(lam["params"]) for lam in lambdas),
+        "cached_field_assignments": sum(
+            1 for s in creation_sites if s["cached_field"]),
+        "compatibility": compat_counts,
+        "signature_usages": len(usages),
+        "signature_usages_confirmed": sum(
+            1 for u in usages if u["confidence"] == "證實"),
+        "signature_usages_inferred": sum(
+            1 for u in usages if u["confidence"] == "推定"),
+    }
+    return {
+        "is_dotnet": True,
+        "runtime_version": ctx["runtime_version"],
+        "metadata_version": ctx["metadata_version"],
+        "delegate_typedefs": typedefs,
+        "creation_sites": creation_sites,
+        "lambdas": lambdas,
+        "signature_usages": usages,
+        "stats": stats,
+        "note": ("delegate 推論：宣告由 MulticastDelegate TypeDef "
+                 "Invoke 簽章還原（證實）；建立點由 ldftn+newobj "
+                 "delegate 建構子對應（證實）；lambda 參數型別取 "
+                 "MethodDef 簽章（證實）；名稱後綴啟發式標推定；"
+                 "外部 delegate Invoke 簽章不在本組件時相容性 "
+                 "unknown，不捏造"),
+    }
+
+
+def format_dotnet_delegates_text(result: Dict[str, Any],
+                                 path: str = "",
+                                 max_sites: int = 200) -> str:
+    if not result.get("is_dotnet"):
+        return result.get("error", "非 .NET 組件")
+    stats = result["stats"]
+    lines = ["=" * 64,
+             ".NET delegate 型別推論（第二十六輪 A）",
+             "=" * 64]
+    if path:
+        lines.append(f"// 檔案: {path}（靜態分析，未執行）")
+    lines.append(f"// {result['note']}")
+    lines.append(
+        f"// delegate TypeDef {stats['delegate_typedefs']}"
+        f"（宣告還原 {stats['declarations_recovered']}）；"
+        f"ldftn {stats['ldftn_total']}、建立點 "
+        f"{stats['creation_sites_with_delegate_type']}/"
+        f"{stats['creation_sites']} 有 delegate 型別"
+        f"（相異 {stats['distinct_delegate_types_at_sites']} 種，"
+        f"建構子簽章吻合 {stats['creation_sites_ctor_sig_ok']}）；"
+        f"lambda {stats['lambda_methods']}"
+        f"（有建立點 {stats['lambdas_with_creation_site']}、"
+        f"有 delegate 型別 {stats['lambdas_with_delegate_type']}、"
+        f"參數型別 {stats['lambda_params_typed']} 個）；"
+        f"相容性 {stats['compatibility']}；簽章使用點 "
+        f"{stats['signature_usages']}"
+        f"（證實 {stats['signature_usages_confirmed']}、"
+        f"推定 {stats['signature_usages_inferred']}）")
+    if result["delegate_typedefs"]:
+        lines.append("")
+        lines.append("// ── delegate 宣告還原（證實）──")
+        for d in result["delegate_typedefs"]:
+            lines.append(
+                f"{d['access']} {d['declaration'] or d['type']}"
+                f"  // {d['type']}")
+    if result["lambdas"]:
+        lines.append("")
+        lines.append("// ── lambda 參數型別（簽章證實）──")
+        for lam in result["lambdas"][:max_sites]:
+            params = ", ".join(
+                f"{p['type']} {p['name'] or ''}".strip()
+                for p in lam["params"])
+            lines.append(
+                f"// {lam['owner_type']}::{lam['name']} "
+                f"({params}) -> {lam['return_type']}"
+                + (f"  delegate: "
+                   f"{', '.join(lam['delegate_types'])}"
+                   if lam["delegate_types"] else
+                   "  delegate: （無建立點，未推論）"))
+        if len(result["lambdas"]) > max_sites:
+            lines.append(
+                f"// …其餘 lambda "
+                f"{len(result['lambdas']) - max_sites} 個省略"
+                "（JSON 輸出完整）")
+    if result["creation_sites"]:
+        lines.append("")
+        lines.append("// ── 建立點（ldftn -> newobj delegate）──")
+        for site in result["creation_sites"][:max_sites]:
+            lines.append(
+                f"// {site['in_type']}::{site['in_method']} "
+                f"IL_{site['offset']:04X}: {site['target']} "
+                f"as {site['delegate_type'] or '?'} "
+                f"[{site['compatibility']}/{site['confidence']}]")
+        if len(result["creation_sites"]) > max_sites:
+            lines.append(
+                f"// …其餘建立點 "
+                f"{len(result['creation_sites']) - max_sites} 個"
+                "省略（JSON 輸出完整）")
+    return "\n".join(lines)
+
+
+# ── .NET Analytic 行為分類 ──
+# 證實 = IL 呼叫點（call/callvirt/newobj）命中命名空間限定規則
+# 或 P/Invoke 宣告存在；推定 = 僅 TypeRef 存在、字串模式。
+# 單一字串不宣稱行為；分類不宣稱惡意，多數為常見正當用途。
+_R26A_DOTNET_ANALYTIC_CATEGORIES = {
+    "file": "檔案操作",
+    "registry": "登錄操作",
+    "network": "網路通訊",
+    "process": "程序/執行",
+    "reflection": "反射/動態載入",
+    "crypto": "加密/編碼",
+    "sysinfo": "系統資訊蒐集",
+    "interop": "原生互操作",
+}
+# (parent 精確名或以 '.' 結尾的命名空間前綴, 方法集合或 None=全部,
+#  分類, 子分類, 判讀提醒)
+_R26A_DOTNET_ANALYTIC_RULES = [
+    ("System.IO.File", None, "file", "檔案讀寫/刪除",
+     "常見正當用途：設定/資料檔存取"),
+    ("System.IO.Directory", None, "file", "目錄操作", ""),
+    ("System.IO.FileInfo", None, "file", "檔案資訊/操作", ""),
+    ("System.IO.DirectoryInfo", None, "file", "目錄資訊/操作", ""),
+    ("System.IO.FileStream", None, "file", "檔案串流", ""),
+    ("System.IO.StreamReader", None, "file", "文字檔讀取", ""),
+    ("System.IO.StreamWriter", None, "file", "文字檔寫入", ""),
+    ("System.IO.BinaryReader", None, "file", "二進位讀取", ""),
+    ("System.IO.BinaryWriter", None, "file", "二進位寫入", ""),
+    ("System.IO.FileSystemWatcher", None, "file", "檔案變更監視",
+     "可監視目錄變更"),
+    ("System.IO.Compression.ZipFile", None, "file", "壓縮檔操作", ""),
+    ("System.IO.Path", {"GetTempPath", "GetTempFileName",
+                        "Combine"}, "file", "路徑操作",
+     "本身不存取檔案"),
+    ("Microsoft.VisualBasic.FileIO.FileSystem", None, "file",
+     "檔案操作（VB）", ""),
+    ("Microsoft.Win32.Registry", None, "registry", "登錄存取",
+     "寫入 Run 機碼可達開機自啟，須看字串佐證"),
+    ("Microsoft.Win32.RegistryKey", None, "registry", "登錄存取",
+     "寫入 Run 機碼可達開機自啟，須看字串佐證"),
+    ("System.Net.WebClient", None, "network", "HTTP/FTP 下載上傳",
+     "常見正當用途：更新/資料下載"),
+    ("System.Net.Http.HttpClient", None, "network", "HTTP 通訊", ""),
+    ("System.Net.HttpWebRequest", None, "network", "HTTP 通訊", ""),
+    ("System.Net.WebRequest", None, "network", "網路請求", ""),
+    ("System.Net.FtpWebRequest", None, "network", "FTP 通訊", ""),
+    ("System.Net.Sockets.Socket", None, "network", "Socket 通訊",
+     "低階網路通訊"),
+    ("System.Net.Sockets.TcpClient", None, "network", "TCP 通訊", ""),
+    ("System.Net.Sockets.TcpListener", None, "network",
+     "TCP 監聽", "開啟監聽埠"),
+    ("System.Net.Sockets.UdpClient", None, "network", "UDP 通訊", ""),
+    ("System.Net.Mail.SmtpClient", None, "network", "SMTP 寄信", ""),
+    ("System.Net.Dns", None, "network", "DNS 解析", ""),
+    ("System.Net.NetworkInformation.Ping", None, "network",
+     "ICMP Ping", ""),
+    ("System.Diagnostics.Process", {"Start", "Kill", ".ctor"},
+     "process", "啟動/終止程序", "常見正當用途：啟動外部工具"),
+    ("System.Diagnostics.ProcessStartInfo", None, "process",
+     "程序啟動設定", ""),
+    ("System.Threading.Thread", {"Start"}, "process", "執行緒啟動",
+     ""),
+    ("System.Environment", {"Exit", "FailFast"}, "process",
+     "程序結束", ""),
+    ("Microsoft.VisualBasic.Interaction", {"Shell"}, "process",
+     "Shell 執行（VB）", ""),
+    ("System.Reflection.Assembly",
+     {"Load", "LoadFrom", "LoadFile", "LoadWithPartialName",
+      "UnsafeLoadFrom", "ReflectionOnlyLoad",
+      "ReflectionOnlyLoadFrom"}, "reflection", "動態載入組件",
+     "可載入任意組件執行"),
+    ("System.Activator", {"CreateInstance",
+                          "CreateInstanceFrom"}, "reflection",
+     "動態建立物件", ""),
+    ("System.Type", {"GetMethod", "GetMethods", "GetProperty",
+                     "GetField", "GetMember", "InvokeMember",
+                     "GetType"}, "reflection", "反射查詢", ""),
+    ("System.Reflection.MethodInfo", {"Invoke"}, "reflection",
+     "反射呼叫方法", "可呼叫任意方法"),
+    ("System.Reflection.MethodBase", {"Invoke"}, "reflection",
+     "反射呼叫方法", "可呼叫任意方法"),
+    ("System.Reflection.FieldInfo", {"GetValue", "SetValue"},
+     "reflection", "反射欄位存取", ""),
+    ("System.Reflection.PropertyInfo", {"GetValue", "SetValue"},
+     "reflection", "反射屬性存取", ""),
+    ("System.Reflection.Emit.", None, "reflection",
+     "動態程式碼產生（Emit）", "執行期產生 IL"),
+    ("System.Delegate", {"CreateDelegate"}, "reflection",
+     "動態建立 delegate", ""),
+    ("System.AppDomain", {"CreateInstance", "CreateInstanceFrom",
+                          "ExecuteAssembly", "Load"},
+     "reflection", "AppDomain 動態載入", ""),
+    ("System.Runtime.InteropServices.Marshal",
+     {"GetDelegateForFunctionPointer",
+      "GetFunctionPointerForDelegate", "PtrToStructure",
+      "StructureToPtr"}, "reflection", "原生函式指標轉換", ""),
+    ("System.Security.Cryptography.", None, "crypto",
+     "密碼學 API", "含雜湊/加密/簽章，常見正當用途"),
+    ("System.Convert", {"ToBase64String", "FromBase64String"},
+     "crypto", "Base64 編碼", "常見正當用途：資料編碼"),
+    ("System.Environment",
+     {"MachineName", "UserName", "UserDomainName", "OSVersion",
+      "GetEnvironmentVariable", "GetEnvironmentVariables",
+      "GetCommandLineArgs", "GetFolderPath", "ProcessorCount",
+      "SystemDirectory", "CurrentDirectory"}, "sysinfo",
+     "系統/環境資訊", ""),
+    ("System.Management.", None, "sysinfo", "WMI 查詢",
+     "可蒐集硬體/程序資訊"),
+    ("System.Security.Principal.WindowsIdentity", {"GetCurrent"},
+     "sysinfo", "目前使用者身分", ""),
+    ("System.Net.NetworkInformation.NetworkInterface",
+     {"GetAllNetworkInterfaces"}, "sysinfo", "網路介面資訊", ""),
+    ("System.Diagnostics.PerformanceCounter", None, "sysinfo",
+     "效能計數器", ""),
+    ("System.Runtime.InteropServices.Marshal",
+     {"AllocHGlobal", "FreeHGlobal", "Copy", "ReadInt32",
+      "ReadIntPtr", "WriteInt32", "WriteIntPtr", "ReadByte",
+      "WriteByte"}, "interop", "非受控記憶體存取", ""),
+    ("System.Runtime.InteropServices.NativeLibrary", None,
+     "interop", "原生函式庫載入", ""),
+]
+_R26A_SENSITIVE_TYPEREFS = {
+    "Microsoft.Win32.Registry": ("registry", "登錄存取"),
+    "Microsoft.Win32.RegistryKey": ("registry", "登錄存取"),
+    "System.Net.WebClient": ("network", "HTTP/FTP 下載上傳"),
+    "System.Net.Http.HttpClient": ("network", "HTTP 通訊"),
+    "System.Net.Sockets.Socket": ("network", "Socket 通訊"),
+    "System.Net.Sockets.TcpListener": ("network", "TCP 監聽"),
+    "System.Diagnostics.Process": ("process", "啟動/終止程序"),
+    "System.Reflection.Emit.AssemblyBuilder": (
+        "reflection", "動態程式碼產生（Emit）"),
+    "System.Management.ManagementObjectSearcher": (
+        "sysinfo", "WMI 查詢"),
+    "System.IO.FileSystemWatcher": ("file", "檔案變更監視"),
+}
+_R26A_STRING_PATTERNS = [
+    ("url", "network", re.compile(r"https?://[^\s\"']{4,}"),
+     "URL 字串"),
+    ("registry_path", "registry",
+     re.compile(r"(HKLM|HKCU|HKEY_LOCAL_MACHINE|"
+                r"HKEY_CURRENT_USER|SOFTWARE\\Microsoft\\Windows"
+                r"\\CurrentVersion\\Run)", re.I),
+     "登錄路徑字串"),
+    ("shell_command", "process",
+     re.compile(r"(powershell|cmd\.exe|rundll32|regsvr32|mshta|"
+                r"wscript|cscript|bitsadmin|certutil)", re.I),
+     "Shell/系統工具字串"),
+    ("ip_address", "network",
+     re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b"),
+     "IP 位址字串"),
+]
+
+
+def _r26a_analytic_rule_for(parent, method_name):
+    head, _args = _r26a_split_generic_args(parent or "")
+    for pat, methods, cat, sub, note in \
+            _R26A_DOTNET_ANALYTIC_RULES:
+        if pat.endswith("."):
+            if not head.startswith(pat):
+                continue
+        elif head != pat:
+            continue
+        if methods is not None and method_name not in methods:
+            continue
+        # 密碼學子分類細分
+        if cat == "crypto" and pat.endswith("."):
+            short = head.split(".")[-1]
+            if "Hash" in short or short.startswith(
+                    ("MD5", "SHA", "HMAC")):
+                sub = "雜湊/HMAC"
+            elif short in ("ProtectedData",):
+                sub = "DPAPI 保護資料"
+            elif "Random" in short:
+                sub = "安全隨機數"
+            elif short.startswith(("RSA", "DSA", "ECDsa",
+                                   "ECDiffieHellman")):
+                sub = "非對稱加密/簽章"
+            elif any(k in short for k in
+                     ("Aes", "DES", "Rijndael", "RC2",
+                      "TripleDES", "CryptoServiceProvider",
+                      "CryptoStream", "SymmetricAlgorithm")):
+                sub = "對稱加密"
+        return cat, sub, note
+    return None
+
+
+def analyze_dotnet_analytic(data: bytes) -> Dict[str, Any]:
+    """.NET Analytic 行為分類（靜態，證實/推定分級）。
+
+    證實：IL 呼叫點命中規則、P/Invoke 宣告；推定：僅 TypeRef
+    存在、字串模式。分類僅描述能力面向，不宣稱惡意或實際執行。"""
+    try:
+        ctx = _r23b_load_context(data)
+    except ValueError as e:
+        return {"is_dotnet": False, "error": str(e)}
+    # P/Invoke 宣告（ImplMap 表 28）
+    pinvokes = []
+    pinvoke_method_rids = {}
+    for vals in ctx["rows"].get(28, []):
+        member_coded = vals[1]
+        # MemberForwarded coded index: tag 0=Field, 1=MethodDef
+        method_rid = member_coded >> 1 if (member_coded & 1) == 1 \
+            else None
+        import_name = _r23b_heap_string(ctx, vals[2])
+        module_vals = _r23b_row(ctx, 26, vals[3])
+        module = (_r23b_heap_string(ctx, module_vals[0])
+                  if module_vals else "")
+        method_name = ""
+        if method_rid:
+            mvals = _r23b_row(ctx, 6, method_rid)
+            if mvals:
+                method_name = _r23b_heap_string(ctx, mvals[3])
+            pinvoke_method_rids[method_rid] = len(pinvokes)
+        pinvokes.append({
+            "module": module, "import_name": import_name,
+            "method": method_name, "method_rid": method_rid,
+            "mapping_flags": vals[0], "call_sites": 0,
+        })
+    findings_map = {}
+    string_hits = {}
+    call_total = 0
+    methods_scanned = 0
+    parents_with_calls = set()
+
+    def add_finding(cat, sub, title, confidence, evidence_kind,
+                    note=""):
+        key = (cat, sub, title, confidence, evidence_kind)
+        entry = findings_map.get(key)
+        if entry is None:
+            entry = {
+                "category": cat,
+                "category_label":
+                    _R26A_DOTNET_ANALYTIC_CATEGORIES[cat],
+                "subcategory": sub, "title": title,
+                "confidence": confidence,
+                "evidence_kind": evidence_kind,
+                "call_sites": 0, "examples": [], "note": note,
+            }
+            findings_map[key] = entry
+        return entry
+
+    for rid, vals in enumerate(ctx["rows"].get(6, []), start=1):
+        if not vals[0]:
+            continue
+        methods_scanned += 1
+        method = _r23b_decode_method_body(ctx, rid)
+        gen_ctx = _r23b_gen_ctx_for_method(ctx, rid)
+        for ins in method["instructions"]:
+            if ins["opcode"] == "ldstr" and "token" in ins:
+                text = _r23b_us_string(
+                    ctx, ins["token"] & 0xFFFFFF)
+                if text:
+                    for pid, cat, pat, desc in \
+                            _R26A_STRING_PATTERNS:
+                        if pat.search(text):
+                            hit = string_hits.setdefault(pid, {
+                                "pattern": pid, "category": cat,
+                                "description": desc, "count": 0,
+                                "examples": [],
+                            })
+                            hit["count"] += 1
+                            if len(hit["examples"]) < 3:
+                                hit["examples"].append({
+                                    "value": text[:120],
+                                    "in_type": method["type"],
+                                    "in_method": method["name"],
+                                    "offset": ins["offset"],
+                                })
+                continue
+            if ins["opcode"] not in ("call", "callvirt",
+                                     "newobj", "jmp") \
+                    or "token" not in ins:
+                continue
+            call_total += 1
+            token = ins["token"]
+            if (token >> 24) == 0x06 \
+                    and (token & 0xFFFFFF) in pinvoke_method_rids:
+                pinvokes[pinvoke_method_rids[
+                    token & 0xFFFFFF]]["call_sites"] += 1
+            resolved = _r23b_resolve_token(ctx, token, gen_ctx)
+            parent = resolved.get("parent") or ""
+            name = resolved.get("name") or ""
+            # get_X 屬性存取對應規則方法名
+            rule = _r26a_analytic_rule_for(parent, name)
+            if rule is None and name.startswith("get_"):
+                rule = _r26a_analytic_rule_for(parent, name[4:])
+            if rule is None:
+                continue
+            cat, sub, note = rule
+            head, _a = _r26a_split_generic_args(parent)
+            parents_with_calls.add(head)
+            entry = add_finding(
+                cat, sub, f"{head}::{name}", "證實",
+                "il_call_site", note)
+            entry["call_sites"] += 1
+            if len(entry["examples"]) < 3:
+                entry["examples"].append({
+                    "in_type": method["type"],
+                    "in_method": method["name"],
+                    "offset": ins["offset"],
+                    "opcode": ins["opcode"],
+                })
+    # P/Invoke 分類（沿用 VB Analytic API 規則表）
+    for pv in pinvokes:
+        cls = classify_api(pv["module"], pv["import_name"])
+        if cls:
+            cat = cls["category"]
+            cat = {"memory": "interop", "dynamic": "reflection",
+                   "hook": "interop"}.get(cat, cat)
+            if cat not in _R26A_DOTNET_ANALYTIC_CATEGORIES:
+                cat = "interop"
+            sub = cls["subcategory"]
+            note = cls["note"]
+        else:
+            cat, sub, note = "interop", "P/Invoke 原生呼叫", ""
+        entry = add_finding(
+            cat, sub,
+            f"{pv['module']}!{pv['import_name']}"
+            f"（{pv['method']}）",
+            "證實", "pinvoke_declaration",
+            (note + "；" if note else "")
+            + "P/Invoke 宣告存在不證實被呼叫"
+            + (f"，本組件內呼叫點 {pv['call_sites']} 處"
+               if pv["call_sites"] else "，未找到呼叫點"))
+        entry["call_sites"] += pv["call_sites"]
+    # TypeRef 僅存在（推定）
+    typeref_only = 0
+    for rid in range(1, len(ctx["rows"].get(1, [])) + 1):
+        name = _r23b_typeref_name(ctx, rid)
+        if name in _R26A_SENSITIVE_TYPEREFS \
+                and name not in parents_with_calls:
+            cat, sub = _R26A_SENSITIVE_TYPEREFS[name]
+            entry = add_finding(
+                cat, sub, f"{name}（僅 TypeRef）", "推定",
+                "typeref_only",
+                "型別引用存在但未找到呼叫點，不宣稱實際行為")
+            typeref_only += 1
+    findings = sorted(
+        findings_map.values(),
+        key=lambda f: (
+            list(_R26A_DOTNET_ANALYTIC_CATEGORIES).index(
+                f["category"]),
+            0 if f["confidence"] == "證實" else 1,
+            -f["call_sites"], f["title"]))
+    for i, f in enumerate(findings):
+        f["id"] = f"F{i + 1:03d}"
+    summary = {}
+    for cat, label in _R26A_DOTNET_ANALYTIC_CATEGORIES.items():
+        rows = [f for f in findings if f["category"] == cat]
+        summary[cat] = {
+            "label": label,
+            "confirmed": sum(
+                1 for f in rows if f["confidence"] == "證實"),
+            "inferred": sum(
+                1 for f in rows if f["confidence"] == "推定"),
+            "call_sites": sum(f["call_sites"] for f in rows),
+        }
+    stats = {
+        "methods_scanned": methods_scanned,
+        "call_instructions": call_total,
+        "findings_total": len(findings),
+        "findings_confirmed": sum(
+            1 for f in findings if f["confidence"] == "證實"),
+        "findings_inferred": sum(
+            1 for f in findings if f["confidence"] == "推定"),
+        "confirmed_call_sites": sum(
+            f["call_sites"] for f in findings
+            if f["evidence_kind"] == "il_call_site"),
+        "pinvoke_declarations": len(pinvokes),
+        "pinvoke_with_call_sites": sum(
+            1 for pv in pinvokes if pv["call_sites"]),
+        "typeref_only": typeref_only,
+        "string_pattern_hits": sum(
+            h["count"] for h in string_hits.values()),
+    }
+    return {
+        "is_dotnet": True,
+        "runtime_version": ctx["runtime_version"],
+        "metadata_version": ctx["metadata_version"],
+        "categories": _R26A_DOTNET_ANALYTIC_CATEGORIES,
+        "findings": findings,
+        "pinvokes": pinvokes,
+        "string_hits": sorted(string_hits.values(),
+                               key=lambda h: h["pattern"]),
+        "summary": summary,
+        "stats": stats,
+        "note": (".NET Analytic（靜態分類，未執行）：證實=IL "
+                 "呼叫點命中命名空間限定規則或 P/Invoke 宣告；"
+                 "推定=僅 TypeRef 存在；字串模式僅列線索不宣稱"
+                 "行為；分類描述能力面向，不宣稱惡意"),
+    }
+
+
+def format_dotnet_analytic_text(result: Dict[str, Any],
+                                path: str = "") -> str:
+    if not result.get("is_dotnet"):
+        return result.get("error", "非 .NET 組件")
+    stats = result["stats"]
+    lines = ["=" * 64,
+             ".NET Analytic 行為分類（第二十六輪 A，靜態分析）",
+             "=" * 64]
+    if path:
+        lines.append(f"檔案: {path}（未執行）")
+    lines.append(result["note"])
+    lines.append(
+        f"掃描方法 {stats['methods_scanned']}、呼叫指令 "
+        f"{stats['call_instructions']}；finding "
+        f"{stats['findings_total']}"
+        f"（證實 {stats['findings_confirmed']}、"
+        f"推定 {stats['findings_inferred']}，證實呼叫點 "
+        f"{stats['confirmed_call_sites']}）；P/Invoke 宣告 "
+        f"{stats['pinvoke_declarations']}"
+        f"（有呼叫點 {stats['pinvoke_with_call_sites']}）；"
+        f"字串模式命中 {stats['string_pattern_hits']}（線索）")
+    lines.append("")
+    lines.append("分類摘要（證實/推定/呼叫點）：")
+    for cat, row in result["summary"].items():
+        lines.append(
+            f"  {row['label']}: {row['confirmed']}/"
+            f"{row['inferred']}/{row['call_sites']}")
+    current = None
+    for f in result["findings"]:
+        if f["category"] != current:
+            current = f["category"]
+            lines.append("")
+            lines.append(f"── {f['category_label']} ──")
+        lines.append(
+            f"[{f['id']}] [{f['confidence']}] {f['subcategory']}: "
+            f"{f['title']}（呼叫點 {f['call_sites']}，"
+            f"{f['evidence_kind']}）")
+        for ex in f["examples"]:
+            lines.append(
+                f"      例: {ex['in_type']}::{ex['in_method']} "
+                f"IL_{ex['offset']:04X}")
+        if f["note"]:
+            lines.append(f"      註: {f['note']}")
+    if result["string_hits"]:
+        lines.append("")
+        lines.append("字串線索（推定，不宣稱行為）：")
+        for hit in result["string_hits"]:
+            lines.append(
+                f"  {hit['description']} x{hit['count']}")
+            for ex in hit["examples"]:
+                lines.append(
+                    f"      {ex['value']!r} @ "
+                    f"{ex['in_type']}::{ex['in_method']}")
+    return "\n".join(lines)
+
+
+# ── 第二十七輪 A：expression tree 還原 + BAML PropertyCustom
+# 解碼 + 靜態資源鍵（系統資源表）──
+# BAML 緊湊值格式依公開 BAML 規格知識（PropertyCustom
+# serializer 資料佈局、compact double、path data 操作碼）；
+# 系統資源 id 依 WPF SystemResourceKeyID 枚舉順序轉錄
+# （僅名稱與順序，未複製程式邏輯；錨點以 MahApps 真樣本
+# 上下文驗證，見 round27_a_diag.md）。延伸色區塊
+# （InactiveSelectionHighlight/AccentColor 等）編碼偏移
+# 證據不足，明標未解，不猜。
+_R27A_SYSTEM_COLOR_BASES = (
+    "ActiveBorder ActiveCaption ActiveCaptionText AppWorkspace "
+    "Control ControlDark ControlDarkDark ControlLight "
+    "ControlLightLight ControlText Desktop GradientActiveCaption "
+    "GradientInactiveCaption GrayText Highlight HighlightText "
+    "HotTrack InactiveBorder InactiveCaption InactiveCaptionText "
+    "Info InfoText Menu MenuBar MenuHighlight MenuText ScrollBar "
+    "Window WindowFrame WindowText").split()
+_R27A_SYSTEM_FONT_GROUPS = (
+    "Caption SmallCaption Menu Status Message Icon").split()
+_R27A_SYSTEM_PARAMETER_NAMES = (
+    "ThinHorizontalBorderHeight ThinVerticalBorderWidth "
+    "CursorWidth CursorHeight ThickHorizontalBorderHeight "
+    "ThickVerticalBorderWidth FixedFrameHorizontalBorderHeight "
+    "FixedFrameVerticalBorderWidth FocusHorizontalBorderHeight "
+    "FocusVerticalBorderWidth FullPrimaryScreenWidth "
+    "FullPrimaryScreenHeight HorizontalScrollBarButtonWidth "
+    "HorizontalScrollBarHeight HorizontalScrollBarThumbWidth "
+    "IconWidth IconHeight IconGridWidth IconGridHeight "
+    "MaximizedPrimaryScreenWidth MaximizedPrimaryScreenHeight "
+    "MaximumWindowTrackWidth MaximumWindowTrackHeight "
+    "MenuCheckmarkWidth MenuCheckmarkHeight MenuButtonWidth "
+    "MenuButtonHeight MinimumWindowWidth MinimumWindowHeight "
+    "MinimizedWindowWidth MinimizedWindowHeight MinimizedGridWidth "
+    "MinimizedGridHeight MinimumWindowTrackWidth "
+    "MinimumWindowTrackHeight PrimaryScreenWidth PrimaryScreenHeight "
+    "WindowCaptionButtonWidth WindowCaptionButtonHeight "
+    "ResizeFrameHorizontalBorderHeight ResizeFrameVerticalBorderWidth "
+    "SmallIconWidth SmallIconHeight SmallWindowCaptionButtonWidth "
+    "SmallWindowCaptionButtonHeight VirtualScreenWidth "
+    "VirtualScreenHeight VerticalScrollBarWidth "
+    "VerticalScrollBarButtonHeight WindowCaptionHeight "
+    "KanjiWindowHeight MenuBarHeight SmallCaptionHeight "
+    "VerticalScrollBarThumbHeight IsImmEnabled IsMediaCenter "
+    "IsMenuDropRightAligned IsMiddleEastEnabled IsMousePresent "
+    "IsMouseWheelPresent IsPenWindows IsRemotelyControlled "
+    "IsRemoteSession ShowSounds IsSlowMachine SwapButtons IsTabletPC "
+    "VirtualScreenLeft VirtualScreenTop FocusBorderWidth "
+    "FocusBorderHeight HighContrast DropShadow FlatMenu WorkArea "
+    "IconHorizontalSpacing IconVerticalSpacing IconTitleWrap "
+    "KeyboardCues KeyboardDelay KeyboardPreference KeyboardSpeed "
+    "SnapToDefaultButton WheelScrollLines MouseHoverTime "
+    "MouseHoverHeight MouseHoverWidth MenuDropAlignment MenuFade "
+    "MenuShowDelay ComboBoxAnimation ClientAreaAnimation CursorShadow "
+    "GradientCaptions HotTracking ListBoxSmoothScrolling MenuAnimation "
+    "SelectionFade StylusHotTracking ToolTipAnimation ToolTipFade "
+    "UIEffects MinimizeAnimation Border CaretWidth "
+    "ForegroundFlashCount DragFullWindows BorderWidth ScrollWidth "
+    "ScrollHeight CaptionWidth CaptionHeight SmallCaptionWidth "
+    "MenuWidth MenuHeight ComboBoxPopupAnimation MenuPopupAnimation "
+    "ToolTipPopupAnimation PowerLineStatus").split()
+_R27A_THEME_STYLE_KEYS = (
+    ("SystemParameters", "FocusVisualStyle"),
+    ("SystemParameters", "NavigationChromeDownLevelStyle"),
+    ("SystemParameters", "NavigationChromeStyle"),
+    # id 218 = InternalSystemParametersEnd 標記，非真實成員
+    None,
+    ("MenuItem", "SeparatorStyle"),
+    ("GridView", "GridViewScrollViewerStyle"),
+    ("GridView", "GridViewStyle"),
+    ("GridView", "GridViewItemContainerStyle"),
+    ("StatusBar", "SeparatorStyle"),
+    ("ToolBar", "ButtonStyle"),
+    ("ToolBar", "ToggleButtonStyle"),
+    ("ToolBar", "SeparatorStyle"),
+    ("ToolBar", "CheckBoxStyle"),
+    ("ToolBar", "RadioButtonStyle"),
+    ("ToolBar", "ComboBoxStyle"),
+    ("ToolBar", "TextBoxStyle"),
+    ("ToolBar", "MenuStyle"),
+)
+# InternalSystemThemeStylesEnd = 232（資源本身區塊偏移，推定）
+_R27A_SYSTEM_RESOURCE_END = 232
+
+
+def _r27a_build_system_resource_table():
+    """SystemResourceKeyID -> (owner, member)；標記 id 不入表。
+
+    id 佈局：1-30 SystemColors *Brush、31-60 *Color、
+    61/62 標記、63-92 SystemFonts、93/94 標記、
+    95-213 SystemParameters、214 標記、215-231 主題樣式鍵。
+    """
+    table = {}
+    for i, base in enumerate(_R27A_SYSTEM_COLOR_BASES):
+        table[1 + i] = ("SystemColors", base + "Brush")
+        table[31 + i] = ("SystemColors", base + "Color")
+    rid = 63
+    for group in _R27A_SYSTEM_FONT_GROUPS:
+        for suffix in ("FontSize", "FontFamily", "FontStyle",
+                       "FontWeight", "FontTextDecorations"):
+            table[rid] = ("SystemFonts", group + suffix)
+            rid += 1
+    for i, name in enumerate(_R27A_SYSTEM_PARAMETER_NAMES):
+        table[95 + i] = ("SystemParameters", name)
+    for i, entry in enumerate(_R27A_THEME_STYLE_KEYS):
+        if entry is not None:
+            table[215 + i] = entry
+    return table
+
+
+_R27A_SYSTEM_RESOURCE_TABLE = _r27a_build_system_resource_table()
+
+
+def _r27a_system_resource_name(vid):
+    """BAML 靜態成員負 id -> (名稱, 種類) 或 None。
+
+    種類 key = *Key 資源鍵（id 本身取負，證實）；
+    resource = 資源本身（id + 232 取負，舊版公式推定，
+    延伸色時代偏移未證實，呼叫端明標）。
+    """
+    if vid >= 0:
+        return None
+    n = -vid
+    entry = _R27A_SYSTEM_RESOURCE_TABLE.get(n)
+    if entry:
+        return (f"{entry[0]}.{entry[1]}Key", "key")
+    entry = _R27A_SYSTEM_RESOURCE_TABLE.get(
+        n - _R27A_SYSTEM_RESOURCE_END)
+    if entry and n > _R27A_SYSTEM_RESOURCE_END:
+        return (f"{entry[0]}.{entry[1]}", "resource")
+    return None
+
+
+def _r27a_fmt_num(value):
+    if value == int(value) and abs(value) < 1e15:
+        return str(int(value))
+    return f"{value:.10g}"
+
+
+def _r27a_baml_compact_double(blob, pos, end):
+    """compact double -> (float, new_pos)；失敗 (None, pos)。
+
+    型別位元組：1=0、2=1、3=-1、4=Int32 縮放值（值*1e6）、
+    5=IEEE754 double（8 B）。
+    """
+    if pos >= end:
+        return None, pos
+    kind = blob[pos]
+    pos += 1
+    if kind == 1:
+        return 0.0, pos
+    if kind == 2:
+        return 1.0, pos
+    if kind == 3:
+        return -1.0, pos
+    if kind == 4:
+        if pos + 4 > end:
+            return None, pos
+        return (struct.unpack_from("<i", blob, pos)[0] / 1000000.0,
+                pos + 4)
+    if kind == 5:
+        if pos + 8 > end:
+            return None, pos
+        return struct.unpack_from("<d", blob, pos)[0], pos + 8
+    return None, pos
+
+
+def _r27a_baml_path_data(payload):
+    """XamlPathDataSerializer 緊湊路徑 -> XAML path 迷你語言。
+
+    操作位元組低 4 位元為操作、高 4 位元為旗標
+    （0x10 filled/stroked、0x20 closed/smooth join、
+    0x40/0x80 x/y 為縮放 Int32）。stroked/smooth/filled
+    旗標迷你語言無對應，明標於 diag；closed 還原為 Z、
+    FillRule 還原為 F0/F1 前綴。完整消費且遇 Closed
+    才算解碼成功，否則回傳 None。
+    """
+    pos = 0
+    end = len(payload)
+    parts = []
+    fill_rule = None
+    pending_close = False
+    closed_seen = False
+
+    def read_point(flags):
+        nonlocal pos
+        coords = []
+        for scaled_flag in (0x40, 0x80):
+            if flags & scaled_flag:
+                if pos + 4 > end:
+                    return None
+                coords.append(
+                    struct.unpack_from("<i", payload, pos)[0]
+                    / 1000000.0)
+                pos += 4
+            else:
+                value, pos2 = _r27a_baml_compact_double(
+                    payload, pos, end)
+                if value is None:
+                    return None
+                pos = pos2
+                coords.append(value)
+        return coords
+
+    def read_compact_point():
+        nonlocal pos
+        coords = []
+        for _ in range(2):
+            value, pos2 = _r27a_baml_compact_double(
+                payload, pos, end)
+            if value is None:
+                return None
+            pos = pos2
+            coords.append(value)
+        return coords
+
+    def fmt_point(pt):
+        return (f"{_r27a_fmt_num(pt[0])},"
+                f"{_r27a_fmt_num(pt[1])}")
+
+    while pos < end:
+        op_byte = payload[pos]
+        pos += 1
+        op = op_byte & 0x0F
+        flags = op_byte & 0xF0
+        if op == 8:  # Closed（資料結束）
+            closed_seen = True
+            break
+        if op == 9:  # FillRule
+            fill_rule = "F1" if flags & 0x10 else "F0"
+            continue
+        if op == 0:  # BeginFigure
+            if pending_close:
+                parts.append("Z")
+                pending_close = False
+            pt = read_point(flags)
+            if pt is None:
+                return None
+            parts.append(f"M {fmt_point(pt)}")
+            pending_close = bool(flags & 0x20)
+        elif op == 1:  # LineTo
+            pt = read_point(flags)
+            if pt is None:
+                return None
+            parts.append(f"L {fmt_point(pt)}")
+        elif op == 2:  # QuadraticBezierTo
+            pt1 = read_point(flags)
+            pt2 = read_compact_point() if pt1 else None
+            if not pt1 or not pt2:
+                return None
+            parts.append(
+                f"Q {fmt_point(pt1)} {fmt_point(pt2)}")
+        elif op == 3:  # BezierTo
+            pt1 = read_point(flags)
+            pt2 = read_compact_point() if pt1 else None
+            pt3 = read_compact_point() if pt2 else None
+            if not pt1 or not pt2 or not pt3:
+                return None
+            parts.append(
+                f"C {fmt_point(pt1)} {fmt_point(pt2)} "
+                f"{fmt_point(pt3)}")
+        elif op in (4, 5, 6):  # PolyLine/PolyQuad/PolyBezier
+            if pos + 4 > end:
+                return None
+            count = struct.unpack_from("<i", payload, pos)[0]
+            pos += 4
+            if count < 0 or count > 100000:
+                return None
+            pts = []
+            for _ in range(count):
+                pt = read_compact_point()
+                if pt is None:
+                    return None
+                pts.append(pt)
+            if op == 4:
+                for pt in pts:
+                    parts.append(f"L {fmt_point(pt)}")
+            elif op == 5:
+                if len(pts) % 2:
+                    return None
+                for i in range(0, len(pts), 2):
+                    parts.append(
+                        f"Q {fmt_point(pts[i])} "
+                        f"{fmt_point(pts[i + 1])}")
+            else:
+                if len(pts) % 3:
+                    return None
+                for i in range(0, len(pts), 3):
+                    parts.append(
+                        f"C {fmt_point(pts[i])} "
+                        f"{fmt_point(pts[i + 1])} "
+                        f"{fmt_point(pts[i + 2])}")
+        elif op == 7:  # ArcTo
+            pt = read_point(flags)
+            if pt is None or pos >= end:
+                return None
+            arc_flags = payload[pos]
+            pos += 1
+            size = read_compact_point()
+            if size is None:
+                return None
+            rotation, pos2 = _r27a_baml_compact_double(
+                payload, pos, end)
+            if rotation is None:
+                return None
+            pos = pos2
+            large = 1 if arc_flags & 0x0F else 0
+            sweep = 1 if arc_flags & 0xF0 else 0
+            parts.append(
+                f"A {fmt_point(size)} "
+                f"{_r27a_fmt_num(rotation)} {large} {sweep} "
+                f"{fmt_point(pt)}")
+        else:
+            return None
+    if not closed_seen or pos != end:
+        return None
+    if pending_close:
+        parts.append("Z")
+    text = " ".join(parts)
+    if fill_rule:
+        text = f"{fill_rule} {text}"
+    return text
+
+
+def _r27a_baml_decode_custom(ser_name, serializer_raw, payload,
+                             type_name_plain, property_name_plain):
+    """PropertyCustom 緊湊值解碼 -> (文字或 None, 是否解碼)。
+
+    type_name_plain/property_name_plain 為 parse_baml 內的
+    不計數名稱解析（PropertyCustom 內部 id 另計 custom
+    統計，不灌入 known 名稱分母）。未支援 serializer 或
+    格式不符回傳 (None, False)，呼叫端明標未解碼。
+    """
+    try:
+        if ser_name == "DependencyPropertyConverter":
+            if serializer_raw & 0x4000:
+                # Int16 型別 id + 成員名字串
+                if len(payload) < 3:
+                    return None, False
+                tid = struct.unpack_from("<h", payload, 0)[0]
+                member, p = _r25a_bw_string(payload, 2)
+                if member is None or p != len(payload):
+                    return None, False
+                owner = type_name_plain(tid)
+                if owner is None:
+                    return (f"Type#{tid}.{member} /*型別未解*/",
+                            False)
+                short = owner.split(".")[-1].split("+")[-1]
+                return f"{short}.{member}", True
+            if len(payload) != 2:
+                return None, False
+            pid = struct.unpack_from("<h", payload, 0)[0]
+            name = property_name_plain(pid)
+            if name is None:
+                return f"Property#{pid} /*屬性未解*/", False
+            return name, True
+        if ser_name == "XamlBrushSerializer":
+            if not payload:
+                return None, False
+            if payload[0] == 1 and len(payload) == 5:
+                argb = struct.unpack_from("<I", payload, 1)[0]
+                return f"#{argb:08X}", True
+            if payload[0] == 2:
+                text, p = _r25a_bw_string(payload, 1)
+                if text is not None and p == len(payload):
+                    return text, True
+            return None, False
+        if ser_name == "BooleanConverter":
+            if len(payload) == 1:
+                return ("True" if payload[0] else "False"), True
+            return None, False
+        if ser_name == "EnumConverter":
+            # UInt32 列舉值；列舉型別檔案未命名，成員名未解
+            if len(payload) == 4:
+                value = struct.unpack_from("<I", payload, 0)[0]
+                return f"{value} /*enum 值，成員名未解*/", True
+            return None, False
+        if ser_name == "StringConverter":
+            text, p = _r25a_bw_string(payload, 0)
+            if text is not None and p == len(payload):
+                return text, True
+            return None, False
+        if ser_name == "XamlInt32CollectionSerializer":
+            if len(payload) < 5:
+                return None, False
+            kind = payload[0]
+            count = struct.unpack_from("<i", payload, 1)[0]
+            if count < 0 or count > 1000000:
+                return None, False
+            pos = 5
+            if kind == 1:  # consecutive：首值 + 連續
+                if pos + 4 != len(payload):
+                    return None, False
+                first = struct.unpack_from("<i", payload, pos)[0]
+                values = [first + i for i in range(count)]
+            elif kind in (2, 3, 4):
+                fmt = {2: "<B", 3: "<H", 4: "<i"}[kind]
+                size = struct.calcsize(fmt)
+                if pos + count * size != len(payload):
+                    return None, False
+                values = [
+                    struct.unpack_from(fmt, payload,
+                                       pos + i * size)[0]
+                    for i in range(count)]
+            else:
+                return None, False
+            return " ".join(str(v) for v in values), True
+        if ser_name in ("XamlPointCollectionSerializer",
+                        "XamlPoint3DCollectionSerializer",
+                        "XamlVector3DCollectionSerializer"):
+            dims = 2 if "PointCollection" in ser_name else 3
+            if len(payload) < 4:
+                return None, False
+            count = struct.unpack_from("<I", payload, 0)[0]
+            if count > 1000000:
+                return None, False
+            pos = 4
+            items = []
+            for _ in range(count):
+                coords = []
+                for _ in range(dims):
+                    value, pos2 = _r27a_baml_compact_double(
+                        payload, pos, len(payload))
+                    if value is None:
+                        return None, False
+                    pos = pos2
+                    coords.append(_r27a_fmt_num(value))
+                items.append(",".join(coords))
+            if pos != len(payload):
+                return None, False
+            return " ".join(items), True
+        if ser_name == "XamlPathDataSerializer":
+            text = _r27a_baml_path_data(payload)
+            if text is not None:
+                return text, True
+            return None, False
+    except (struct.error, IndexError):
+        return None, False
+    return None, False
+
+
+# ── expression tree 還原（第二十七輪 A）──
+# 直線符號執行：堆疊節點追蹤 Expression.* 工廠呼叫鏈，
+# 還原成 C# lambda 形式。節點 complete=False 表示含
+# 未知來源（參數/欄位/未處理工廠方法等），計入 partial，
+# 不宣稱完整還原。分支不清空堆疊（fall-through 近似，
+# 明標 approx）。
+_R27A_EXPR_BINARY = {
+    "Add": ("+", 60), "AddChecked": ("+", 60),
+    "Subtract": ("-", 60), "SubtractChecked": ("-", 60),
+    "Multiply": ("*", 70), "MultiplyChecked": ("*", 70),
+    "Divide": ("/", 70), "Modulo": ("%", 70),
+    "LeftShift": ("<<", 55), "RightShift": (">>", 55),
+    "LessThan": ("<", 50), "LessThanOrEqual": ("<=", 50),
+    "GreaterThan": (">", 50), "GreaterThanOrEqual": (">=", 50),
+    "Equal": ("==", 45), "NotEqual": ("!=", 45),
+    "And": ("&", 40), "ExclusiveOr": ("^", 38),
+    "Or": ("|", 36), "AndAlso": ("&&", 30),
+    "OrElse": ("||", 25), "Coalesce": ("??", 20),
+    "Assign": ("=", 10),
+    "AddAssign": ("+=", 10), "SubtractAssign": ("-=", 10),
+    "MultiplyAssign": ("*=", 10), "DivideAssign": ("/=", 10),
+    "ModuloAssign": ("%=", 10), "AndAssign": ("&=", 10),
+    "OrAssign": ("|=", 10), "ExclusiveOrAssign": ("^=", 10),
+    "LeftShiftAssign": ("<<=", 10),
+    "RightShiftAssign": (">>=", 10),
+}
+_R27A_EXPR_CHECKED = {"AddChecked", "SubtractChecked",
+                      "MultiplyChecked", "NegateChecked",
+                      "ConvertChecked"}
+# ExpressionType 列舉值（公開 API 順序）-> 工廠方法名子集
+_R27A_EXPRESSION_TYPE_NAMES = {
+    0: "Add", 1: "AddChecked", 2: "And", 3: "AndAlso",
+    7: "Coalesce", 12: "Divide", 13: "Equal", 14: "ExclusiveOr",
+    15: "GreaterThan", 16: "GreaterThanOrEqual", 19: "LeftShift",
+    20: "LessThan", 21: "LessThanOrEqual", 25: "Modulo",
+    26: "Multiply", 27: "MultiplyChecked", 28: "Negate",
+    29: "UnaryPlus", 30: "NegateChecked", 34: "Not",
+    35: "NotEqual", 36: "Or", 37: "OrElse", 39: "Power",
+    40: "Quote", 41: "RightShift", 42: "Subtract",
+    43: "SubtractChecked", 46: "Assign", 63: "AddAssign",
+    64: "AndAssign", 65: "DivideAssign",
+    66: "ExclusiveOrAssign", 67: "LeftShiftAssign",
+    68: "ModuloAssign", 69: "MultiplyAssign", 70: "OrAssign",
+    71: "PowerAssign", 72: "RightShiftAssign",
+    73: "SubtractAssign",
+}
+
+
+_R27A_EXPR_FACTORY_NAMES = frozenset(
+    list(_R27A_EXPR_BINARY) + [
+        "Power", "Negate", "NegateChecked", "UnaryPlus", "Not",
+        "OnesComplement", "IsTrue", "IsFalse", "Parameter",
+        "Variable", "Constant", "Lambda", "Call", "Property",
+        "Field", "MakeMemberAccess", "Convert", "ConvertChecked",
+        "TypeAs", "Unbox", "TypeIs", "Condition", "New",
+        "NewArrayInit", "NewArrayBounds", "MemberInit",
+        "ListInit", "Bind", "ElementInit", "Block", "Invoke",
+        "Quote", "Default", "ArrayIndex", "ArrayLength", "Index",
+        "Throw", "MakeBinary", "MakeUnary", "Empty",
+        # 第二十八輪 A：Try/Switch/Loop 及其構成件
+        "TryCatch", "TryCatchFinally", "TryFinally", "TryFault",
+        "MakeTry", "Catch", "MakeCatchBlock",
+        "Switch", "SwitchCase", "Loop", "Label", "Goto",
+        "Break", "Continue", "Return", "IfThen", "IfThenElse",
+        # 第二十九輪 A：RuntimeVariables/Dynamic 還原
+        "RuntimeVariables", "Dynamic", "MakeDynamic",
+        # 已知但未還原的工廠方法（計 unhandled，明標）
+        "DebugInfo", "Increment", "Decrement",
+        "PreIncrementAssign", "PreDecrementAssign",
+        "PostIncrementAssign", "PostDecrementAssign",
+    ])
+
+
+def _r27a_node(text, kind="value", prec=100, complete=True,
+               is_expr=False, **extra):
+    node = {"text": text, "kind": kind, "prec": prec,
+            "complete": complete, "is_expr": is_expr}
+    node.update(extra)
+    return node
+
+
+def _r27a_paren(node, min_prec):
+    if node["prec"] < min_prec:
+        return f"({node['text']})"
+    return node["text"]
+
+
+def _r27a_short_type(type_text):
+    """型別文字縮短：去命名空間、保留泛型參數（遞迴縮短）。"""
+    if not type_text:
+        return type_text
+    text = type_text.strip()
+    suffix = ""
+    while text.endswith("[]") or text.endswith("?"):
+        suffix = text[-2:] + suffix if text.endswith("[]") \
+            else "?" + suffix
+        text = text[:-2] if text.endswith("[]") else text[:-1]
+    if "<" in text and text.endswith(">"):
+        head, args = _r26a_split_generic_args(text)
+        return (f"{_r27a_short_type(head)}<"
+                f"{', '.join(_r27a_short_type(a) for a in args)}>"
+                f"{suffix}")
+    head = text.split(".")[-1].split("+")[-1]
+    head = _r23b_strip_arity(head)
+    # BCL 基本型別以 C# 關鍵字呈現（System.Object -> object）；
+    # 僅限 System 命名空間或無命名空間的已知名稱
+    if text == head or text == f"System.{head}":
+        head = _R27A_CSHARP_KEYWORD_TYPES.get(head, head)
+    return head + suffix
+
+
+_R27A_CSHARP_KEYWORD_TYPES = {
+    "Boolean": "bool", "Byte": "byte", "SByte": "sbyte",
+    "Char": "char", "Decimal": "decimal", "Double": "double",
+    "Single": "float", "Int16": "short", "Int32": "int",
+    "Int64": "long", "UInt16": "ushort", "UInt32": "uint",
+    "UInt64": "ulong", "Object": "object", "String": "string",
+    "Void": "void",
+}
+
+
+def _r27a_unquote(text):
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            return bytes(text[1:-1], "utf-8").decode(
+                "unicode_escape")
+        except (UnicodeDecodeError, ValueError):
+            return text[1:-1]
+    return None
+
+
+def _r27a_items_of(node):
+    """陣列/清單節點 -> 元素節點清單；非集合回傳 None。"""
+    if node is None:
+        return None
+    if node["kind"] in ("array", "list"):
+        return node.get("items") or []
+    if node["kind"] == "value" and node.get("items") is not None:
+        return node["items"]
+    return None
+
+
+def analyze_dotnet_exprtree(data: bytes) -> Dict[str, Any]:
+    """expression tree 還原：Expression.* 工廠呼叫鏈 -> lambda。
+
+    證實＝IL 呼叫點 parent 為 System.Linq.Expressions.
+    Expression 的工廠方法；還原完整度以節點 complete
+    分級（未知來源/未處理工廠方法計 partial）。
+    """
+    try:
+        ctx = _r23b_load_context(data)
+    except ValueError as e:
+        return {"is_dotnet": False, "error": str(e)}
+    stats: Dict[str, Any] = {
+        "methods_scanned": 0, "methods_with_expr_calls": 0,
+        "expr_related_calls": 0, "factory_calls": 0,
+        "factory_by_name": {}, "lambda_sites": 0,
+        "lambdas_recovered": 0, "lambdas_partial": 0,
+        "parameter_sites": 0, "constant_sites": 0,
+        "expression_call_sites": 0, "compile_sites": 0,
+        "unhandled_factory_calls": 0, "expression_roots": 0,
+        "roots_recovered": 0,
+        # 第二十八輪 A：Try/Switch/Loop 還原計數
+        # （recovered＝節點 complete，含未知來源計 partial）
+        "try_sites": 0, "try_recovered": 0,
+        "switch_sites": 0, "switch_recovered": 0,
+        "loop_sites": 0, "loop_recovered": 0,
+        "catch_sites": 0, "switch_case_sites": 0,
+        "label_target_sites": 0, "goto_sites": 0,
+        # 第二十九輪 A：RuntimeVariables/Dynamic 還原計數
+        # （recovered＝節點 complete；variable_sites 為
+        # parameter_sites 中 Expression.Variable 的子集）
+        "variable_sites": 0,
+        "runtime_variables_sites": 0,
+        "runtime_variables_recovered": 0,
+        "runtime_variable_refs": 0,
+        "dynamic_sites": 0, "dynamic_recovered": 0,
+        "binder_sites": 0, "binder_recovered": 0,
+        "binder_by_op": {}, "arg_info_sites": 0,
+    }
+    lambdas: List[Dict[str, Any]] = []
+    roots: List[Dict[str, Any]] = []
+    binops = {"add": "+", "sub": "-", "mul": "*", "div": "/",
+              "rem": "%", "and": "&", "or": "|", "xor": "^",
+              "shl": "<<", "shr": ">>", "shr.un": ">>",
+              "ceq": "==", "cgt": ">", "cgt.un": ">",
+              "clt": "<", "clt.un": "<"}
+
+    for rid in range(1, len(ctx["rows"].get(6, [])) + 1):
+        method = _r23b_decode_method_body(ctx, rid)
+        if not method["instructions"]:
+            continue
+        stats["methods_scanned"] += 1
+        gen_ctx = _r23b_gen_ctx_for_method(ctx, rid)
+        msig = method["sig"] or {"params": [], "has_this": False}
+        is_static = bool(method["flags"] & 0x0010)
+        has_this = bool(msig.get("has_this")) and not is_static
+        param_names = {int(k): v for k, v in
+                       method["param_names"].items()}
+        arg_names: Dict[int, str] = {}
+        offset = 1 if has_this else 0
+        if has_this:
+            arg_names[0] = "this"
+        for i in range(len(msig.get("params") or [])):
+            pname = param_names.get(i + 1) or f"arg{i}"
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", pname):
+                pname = f"arg{i}"
+            arg_names[offset + i] = pname
+        stack: List[Dict[str, Any]] = []
+        locals_: Dict[int, Dict[str, Any]] = {}
+        param_counter = [0]
+        label_counter = [0]
+        method_has_expr = [False]
+
+        def pop():
+            if stack:
+                return stack.pop()
+            return _r27a_node("/*stack?*/", kind="unknown",
+                              complete=False)
+
+        def pop_many(n):
+            items = [pop() for _ in range(n)]
+            items.reverse()
+            return items
+
+        def unknown_value(text):
+            return _r27a_node(text, kind="value", complete=False)
+
+        def expr_node(text, prec, operands, **extra):
+            complete = all(o["is_expr"] and o["complete"]
+                           for o in operands)
+            return _r27a_node(text, kind="expr", prec=prec,
+                              complete=complete, is_expr=True,
+                              **extra)
+
+        def factory(name, args, sig_params, type_args, ins):
+            """Expression.<name>(args) -> 節點。"""
+            stats["factory_calls"] += 1
+            by_name = stats["factory_by_name"]
+            by_name[name] = by_name.get(name, 0) + 1
+            method_has_expr[0] = True
+
+            def unhandled():
+                stats["unhandled_factory_calls"] += 1
+                text = (f"Expression.{name}"
+                        f"({', '.join(a['text'] for a in args)})")
+                return _r27a_node(text, kind="expr", complete=False,
+                                  is_expr=True)
+
+            # ── 第二十八輪 A 輔助：控制流節點 ──
+            def is_null(node):
+                return (node is not None
+                        and node["kind"] == "value"
+                        and node["text"] == "null")
+
+            def flatten(nodes):
+                flat = []
+                for a in nodes:
+                    items = _r27a_items_of(a)
+                    if items is not None:
+                        for it in items:
+                            flat.append(it if it is not None else
+                                        _r27a_node(
+                                            "/*item?*/",
+                                            kind="unknown",
+                                            complete=False))
+                    else:
+                        flat.append(a)
+                return flat
+
+            def ctrl_node(text, operands, kind="expr",
+                          extra_complete=True, **extra):
+                # 控制流節點完整度：操作數須 complete，且為
+                # expression 節點或已知構成件（param/catch/
+                # switchcase/labeltarget/type/literal/method/
+                # member）；未知來源（變數傳入的 handlers/
+                # comparison/label 等）計 partial，不灌分。
+                allowed = ("param", "catch", "switchcase",
+                           "labeltarget", "type", "literal",
+                           "method", "member", "binder",
+                           "arg_info")
+                complete = extra_complete and all(
+                    o["complete"] and (o["is_expr"]
+                                       or o["kind"] in allowed)
+                    for o in operands)
+                return _r27a_node(
+                    text, kind=kind, prec=100, complete=complete,
+                    is_expr=(kind == "expr"), **extra)
+
+            def type_text_of(node):
+                if node is None or is_null(node):
+                    return None
+                if node["kind"] == "type":
+                    return _r27a_short_type(
+                        node.get("type_name") or node["text"])
+                return None
+
+            if name in _R27A_EXPR_BINARY and len(args) >= 2:
+                op, prec = _R27A_EXPR_BINARY[name]
+                left, right = args[0], args[1]
+                text = (f"{_r27a_paren(left, prec)} {op} "
+                        f"{_r27a_paren(right, prec + 1)}")
+                if name in _R27A_EXPR_CHECKED:
+                    text = f"checked({text})"
+                    prec = 100
+                return expr_node(text, prec, [left, right])
+            if name == "Power" and len(args) >= 2:
+                return expr_node(
+                    f"Math.Pow({args[0]['text']}, "
+                    f"{args[1]['text']})", 100, args[:2])
+            if name in ("Negate", "NegateChecked", "UnaryPlus",
+                        "Not", "OnesComplement") and args:
+                sym = {"Negate": "-", "NegateChecked": "-",
+                       "UnaryPlus": "+", "Not": "!",
+                       "OnesComplement": "~"}[name]
+                text = f"{sym}{_r27a_paren(args[0], 90)}"
+                if name == "NegateChecked":
+                    text = f"checked({text})"
+                return expr_node(text, 90, args[:1])
+            if name in ("IsTrue", "IsFalse") and args:
+                op = "==" if name == "IsTrue" else "!="
+                return expr_node(
+                    f"{_r27a_paren(args[0], 46)} {op} true",
+                    45, args[:1])
+            if name in ("Parameter", "Variable") and args:
+                stats["parameter_sites"] += 1
+                if name == "Variable":
+                    stats["variable_sites"] += 1
+                type_text = (args[0].get("type_name")
+                             or args[0]["text"])
+                pname = None
+                if len(args) >= 2:
+                    pname = _r27a_unquote(args[1]["text"])
+                complete = args[0]["kind"] == "type" and (
+                    len(args) < 2 or pname is not None)
+                if not pname or not re.fullmatch(
+                        r"[A-Za-z_][A-Za-z0-9_]*", pname):
+                    param_counter[0] += 1
+                    pname = f"p{param_counter[0]}"
+                    if len(args) >= 2:
+                        complete = False
+                return _r27a_node(
+                    pname, kind="param", complete=complete,
+                    is_expr=True, param_name=pname,
+                    param_type=_r27a_short_type(type_text),
+                    is_variable=(name == "Variable"))
+            if name == "Constant" and args:
+                stats["constant_sites"] += 1
+                value = args[0]
+                complete = value["kind"] in (
+                    "literal", "type") or (
+                    value["kind"] == "value"
+                    and value["text"] == "null")
+                return _r27a_node(
+                    value["text"], kind="expr",
+                    prec=value["prec"], complete=complete,
+                    is_expr=True)
+            if name == "Lambda":
+                stats["lambda_sites"] += 1
+                delegate_type = None
+                rest = list(args)
+                if type_args:
+                    delegate_type = type_args[0]
+                elif rest and rest[0]["kind"] == "type" \
+                        and len(rest) >= 2:
+                    delegate_type = (rest[0].get("type_name")
+                                     or rest[0]["text"])
+                    rest = rest[1:]
+                if not rest:
+                    return unhandled()
+                body = rest[0]
+                params: List[Dict[str, Any]] = []
+                if len(rest) >= 2:
+                    items = _r27a_items_of(rest[1])
+                    if items is not None:
+                        params = list(items)
+                    elif rest[1]["kind"] == "param":
+                        params = [rest[1]]
+                    else:
+                        params = [rest[1]]
+                param_entries = []
+                param_texts = []
+                params_ok = True
+                for p in params:
+                    if p["kind"] == "param":
+                        param_entries.append({
+                            "name": p["param_name"],
+                            "type": p.get("param_type")})
+                        param_texts.append(p["param_name"])
+                    else:
+                        params_ok = False
+                        param_entries.append({
+                            "name": p["text"], "type": None})
+                        param_texts.append(p["text"])
+                if len(param_texts) == 1 and params_ok:
+                    head = param_texts[0]
+                else:
+                    head = f"({', '.join(param_texts)})"
+                lambda_text = f"{head} => {body['text']}"
+                recovered = bool(body["is_expr"]
+                                 and body["complete"]
+                                 and params_ok)
+                if recovered:
+                    stats["lambdas_recovered"] += 1
+                else:
+                    stats["lambdas_partial"] += 1
+                if len(lambdas) < 500:
+                    lambdas.append({
+                        "in_type": method["type"],
+                        "in_method": method["name"],
+                        "offset": ins["offset"],
+                        "delegate_type": (
+                            _r27a_short_type(delegate_type)
+                            if delegate_type else None),
+                        "parameters": param_entries,
+                        "body": body["text"],
+                        "lambda": lambda_text,
+                        "recovered": recovered,
+                    })
+                return _r27a_node(
+                    lambda_text, kind="lambda", prec=5,
+                    complete=recovered, is_expr=True)
+            if name == "Call" and args:
+                stats["expression_call_sites"] += 1
+                # 形態：Call(instance, method, args...) /
+                # Call(method, args...) /
+                # Call(instance, name, typeArgs, args...)
+                if args[0]["kind"] == "method":
+                    mnode, call_args = args[0], args[1:]
+                    instance = None
+                elif len(args) >= 2 and \
+                        args[1]["kind"] == "method":
+                    instance, mnode = args[0], args[1]
+                    call_args = args[2:]
+                elif len(args) >= 2 and \
+                        _r27a_unquote(args[1]["text"]):
+                    instance = args[0]
+                    mname = _r27a_unquote(args[1]["text"])
+                    call_args = args[2:]
+                    if call_args and _r27a_items_of(
+                            call_args[0]) is not None and \
+                            len(call_args) >= 2:
+                        call_args = call_args[1:]
+                    flat = []
+                    for a in call_args:
+                        items = _r27a_items_of(a)
+                        flat.extend(items if items is not None
+                                    else [a])
+                    text = (f"{_r27a_paren(instance, 100)}."
+                            f"{mname}({', '.join(a['text'] for a in flat)})")
+                    return expr_node(text, 100,
+                                     [instance] + flat)
+                elif len(args) >= 2:
+                    # 方法以變數傳入（MethodInfo 參數等）：
+                    # 折疊成 instance./*method:變數*/(args)，
+                    # 完整度 partial
+                    instance, mnode = args[0], args[1]
+                    call_args = args[2:]
+                    flat = []
+                    for a in call_args:
+                        items = _r27a_items_of(a)
+                        flat.extend(items if items is not None
+                                    else [a])
+                    if instance["kind"] == "value" and \
+                            instance["text"] == "null":
+                        callee = f"/*method:{mnode['text']}*/"
+                        operands = flat
+                    else:
+                        callee = (
+                            f"{_r27a_paren(instance, 100)}"
+                            f"./*method:{mnode['text']}*/")
+                        operands = [instance] + flat
+                    node = expr_node(
+                        f"{callee}({', '.join(a['text'] for a in flat)})",
+                        100, operands)
+                    node["complete"] = False
+                    return node
+                else:
+                    return unhandled()
+                flat = []
+                for a in call_args:
+                    items = _r27a_items_of(a)
+                    flat.extend(items if items is not None
+                                else [a])
+                mname = mnode.get("member_name") or mnode["text"]
+                if instance is None or (
+                        instance["kind"] == "value"
+                        and instance["text"] == "null"):
+                    parent = _r27a_short_type(
+                        mnode.get("member_parent") or "")
+                    callee = f"{parent}.{mname}" if parent \
+                        else mname
+                    operands = flat
+                else:
+                    callee = (f"{_r27a_paren(instance, 100)}"
+                              f".{mname}")
+                    operands = [instance] + flat
+                text = (f"{callee}"
+                        f"({', '.join(a['text'] for a in flat)})")
+                node = expr_node(text, 100, operands)
+                if not mnode.get("complete", True):
+                    node["complete"] = False
+                return node
+            if name in ("Property", "Field", "MakeMemberAccess") \
+                    and len(args) >= 2:
+                instance, member = args[0], args[1]
+                mname = _r27a_unquote(member["text"]) or \
+                    member.get("member_name")
+                if name == "Property" and mname and \
+                        (mname.startswith("get_")
+                         or mname.startswith("set_")) \
+                        and len(mname) > 4:
+                    # Expression.Property 以存取子 MethodInfo
+                    # 傳入時，還原為屬性名（get_Name -> Name）
+                    mname = mname[4:]
+                if not mname:
+                    # 成員以變數傳入（FieldInfo/PropertyInfo
+                    # 參數）：折疊並明標 partial
+                    if instance["kind"] == "value" and \
+                            instance["text"] == "null":
+                        text = f"/*member:{member['text']}*/"
+                        node = expr_node(text, 100, [])
+                    else:
+                        text = (
+                            f"{_r27a_paren(instance, 100)}"
+                            f"./*member:{member['text']}*/")
+                        node = expr_node(text, 100, [instance])
+                    node["complete"] = False
+                    return node
+                if instance["kind"] == "value" and \
+                        instance["text"] == "null":
+                    parent = _r27a_short_type(
+                        member.get("member_parent") or "")
+                    text = f"{parent}.{mname}" if parent else mname
+                    return expr_node(text, 100, [])
+                text = (f"{_r27a_paren(instance, 100)}.{mname}")
+                return expr_node(text, 100, [instance])
+            if name in ("Convert", "ConvertChecked", "TypeAs",
+                        "Unbox") and len(args) >= 2:
+                type_text = _r27a_short_type(
+                    args[1].get("type_name") or args[1]["text"])
+                if name == "TypeAs":
+                    return expr_node(
+                        f"{_r27a_paren(args[0], 51)} as "
+                        f"{type_text}", 50, args[:1])
+                text = (f"({type_text})"
+                        f"{_r27a_paren(args[0], 90)}")
+                if name == "ConvertChecked":
+                    text = f"checked{text}"
+                node = expr_node(text, 90, args[:1])
+                if args[1]["kind"] != "type":
+                    node["complete"] = False
+                return node
+            if name == "TypeIs" and len(args) >= 2:
+                type_text = _r27a_short_type(
+                    args[1].get("type_name") or args[1]["text"])
+                return expr_node(
+                    f"{_r27a_paren(args[0], 51)} is {type_text}",
+                    50, args[:1])
+            if name == "Condition" and len(args) >= 3:
+                return expr_node(
+                    f"{_r27a_paren(args[0], 16)} ? "
+                    f"{args[1]['text']} : {args[2]['text']}",
+                    15, args[:3])
+            if name == "New" and args:
+                if args[0]["kind"] == "type":
+                    type_text = _r27a_short_type(
+                        args[0].get("type_name")
+                        or args[0]["text"])
+                    return expr_node(f"new {type_text}()", 100, [])
+                ctor = args[0]
+                parent = _r27a_short_type(
+                    ctor.get("member_parent") or "")
+                if not parent:
+                    parent = f"/*ctor:{ctor['text']}*/"
+                flat = []
+                members = None
+                for a in args[1:]:
+                    items = _r27a_items_of(a)
+                    if items is not None and flat:
+                        members = items
+                    elif items is not None:
+                        flat.extend(items)
+                    else:
+                        flat.append(a)
+                if members and len(members) == len(flat) and all(
+                        m.get("member_name") for m in members):
+                    assigns = ", ".join(
+                        f"{m['member_name']} = {a['text']}"
+                        for m, a in zip(members, flat))
+                    text = f"new {parent} {{ {assigns} }}"
+                else:
+                    text = (f"new {parent}"
+                            f"({', '.join(a['text'] for a in flat)})")
+                node = expr_node(text, 100, flat)
+                if not ctor.get("complete", True):
+                    node["complete"] = False
+                return node
+            if name in ("NewArrayInit", "NewArrayBounds") \
+                    and len(args) >= 2:
+                type_text = _r27a_short_type(
+                    args[0].get("type_name") or args[0]["text"])
+                items = _r27a_items_of(args[1])
+                flat = items if items is not None else args[1:]
+                if name == "NewArrayInit":
+                    text = (f"new {type_text}[] {{ "
+                            f"{', '.join(a['text'] for a in flat)}"
+                            f" }}")
+                else:
+                    text = (f"new {type_text}"
+                            f"[{', '.join(a['text'] for a in flat)}]")
+                return expr_node(text, 100, flat)
+            if name == "MemberInit" and len(args) >= 2:
+                bindings = []
+                for a in args[1:]:
+                    items = _r27a_items_of(a)
+                    bindings.extend(items if items is not None
+                                    else [a])
+                text = (f"{args[0]['text']} {{ "
+                        f"{', '.join(b['text'] for b in bindings)}"
+                        f" }}")
+                return expr_node(text, 100,
+                                 [args[0]] + bindings)
+            if name == "ListInit" and len(args) >= 2:
+                inits = []
+                for a in args[1:]:
+                    items = _r27a_items_of(a)
+                    inits.extend(items if items is not None
+                                 else [a])
+                text = (f"{args[0]['text']} {{ "
+                        f"{', '.join(b['text'] for b in inits)}"
+                        f" }}")
+                return expr_node(text, 100, [args[0]] + inits)
+            if name == "Bind" and len(args) >= 2:
+                mname = args[0].get("member_name")
+                if not mname:
+                    return unhandled()
+                node = expr_node(
+                    f"{mname} = {args[1]['text']}", 10,
+                    args[1:2])
+                node["kind"] = "binding"
+                return node
+            if name == "ElementInit" and len(args) >= 2:
+                flat = []
+                for a in args[1:]:
+                    items = _r27a_items_of(a)
+                    flat.extend(items if items is not None
+                                else [a])
+                node = expr_node(
+                    ", ".join(a["text"] for a in flat), 100, flat)
+                node["kind"] = "binding"
+                return node
+            if name == "Block" and args:
+                rest = list(args)
+                if rest and rest[0]["kind"] == "type":
+                    rest = rest[1:]
+                declared = []
+                if rest and _r27a_items_of(rest[0]) is not None \
+                        and len(rest) >= 2 and all(
+                            i["kind"] == "param"
+                            for i in _r27a_items_of(rest[0])):
+                    declared = _r27a_items_of(rest[0])
+                    rest = rest[1:]
+                stmts = []
+                for a in rest:
+                    items = _r27a_items_of(a)
+                    stmts.extend(items if items is not None
+                                 else [a])
+                decl = "".join(
+                    f"{p.get('param_type') or 'var'} "
+                    f"{p['param_name']}; " for p in declared)
+                text = ("{ " + decl
+                        + "; ".join(s["text"] for s in stmts)
+                        + " }")
+                return expr_node(text, 100, declared + stmts)
+            if name == "Invoke" and args:
+                flat = []
+                for a in args[1:]:
+                    items = _r27a_items_of(a)
+                    flat.extend(items if items is not None
+                                else [a])
+                return expr_node(
+                    f"{_r27a_paren(args[0], 100)}"
+                    f"({', '.join(a['text'] for a in flat)})",
+                    100, [args[0]] + flat)
+            if name == "Quote" and args:
+                return expr_node(args[0]["text"],
+                                 args[0]["prec"], args[:1])
+            if name == "Default" and args:
+                type_text = _r27a_short_type(
+                    args[0].get("type_name") or args[0]["text"])
+                return expr_node(f"default({type_text})", 100, [])
+            if name == "ArrayIndex" and len(args) >= 2:
+                flat = []
+                for a in args[1:]:
+                    items = _r27a_items_of(a)
+                    flat.extend(items if items is not None
+                                else [a])
+                return expr_node(
+                    f"{_r27a_paren(args[0], 100)}"
+                    f"[{', '.join(a['text'] for a in flat)}]",
+                    100, [args[0]] + flat)
+            if name == "ArrayLength" and args:
+                return expr_node(
+                    f"{_r27a_paren(args[0], 100)}.Length",
+                    100, args[:1])
+            if name == "Index" and len(args) >= 2:
+                flat = []
+                for a in args[2:]:
+                    items = _r27a_items_of(a)
+                    flat.extend(items if items is not None
+                                else [a])
+                return expr_node(
+                    f"{_r27a_paren(args[0], 100)}"
+                    f"[{', '.join(a['text'] for a in flat)}]",
+                    100, [args[0]] + flat)
+            if name == "Empty":
+                return expr_node("/*empty*/", 100, [])
+            if name == "Throw" and args:
+                return expr_node(f"throw {args[0]['text']}",
+                                 10, args[:1])
+            if name in ("MakeBinary", "MakeUnary") and args:
+                type_value = args[0].get("int_value")
+                mapped = _R27A_EXPRESSION_TYPE_NAMES.get(
+                    type_value)
+                if mapped:
+                    # 以對應工廠方法名重新分派（不重複計數：
+                    # 先扣回本次計數）
+                    stats["factory_calls"] -= 1
+                    stats["factory_by_name"][name] -= 1
+                    return factory(mapped, args[1:], sig_params,
+                                   type_args, ins)
+                return unhandled()
+            # ── 第二十八輪 A：Try/Switch/Loop 還原 ──
+            # 呈現形式為推定之 C# 陳述式形式（try/catch/
+            # switch/while(true)）；fault/comparison/結果型別
+            # 等 C# 無對應者以註記保留資訊。完整度以操作數
+            # complete 分級，未知來源計 partial。
+            if name in ("Catch", "MakeCatchBlock") \
+                    and len(args) >= 2:
+                stats["catch_sites"] += 1
+                operands = []
+                extra_ok = True
+                if name == "MakeCatchBlock" and len(args) >= 3:
+                    type_node, var_node = args[0], args[1]
+                    body = args[2]
+                    filt = args[3] if len(args) >= 4 else None
+                    exc_type = type_text_of(type_node)
+                    operands.append(type_node)
+                    if exc_type is None:
+                        extra_ok = False
+                        exc_type = f"/*type:{type_node['text']}*/"
+                    var_name = None
+                    if var_node is not None \
+                            and not is_null(var_node):
+                        operands.append(var_node)
+                        if var_node["kind"] == "param":
+                            var_name = var_node["param_name"]
+                        else:
+                            extra_ok = False
+                            var_name = \
+                                f"/*var:{var_node['text']}*/"
+                    head = f"catch ({exc_type}" + (
+                        f" {var_name})" if var_name else ")")
+                else:
+                    first, body = args[0], args[1]
+                    filt = args[2] if len(args) >= 3 else None
+                    sig0 = sig_params[0] if sig_params else ""
+                    operands.append(first)
+                    if "ParameterExpression" in sig0 or \
+                            first["kind"] == "param":
+                        if first["kind"] == "param":
+                            exc_type = (first.get("param_type")
+                                        or "Exception")
+                            if not first.get("param_type"):
+                                extra_ok = False
+                            head = (f"catch ({exc_type} "
+                                    f"{first['param_name']})")
+                        else:
+                            extra_ok = False
+                            head = (f"catch (/*var:"
+                                    f"{first['text']}*/)")
+                    elif "System.Type" in sig0 or \
+                            first["kind"] == "type":
+                        exc_type = type_text_of(first)
+                        if exc_type is None:
+                            extra_ok = False
+                            exc_type = f"/*type:{first['text']}*/"
+                        head = f"catch ({exc_type})"
+                    else:
+                        extra_ok = False
+                        head = f"catch (/*catch:{first['text']}*/)"
+                if filt is not None and not is_null(filt):
+                    operands.append(filt)
+                    head += f" when ({filt['text']})"
+                operands.append(body)
+                return ctrl_node(
+                    f"{head} {{ {body['text']} }}", operands,
+                    kind="catch", extra_complete=extra_ok)
+            if name in ("TryCatch", "TryCatchFinally",
+                        "TryFinally", "TryFault", "MakeTry") \
+                    and args:
+                stats["try_sites"] += 1
+                operands = []
+                extra_ok = True
+                body = finally_node = fault_node = None
+                handlers = []
+                result_type = None
+                if name == "TryCatch":
+                    body = args[0]
+                    handlers = flatten(args[1:])
+                elif name == "TryCatchFinally" \
+                        and len(args) >= 2:
+                    body, finally_node = args[0], args[1]
+                    handlers = flatten(args[2:])
+                elif name == "TryFinally" and len(args) >= 2:
+                    body, finally_node = args[0], args[1]
+                elif name == "TryFault" and len(args) >= 2:
+                    body, fault_node = args[0], args[1]
+                elif name == "MakeTry" and len(args) >= 5:
+                    result_type = type_text_of(args[0])
+                    if not is_null(args[0]):
+                        operands.append(args[0])
+                        if result_type is None:
+                            extra_ok = False
+                    body = args[1]
+                    finally_node, fault_node = args[2], args[3]
+                    handlers = flatten(args[4:])
+                else:
+                    stats["try_sites"] -= 1
+                    return unhandled()
+                operands.append(body)
+                prefix = ""
+                if result_type and result_type != "void":
+                    prefix = f"/*try type: {result_type}*/ "
+                text = f"{prefix}try {{ {body['text']} }}"
+                for h in handlers:
+                    operands.append(h)
+                    if h["kind"] == "catch":
+                        text += f" {h['text']}"
+                    else:
+                        extra_ok = False
+                        text += f" /*handlers:{h['text']}*/"
+                if finally_node is not None \
+                        and not is_null(finally_node):
+                    operands.append(finally_node)
+                    text += f" finally {{ {finally_node['text']} }}"
+                if fault_node is not None \
+                        and not is_null(fault_node):
+                    operands.append(fault_node)
+                    text += f" /*fault*/ {{ {fault_node['text']} }}"
+                if not handlers and is_null(finally_node) \
+                        and is_null(fault_node):
+                    # 無 handler/finally/fault：原 API 會擲錯，
+                    # 靜態形式明標 partial
+                    extra_ok = False
+                    text += " /*no handlers*/"
+                node = ctrl_node(text, operands,
+                                 extra_complete=extra_ok)
+                if node["complete"]:
+                    stats["try_recovered"] += 1
+                return node
+            if name == "SwitchCase" and args:
+                stats["switch_case_sites"] += 1
+                body = args[0]
+                tests = flatten(args[1:])
+                if not tests:
+                    return ctrl_node(
+                        f"/*case ?:*/ {body['text']}; break;",
+                        [body], kind="switchcase",
+                        extra_complete=False)
+                head = "".join(
+                    f"case {t['text']}: " for t in tests)
+                return ctrl_node(
+                    f"{head}{body['text']}; break;",
+                    tests + [body], kind="switchcase")
+            if name == "Switch" and len(args) >= 2:
+                stats["switch_sites"] += 1
+                operands = []
+                extra_ok = True
+                result_type = None
+                default_node = comparison = None
+                if len(args) >= 5:
+                    result_type = type_text_of(args[0])
+                    if not is_null(args[0]):
+                        operands.append(args[0])
+                        if result_type is None:
+                            extra_ok = False
+                    value, default_node = args[1], args[2]
+                    comparison, cases_node = args[3], args[4]
+                elif len(args) == 4:
+                    value, default_node = args[0], args[1]
+                    comparison, cases_node = args[2], args[3]
+                elif len(args) == 3:
+                    value, default_node = args[0], args[1]
+                    cases_node = args[2]
+                else:
+                    value, cases_node = args[0], args[1]
+                operands.append(value)
+                cases = flatten([cases_node])
+                parts = []
+                for c in cases:
+                    operands.append(c)
+                    if c["kind"] == "switchcase":
+                        parts.append(c["text"])
+                    else:
+                        extra_ok = False
+                        parts.append(f"/*case:{c['text']}*/")
+                if default_node is not None \
+                        and not is_null(default_node):
+                    operands.append(default_node)
+                    parts.append(
+                        f"default: {default_node['text']}; break;")
+                if not parts:
+                    extra_ok = False
+                    parts.append("/*no cases*/")
+                prefix = ""
+                if result_type and result_type != "void":
+                    prefix += f"/*switch type: {result_type}*/ "
+                if comparison is not None \
+                        and not is_null(comparison):
+                    operands.append(comparison)
+                    comp_name = (comparison.get("member_name")
+                                 or comparison["text"])
+                    prefix += f"/*comparison: {comp_name}*/ "
+                text = (f"{prefix}switch ({value['text']}) "
+                        f"{{ {' '.join(parts)} }}")
+                node = ctrl_node(text, operands,
+                                 extra_complete=extra_ok)
+                if node["complete"]:
+                    stats["switch_recovered"] += 1
+                return node
+            if name == "Loop" and args:
+                stats["loop_sites"] += 1
+                body = args[0]
+                operands = [body]
+                extra_ok = True
+                label_notes = []
+                for idx, role in ((1, "break"), (2, "continue")):
+                    if len(args) > idx and not is_null(args[idx]):
+                        lab = args[idx]
+                        operands.append(lab)
+                        if lab["kind"] != "labeltarget":
+                            extra_ok = False
+                            label_notes.append(
+                                f"{role} label: {lab['text']}")
+                        elif lab.get("label_named"):
+                            label_notes.append(
+                                f"{role} label: "
+                                f"{lab['label_name']}")
+                note = (f" /*{', '.join(label_notes)}*/"
+                        if label_notes else "")
+                node = ctrl_node(
+                    f"while (true){note} {{ {body['text']} }}",
+                    operands, extra_complete=extra_ok)
+                if node["complete"]:
+                    stats["loop_recovered"] += 1
+                return node
+            if name == "Label":
+                sig0 = sig_params[0] if sig_params else ""
+                if "LabelTarget" in sig0 or (
+                        args and args[0]["kind"] == "labeltarget"):
+                    if not args:
+                        return unhandled()
+                    target = args[0]
+                    operands = [target]
+                    extra_ok = target["kind"] == "labeltarget"
+                    lname = (target["label_name"] if extra_ok
+                             else f"/*label:{target['text']}*/")
+                    notes = []
+                    ltype = target.get("label_type")
+                    if ltype and ltype != "void":
+                        notes.append(f"label type: {ltype}")
+                    if len(args) >= 2 and not is_null(args[1]):
+                        operands.append(args[1])
+                        notes.append(
+                            f"label value: {args[1]['text']}")
+                    note = (f" /*{', '.join(notes)}*/"
+                            if notes else "")
+                    return ctrl_node(f"{lname}: ;{note}",
+                                     operands,
+                                     extra_complete=extra_ok)
+                # LabelTarget 建立：()/(string)/(Type)/
+                # (Type, string)
+                stats["label_target_sites"] += 1
+                operands = []
+                extra_ok = True
+                lname = None
+                ltype = None
+                for i, a in enumerate(args):
+                    sig_i = (sig_params[i]
+                             if i < len(sig_params) else "")
+                    if "System.Type" in sig_i \
+                            or a["kind"] == "type":
+                        operands.append(a)
+                        ltype = type_text_of(a)
+                        if ltype is None:
+                            extra_ok = False
+                    else:
+                        raw = _r27a_unquote(a["text"])
+                        if raw and re.fullmatch(
+                                r"[A-Za-z_][A-Za-z0-9_]*", raw):
+                            lname = raw
+                        elif raw is not None and raw == "":
+                            lname = None
+                        else:
+                            extra_ok = False
+                named = lname is not None
+                if not named:
+                    label_counter[0] += 1
+                    lname = f"label{label_counter[0]}"
+                return ctrl_node(
+                    lname, operands, kind="labeltarget",
+                    extra_complete=extra_ok, label_name=lname,
+                    label_named=named, label_type=ltype)
+            if name in ("Goto", "Break", "Continue", "Return") \
+                    and args:
+                if name == "Goto":
+                    stats["goto_sites"] += 1
+                target = args[0]
+                operands = [target]
+                extra_ok = target["kind"] == "labeltarget"
+                value_node = None
+                goto_type = None
+                for i, a in enumerate(args[1:], start=1):
+                    sig_i = (sig_params[i]
+                             if i < len(sig_params) else "")
+                    if is_null(a):
+                        continue
+                    operands.append(a)
+                    if "System.Type" in sig_i \
+                            or a["kind"] == "type":
+                        goto_type = type_text_of(a)
+                        if goto_type is None:
+                            extra_ok = False
+                    else:
+                        value_node = a
+                notes = []
+                if value_node is not None and name != "Return":
+                    notes.append(f"value: {value_node['text']}")
+                if goto_type and goto_type != "void":
+                    notes.append(f"goto type: {goto_type}")
+                note = (f" /*{', '.join(notes)}*/"
+                        if notes else "")
+                if name == "Goto":
+                    lname = (target["label_name"] if extra_ok
+                             else f"/*label:{target['text']}*/")
+                    text = f"goto {lname}{note};"
+                elif name == "Break":
+                    text = f"break{note};"
+                elif name == "Continue":
+                    text = f"continue{note};"
+                elif value_node is not None:
+                    text = f"return {value_node['text']}{note};"
+                else:
+                    text = f"return{note};"
+                return ctrl_node(text, operands,
+                                 extra_complete=extra_ok)
+            if name in ("IfThen", "IfThenElse") \
+                    and len(args) >= 2:
+                text = (f"if ({args[0]['text']}) "
+                        f"{{ {args[1]['text']} }}")
+                operands = list(args[:2])
+                if name == "IfThenElse" and len(args) >= 3:
+                    operands.append(args[2])
+                    text += f" else {{ {args[2]['text']} }}"
+                return ctrl_node(text, operands)
+            # ── 第二十九輪 A：RuntimeVariables/Dynamic ──
+            # RuntimeVariables 無 C# 對應語法：以推定之
+            # pseudo-C# 呈現（型別/變數清單以註記保留，
+            # 值為 IRuntimeVariables）；Dynamic 依
+            # Microsoft.CSharp.RuntimeBinder.Binder 種類
+            # 還原 dynamic 語法（形式為推定，明標於
+            # note）。binder/變數/參數資訊未知者計
+            # partial，不宣稱完整還原。
+            if name == "RuntimeVariables":
+                if len(args) != 1:
+                    return unhandled()
+                stats["runtime_variables_sites"] += 1
+                variables = flatten(args)
+                stats["runtime_variable_refs"] += len(variables)
+                operands = list(variables)
+                extra_ok = True
+                decls = []
+                names = []
+                for v in variables:
+                    if v["kind"] == "param":
+                        decls.append(
+                            f"{v.get('param_type') or '?'} "
+                            f"{v['param_name']}")
+                        names.append(v["param_name"])
+                    else:
+                        extra_ok = False
+                        decls.append(f"var:{v['text']}")
+                        names.append(f"/*var:{v['text']}*/")
+                decl_text = ", ".join(decls) if decls \
+                    else "(none)"
+                inner = (f"{{ {', '.join(names)} }}"
+                         if names else "{ }")
+                text = (f"/*runtime variables: {decl_text}*/ "
+                        f"new IRuntimeVariables {inner}")
+                node = ctrl_node(text, operands,
+                                 extra_complete=extra_ok)
+                if node["complete"]:
+                    stats["runtime_variables_recovered"] += 1
+                return node
+            if name in ("Dynamic", "MakeDynamic"):
+                if len(args) < 2:
+                    return unhandled()
+                stats["dynamic_sites"] += 1
+                operands = []
+                extra_ok = True
+                prefix = ""
+                if name == "Dynamic":
+                    binder, type_node = args[0], args[1]
+                    dyn_args = flatten(args[2:])
+                    rtype = type_text_of(type_node)
+                    if not is_null(type_node):
+                        operands.append(type_node)
+                        if rtype is None:
+                            extra_ok = False
+                            prefix += (f"/*dynamic type: "
+                                       f"{type_node['text']}*/ ")
+                        elif rtype not in ("object", "void"):
+                            prefix += (f"/*dynamic type: "
+                                       f"{rtype}*/ ")
+                else:
+                    type_node, binder = args[0], args[1]
+                    dyn_args = flatten(args[2:])
+                    dtype = type_text_of(type_node)
+                    if not is_null(type_node):
+                        operands.append(type_node)
+                        if dtype is None:
+                            extra_ok = False
+                            prefix += (f"/*dynamic delegate: "
+                                       f"{type_node['text']}*/ ")
+                        else:
+                            prefix += (f"/*dynamic delegate: "
+                                       f"{dtype}*/ ")
+                operands.append(binder)
+                operands.extend(dyn_args)
+                infos = binder.get("arg_infos") \
+                    if binder["kind"] == "binder" else None
+                if infos is not None and \
+                        len(infos) != len(dyn_args):
+                    extra_ok = False
+
+                def dyn_target(node):
+                    if node.get("is_dynamic"):
+                        return _r27a_paren(node, 100)
+                    return (f"((dynamic)"
+                            f"{_r27a_paren(node, 90)})")
+
+                def fmt_arg(index, node):
+                    # CSharpArgumentInfo：NamedArgument=4、
+                    # IsRef=8、IsOut=16（公開 API 列舉值）
+                    text = node["text"]
+                    if infos is not None and \
+                            index < len(infos):
+                        info = infos[index]
+                        flags = info.get("flags") or 0
+                        if flags & 16:
+                            text = f"out {text}"
+                        elif flags & 8:
+                            text = f"ref {text}"
+                        if flags & 4 and info.get("name"):
+                            text = f"{info['name']}: {text}"
+                    return text
+
+                def fmt_args(start=1):
+                    return ", ".join(
+                        fmt_arg(i, a) for i, a in
+                        enumerate(dyn_args[start:], start=start))
+
+                def dynamic_node(text, prec=100, ok=True):
+                    node = ctrl_node(
+                        prefix + text, operands,
+                        extra_complete=extra_ok and ok)
+                    node["prec"] = prec
+                    node["is_dynamic"] = True
+                    if node["complete"]:
+                        stats["dynamic_recovered"] += 1
+                    return node
+
+                def dynamic_fallback(note):
+                    joined = ", ".join(
+                        a["text"] for a in dyn_args)
+                    return dynamic_node(
+                        f"/*dynamic {note}*/ ({joined})",
+                        ok=False)
+
+                if binder["kind"] != "binder":
+                    return dynamic_fallback(
+                        f"binder: {binder['text']}")
+                bop = binder.get("binder_op")
+                bname = binder.get("binder_name")
+                bflags = binder.get("binder_flags") or 0
+                name_ok = bool(bname) and bool(re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*", bname or ""))
+                if bop == "GetMember" and name_ok \
+                        and len(dyn_args) == 1:
+                    return dynamic_node(
+                        f"{dyn_target(dyn_args[0])}.{bname}")
+                if bop == "SetMember" and name_ok \
+                        and len(dyn_args) == 2:
+                    return dynamic_node(
+                        f"{dyn_target(dyn_args[0])}.{bname} "
+                        f"= {fmt_arg(1, dyn_args[1])}", prec=10)
+                if bop == "InvokeMember" and name_ok \
+                        and dyn_args:
+                    targs = binder.get("binder_type_args")
+                    if targs is None:
+                        return dynamic_fallback(
+                            f"InvokeMember: {bname}")
+                    ttext = (f"<{', '.join(targs)}>"
+                             if targs else "")
+                    return dynamic_node(
+                        f"{dyn_target(dyn_args[0])}.{bname}"
+                        f"{ttext}({fmt_args()})")
+                if bop == "Invoke" and dyn_args:
+                    return dynamic_node(
+                        f"{dyn_target(dyn_args[0])}"
+                        f"({fmt_args()})")
+                if bop == "GetIndex" and len(dyn_args) >= 2:
+                    indices = ", ".join(
+                        fmt_arg(i, a) for i, a in
+                        enumerate(dyn_args[1:], start=1))
+                    return dynamic_node(
+                        f"{dyn_target(dyn_args[0])}[{indices}]")
+                if bop == "SetIndex" and len(dyn_args) >= 3:
+                    indices = ", ".join(
+                        fmt_arg(i, a) for i, a in
+                        enumerate(dyn_args[1:-1], start=1))
+                    return dynamic_node(
+                        f"{dyn_target(dyn_args[0])}[{indices}] "
+                        f"= {fmt_arg(len(dyn_args) - 1, dyn_args[-1])}",
+                        prec=10)
+                if bop == "Convert" and len(dyn_args) == 1:
+                    ctype = binder.get("binder_type")
+                    if not ctype:
+                        return dynamic_fallback("Convert")
+                    if dyn_args[0].get("is_dynamic"):
+                        inner = _r27a_paren(dyn_args[0], 90)
+                    else:
+                        inner = (f"((dynamic)"
+                                 f"{_r27a_paren(dyn_args[0], 90)})")
+                    text = f"({ctype}){inner}"
+                    if bflags & 1:  # CheckedContext
+                        text = f"checked{text}"
+                    return dynamic_node(text, prec=90)
+                if bop in ("BinaryOperation",
+                           "UnaryOperation"):
+                    op_name = _R27A_EXPRESSION_TYPE_NAMES.get(
+                        binder.get("binder_operation"))
+                    # ExpressionType 子集補充（公開 API 順序）
+                    op_name = op_name or {
+                        4: "ArrayLength", 49: "Decrement",
+                        54: "Increment", 74: "PostIncrementAssign",
+                        75: "PostDecrementAssign",
+                        76: "PreIncrementAssign",
+                        77: "PreDecrementAssign",
+                        79: "OnesComplement", 80: "IsTrue",
+                        81: "IsFalse",
+                    }.get(binder.get("binder_operation"))
+                    if bop == "BinaryOperation" \
+                            and len(dyn_args) == 2:
+                        left, right = dyn_args
+                        if op_name == "Power":
+                            return dynamic_node(
+                                f"Math.Pow({left['text']}, "
+                                f"{right['text']})")
+                        if op_name in _R27A_EXPR_BINARY:
+                            sym, prec = \
+                                _R27A_EXPR_BINARY[op_name]
+                            # BinaryOperationLogical=8：
+                            # And/Or 為 &&/||
+                            if bflags & 8 and op_name == "And":
+                                sym, prec = "&&", 30
+                            elif bflags & 8 and op_name == "Or":
+                                sym, prec = "||", 25
+                            text = (
+                                f"{_r27a_paren(left, prec)} "
+                                f"{sym} "
+                                f"{_r27a_paren(right, prec + 1)}")
+                            if bflags & 1 and op_name in (
+                                    "Add", "Subtract",
+                                    "Multiply"):
+                                text = f"checked({text})"
+                                prec = 100
+                            return dynamic_node(text, prec=prec)
+                    if bop == "UnaryOperation" \
+                            and len(dyn_args) == 1:
+                        arg = dyn_args[0]
+                        unary = {
+                            "Negate": "-", "UnaryPlus": "+",
+                            "Not": "!", "OnesComplement": "~",
+                        }.get(op_name)
+                        if unary:
+                            text = (f"{unary}"
+                                    f"{_r27a_paren(arg, 90)}")
+                            if bflags & 1 and \
+                                    op_name == "Negate":
+                                text = f"checked({text})"
+                            return dynamic_node(text, prec=90)
+                        if op_name in ("Increment",
+                                       "PreIncrementAssign"):
+                            return dynamic_node(
+                                f"++{_r27a_paren(arg, 90)}",
+                                prec=90)
+                        if op_name in ("Decrement",
+                                       "PreDecrementAssign"):
+                            return dynamic_node(
+                                f"--{_r27a_paren(arg, 90)}",
+                                prec=90)
+                        if op_name == "PostIncrementAssign":
+                            return dynamic_node(
+                                f"{_r27a_paren(arg, 100)}++")
+                        if op_name == "PostDecrementAssign":
+                            return dynamic_node(
+                                f"{_r27a_paren(arg, 100)}--")
+                        if op_name in ("IsTrue", "IsFalse"):
+                            sym = "==" if op_name == "IsTrue" \
+                                else "!="
+                            return dynamic_node(
+                                f"{_r27a_paren(arg, 46)} "
+                                f"{sym} true", prec=45)
+                if bop == "IsEvent" and dyn_args:
+                    return dynamic_node(
+                        f"/*dynamic IsEvent: {bname}*/ "
+                        f"{dyn_args[0]['text']}", ok=False)
+                return dynamic_fallback(
+                    f"{bop}: {bname}" if bname else str(bop))
+            return unhandled()
+
+        for ins in method["instructions"]:
+            op = ins["opcode"]
+            operand = ins.get("operand")
+            base_op = op[:-2] if op.endswith(".s") else op
+            var_kind = var_index = None
+            m = re.fullmatch(
+                r"(ldarg|ldarga|starg|ldloc|ldloca|stloc)"
+                r"(?:\.(\d+))?", base_op)
+            if m and (m.group(2) is not None
+                      or ins["operand_kind"] in ("u8", "var16")):
+                var_kind = m.group(1)
+                var_index = (int(m.group(2))
+                             if m.group(2) is not None else operand)
+            if var_kind == "ldarg":
+                stack.append(unknown_value(
+                    arg_names.get(var_index, f"arg{var_index}")))
+            elif var_kind == "ldloc":
+                node = locals_.get(var_index)
+                stack.append(node if node is not None
+                             else unknown_value(f"loc{var_index}"))
+            elif var_kind in ("ldarga", "ldloca"):
+                name = (arg_names.get(var_index, f"arg{var_index}")
+                        if var_kind == "ldarga"
+                        else f"loc{var_index}")
+                stack.append(unknown_value(f"ref {name}"))
+            elif var_kind == "stloc":
+                locals_[var_index] = pop()
+            elif var_kind == "starg":
+                pop()
+            elif op == "ldnull":
+                stack.append(_r27a_node("null", kind="value"))
+            elif op.startswith("ldc.i4"):
+                if op == "ldc.i4.m1":
+                    value = -1
+                elif re.fullmatch(r"ldc\.i4\.[0-8]", op):
+                    value = int(op.rsplit(".", 1)[1])
+                else:
+                    value = operand
+                stack.append(_r27a_node(
+                    str(value), kind="literal", int_value=value))
+            elif op == "ldc.i8":
+                stack.append(_r27a_node(
+                    f"{operand}L", kind="literal",
+                    int_value=operand))
+            elif op in ("ldc.r4", "ldc.r8"):
+                suffix = "f" if op == "ldc.r4" else ""
+                stack.append(_r27a_node(
+                    f"{ins['operand_text']}{suffix}",
+                    kind="literal"))
+            elif op == "ldstr":
+                stack.append(_r27a_node(
+                    ins["operand_text"], kind="literal"))
+            elif op == "dup":
+                top = pop()
+                stack.append(top)
+                stack.append(top)
+            elif op == "pop":
+                pop()
+            elif op in binops or op in (
+                    "add.ovf", "sub.ovf", "mul.ovf"):
+                right, left = pop(), pop()
+                sym = binops.get(op, binops.get(op[:3], "?"))
+                extra = {}
+                if isinstance(left.get("int_value"), int) \
+                        and isinstance(
+                            right.get("int_value"), int):
+                    # 常數折疊（binder/argument flags 以
+                    # | 組合時仍可判讀列舉值）
+                    lv, rv = left["int_value"], \
+                        right["int_value"]
+                    folded = {
+                        "add": lv + rv, "sub": lv - rv,
+                        "mul": lv * rv, "and": lv & rv,
+                        "or": lv | rv, "xor": lv ^ rv,
+                        "shl": lv << (rv & 31),
+                        "shr": lv >> (rv & 31),
+                        "shr.un": (lv & 0xFFFFFFFF) >> (rv & 31),
+                    }.get(op)
+                    if folded is not None:
+                        extra["int_value"] = folded
+                stack.append(_r27a_node(
+                    f"({left['text']} {sym} {right['text']})",
+                    kind="value",
+                    complete=left["complete"]
+                    and right["complete"], **extra))
+            elif op in ("neg", "not"):
+                node = pop()
+                stack.append(_r27a_node(
+                    f"({'-' if op == 'neg' else '~'}"
+                    f"{node['text']})", kind="value",
+                    complete=node["complete"]))
+            elif op.startswith("conv."):
+                node = pop()
+                stack.append(_r27a_node(
+                    node["text"], kind=node["kind"],
+                    prec=node["prec"],
+                    complete=node["complete"],
+                    is_expr=node["is_expr"],
+                    **{k: v for k, v in node.items()
+                       if k not in ("text", "kind", "prec",
+                                    "complete", "is_expr")}))
+            elif op == "box":
+                pass  # 節點不變（裝箱不影響還原文字）
+            elif op in ("castclass", "isinst", "unbox.any"):
+                node = pop()
+                resolved = _r23b_resolve_token(
+                    ctx, ins["token"], gen_ctx)
+                type_text = _r27a_short_type(
+                    resolved.get("name") or "?")
+                if op == "isinst":
+                    stack.append(_r27a_node(
+                        f"({node['text']} is {type_text})",
+                        kind="value",
+                        complete=node["complete"]))
+                else:
+                    stack.append(_r27a_node(
+                        f"({type_text}){node['text']}",
+                        kind="value", prec=90,
+                        complete=node["complete"]))
+            elif op == "ldtoken":
+                resolved = _r23b_resolve_token(
+                    ctx, ins["token"], gen_ctx)
+                kind = resolved.get("kind")
+                if kind == "type":
+                    stack.append(_r27a_node(
+                        _r27a_short_type(resolved.get("name")),
+                        kind="type",
+                        type_name=resolved.get("name")))
+                elif kind == "method":
+                    stack.append(_r27a_node(
+                        resolved.get("name") or "?",
+                        kind="method",
+                        member_parent=resolved.get("parent"),
+                        member_name=resolved.get("name")))
+                elif kind == "field":
+                    stack.append(_r27a_node(
+                        resolved.get("name") or "?",
+                        kind="member",
+                        member_parent=resolved.get("parent"),
+                        member_name=resolved.get("name")))
+                else:
+                    stack.append(unknown_value(
+                        resolved.get("display") or "/*ldtoken*/"))
+            elif op in ("ldfld", "ldsfld", "ldflda", "ldsflda"):
+                resolved = _r23b_resolve_token(
+                    ctx, ins["token"], gen_ctx)
+                name = resolved.get("name") or "?"
+                if op in ("ldfld", "ldflda"):
+                    receiver = pop()
+                    text = f"{_r27a_paren(receiver, 100)}.{name}"
+                    complete = receiver["complete"]
+                else:
+                    parent = _r27a_short_type(
+                        resolved.get("parent") or "")
+                    text = f"{parent}.{name}" if parent else name
+                    complete = False
+                stack.append(_r27a_node(
+                    text, kind="value", complete=complete))
+            elif op in ("stfld", "stsfld"):
+                pop()
+                if op == "stfld":
+                    pop()
+            elif op == "newarr":
+                size = pop()
+                resolved = _r23b_resolve_token(
+                    ctx, ins["token"], gen_ctx)
+                elem = resolved.get("name") or "?"
+                count = size.get("int_value")
+                items = [None] * count if isinstance(
+                    count, int) and 0 <= count <= 10000 else []
+                stack.append(_r27a_node(
+                    f"new {_r27a_short_type(elem)}[...]",
+                    kind="array", complete=False,
+                    elem_type=elem, items=items))
+            elif op.startswith("stelem"):
+                value = pop()
+                index = pop()
+                array = pop()
+                items = array.get("items")
+                idx = index.get("int_value")
+                if items is not None and isinstance(idx, int):
+                    while len(items) <= idx:
+                        items.append(None)
+                    items[idx] = value
+                elif items is not None:
+                    items.append(value)
+                # 陣列節點文字於使用時由 items 組裝；
+                # 此處更新 complete 旗標
+                if items is not None and items and all(
+                        i is not None for i in items):
+                    array["complete"] = all(
+                        i["complete"] for i in items)
+                    array["text"] = (
+                        f"new {_r27a_short_type(array.get('elem_type') or '')}[] "
+                        f"{{ {', '.join(i['text'] for i in items)} }}")
+            elif op.startswith("ldelem"):
+                index = pop()
+                array = pop()
+                items = array.get("items") or []
+                idx = index.get("int_value")
+                if isinstance(idx, int) and 0 <= idx < len(items) \
+                        and items[idx] is not None:
+                    stack.append(items[idx])
+                else:
+                    stack.append(unknown_value(
+                        f"{array['text']}[{index['text']}]"))
+            elif op == "ldlen":
+                array = pop()
+                stack.append(_r27a_node(
+                    f"{array['text']}.Length", kind="value",
+                    complete=array["complete"]))
+            elif op in ("call", "callvirt", "newobj"):
+                resolved = _r23b_resolve_token(
+                    ctx, ins["token"], gen_ctx)
+                rsig = resolved.get("sig") or {
+                    "return_type": "void", "params": [],
+                    "has_this": False, "explicit_this": False}
+                args = pop_many(len(rsig.get("params") or []))
+                receiver = None
+                if op != "newobj" and rsig.get("has_this") \
+                        and not rsig.get("explicit_this"):
+                    receiver = pop()
+                parent = resolved.get("parent") or ""
+                name = resolved.get("name") or "?"
+                base_name = name.split("<")[0]
+                type_args = resolved.get("type_args") or []
+                if "System.Linq.Expressions" in parent:
+                    stats["expr_related_calls"] += 1
+                # 第二十九輪 A：C# dynamic binder 構成件。
+                # Binder.* 回傳 CallSiteBinder、
+                # CSharpArgumentInfo.Create 回傳參數資訊；
+                # 結構化保留供 Expression.Dynamic 還原，
+                # 未知來源（flags/名稱/context/參數資訊
+                # 以變數傳入）計 partial。
+                if parent == ("Microsoft.CSharp.RuntimeBinder"
+                              ".CSharpArgumentInfo") \
+                        and base_name == "Create" and args:
+                    stats["arg_info_sites"] += 1
+                    flags = args[0].get("int_value")
+                    aname = (_r27a_unquote(args[1]["text"])
+                             if len(args) >= 2 else None)
+                    name_is_null = len(args) >= 2 and \
+                        args[1]["kind"] == "value" and \
+                        args[1]["text"] == "null"
+                    complete = isinstance(flags, int) and (
+                        len(args) < 2 or aname is not None
+                        or name_is_null)
+                    stack.append(_r27a_node(
+                        f"CSharpArgumentInfo.Create({flags}, "
+                        f"{aname!r})", kind="arg_info",
+                        complete=complete,
+                        flags=flags, arg_name=aname))
+                    continue
+                if parent == ("Microsoft.CSharp.RuntimeBinder"
+                              ".Binder") and op != "newobj":
+                    stats["binder_sites"] += 1
+                    by_op = stats["binder_by_op"]
+                    by_op[base_name] = \
+                        by_op.get(base_name, 0) + 1
+                    flags = (args[0].get("int_value")
+                             if args else None)
+                    complete = isinstance(flags, int)
+                    bname = None
+                    operation = None
+                    binder_type = None
+                    type_args_text = None
+                    arg_infos = None
+                    rest = list(args[1:])
+
+                    def binder_name_arg(node):
+                        nonlocal complete
+                        value = _r27a_unquote(node["text"])
+                        if value is None:
+                            complete = False
+                        return value
+
+                    def binder_context(node):
+                        nonlocal complete
+                        if node["kind"] == "value" and \
+                                node["text"] == "null":
+                            return
+                        if node["kind"] != "type":
+                            complete = False
+
+                    def binder_infos(node):
+                        nonlocal complete
+                        items = _r27a_items_of(node)
+                        if items is None:
+                            complete = False
+                            return None
+                        infos = []
+                        for item in items:
+                            if item is not None and \
+                                    item["kind"] == "arg_info" \
+                                    and item["complete"]:
+                                infos.append({
+                                    "flags": item.get("flags"),
+                                    "name": item.get(
+                                        "arg_name")})
+                            else:
+                                complete = False
+                                infos.append({
+                                    "flags": None,
+                                    "name": None})
+                        return infos
+
+                    if base_name in ("BinaryOperation",
+                                     "UnaryOperation") \
+                            and len(rest) >= 3:
+                        operation = rest[0].get("int_value")
+                        if not isinstance(operation, int):
+                            complete = False
+                        binder_context(rest[1])
+                        arg_infos = binder_infos(rest[2])
+                    elif base_name == "Convert" \
+                            and len(rest) >= 2:
+                        if rest[0]["kind"] == "type":
+                            binder_type = _r27a_short_type(
+                                rest[0].get("type_name")
+                                or rest[0]["text"])
+                        else:
+                            complete = False
+                        binder_context(rest[1])
+                    elif base_name in ("GetMember", "SetMember") \
+                            and len(rest) >= 3:
+                        bname = binder_name_arg(rest[0])
+                        binder_context(rest[1])
+                        arg_infos = binder_infos(rest[2])
+                    elif base_name in ("GetIndex", "SetIndex",
+                                       "Invoke") \
+                            and len(rest) >= 2:
+                        binder_context(rest[0])
+                        arg_infos = binder_infos(rest[1])
+                    elif base_name == "InvokeMember" \
+                            and len(rest) >= 4:
+                        bname = binder_name_arg(rest[0])
+                        titems = _r27a_items_of(rest[1])
+                        if titems is None and not (
+                                rest[1]["kind"] == "value"
+                                and rest[1]["text"] == "null"):
+                            complete = False
+                        elif titems is not None:
+                            type_args_text = []
+                            for item in titems:
+                                if item is not None and \
+                                        item["kind"] == "type":
+                                    type_args_text.append(
+                                        _r27a_short_type(
+                                            item.get("type_name")
+                                            or item["text"]))
+                                else:
+                                    complete = False
+                                    type_args_text.append("?")
+                        else:
+                            type_args_text = []
+                        binder_context(rest[2])
+                        arg_infos = binder_infos(rest[3])
+                    elif base_name == "IsEvent" \
+                            and len(rest) >= 2:
+                        bname = binder_name_arg(rest[0])
+                        binder_context(rest[1])
+                    else:
+                        complete = False
+                    if complete:
+                        stats["binder_recovered"] += 1
+                    label = base_name + (
+                        f'("{bname}")' if bname else "")
+                    stack.append(_r27a_node(
+                        f"Binder.{label}", kind="binder",
+                        complete=complete,
+                        binder_op=base_name,
+                        binder_name=bname,
+                        binder_flags=flags,
+                        binder_operation=operation,
+                        binder_type=binder_type,
+                        binder_type_args=type_args_text,
+                        arg_infos=arg_infos))
+                    continue
+                if parent == "System.Linq.Expressions.Expression" \
+                        and op != "newobj" \
+                        and base_name in _R27A_EXPR_FACTORY_NAMES:
+                    node = factory(base_name, args,
+                                   rsig.get("params") or [],
+                                   type_args, ins)
+                    stack.append(node)
+                    continue
+                if name == "Compile" and receiver is not None \
+                        and receiver["kind"] == "lambda":
+                    stats["compile_sites"] += 1
+                    stack.append(_r27a_node(
+                        f"({receiver['text']}).Compile()",
+                        kind="value",
+                        complete=receiver["complete"]))
+                    continue
+                if base_name == "GetTypeFromHandle" and args:
+                    handle = args[0]
+                    stack.append(_r27a_node(
+                        handle["text"], kind="type",
+                        complete=handle["kind"] == "type",
+                        type_name=handle.get("type_name")
+                        or handle["text"]))
+                    continue
+                if base_name in ("GetMethod", "GetProperty",
+                                 "GetField", "GetConstructor") \
+                        and receiver is not None and args:
+                    mname = _r27a_unquote(args[0]["text"])
+                    if mname:
+                        kind = ("method" if base_name in (
+                            "GetMethod", "GetConstructor")
+                            else "member")
+                        stack.append(_r27a_node(
+                            mname, kind=kind,
+                            complete=receiver["kind"] == "type",
+                            member_parent=receiver.get(
+                                "type_name")
+                            or receiver["text"],
+                            member_name=mname))
+                        continue
+                if base_name == "Empty" and parent in (
+                        "System.Array", "System.Linq.Enumerable"):
+                    stack.append(_r27a_node(
+                        "[]", kind="array", items=[]))
+                    continue
+                if op == "newobj":
+                    parent_short = _r27a_short_type(parent)
+                    if re.match(r"System\.Collections\.Generic\."
+                                r"(List|Collection)<", parent) or \
+                            parent.startswith(
+                                "System.Collections.ObjectModel."
+                                "ReadOnlyCollection<"):
+                        items = []
+                        for a in args:
+                            sub = _r27a_items_of(a)
+                            if sub is not None:
+                                items.extend(sub)
+                        stack.append(_r27a_node(
+                            f"new {parent_short}()",
+                            kind="list", items=items,
+                            complete=all(
+                                i["complete"] for i in items)))
+                        continue
+                    text = (f"new {parent_short}"
+                            f"({', '.join(a['text'] for a in args)})")
+                    node = _r27a_node(
+                        text, kind="value",
+                        complete=all(a["complete"]
+                                     for a in args))
+                    stack.append(node)
+                    continue
+                if base_name == "Add" and receiver is not None \
+                        and receiver["kind"] == "list":
+                    receiver.setdefault("items", []).extend(args)
+                    receiver["complete"] = all(
+                        i["complete"]
+                        for i in receiver["items"])
+                    if rsig.get("return_type") != "void":
+                        stack.append(receiver)
+                    continue
+                # 屬性 getter/setter 還原為成員存取
+                if receiver is not None and \
+                        (name.startswith("get_")
+                         or name.startswith("set_")):
+                    prop = name[4:]
+                    if prop == "Item" and args:
+                        # 索引器（IRuntimeVariables[0] 等）
+                        if name.startswith("set_") \
+                                and len(args) >= 2:
+                            continue
+                        stack.append(_r27a_node(
+                            f"{_r27a_paren(receiver, 100)}"
+                            f"[{', '.join(a['text'] for a in args)}]",
+                            kind="value",
+                            complete=receiver["complete"]
+                            and all(a["complete"]
+                                    for a in args)))
+                        continue
+                    if name.startswith("set_") and args:
+                        return_node = None
+                        # setter 無回傳，不入堆疊
+                        continue
+                    stack.append(_r27a_node(
+                        f"{_r27a_paren(receiver, 100)}.{prop}",
+                        kind="value",
+                        complete=receiver["complete"]
+                        and receiver["kind"] != "unknown"))
+                    continue
+                # 一般呼叫
+                if receiver is not None:
+                    callee = (f"{_r27a_paren(receiver, 100)}"
+                              f".{name}")
+                    operands = [receiver] + args
+                else:
+                    callee = (f"{_r27a_short_type(parent)}"
+                              f".{name}")
+                    operands = args
+                text = (f"{callee}"
+                        f"({', '.join(a['text'] for a in args)})")
+                return_type = rsig.get("return_type") or ""
+                is_expr = "System.Linq.Expressions" in return_type
+                node = _r27a_node(
+                    text, kind="expr" if is_expr else "value",
+                    complete=False, is_expr=is_expr)
+                if rsig.get("return_type") != "void":
+                    stack.append(node)
+            elif op == "ret":
+                if stack:
+                    node = stack[-1]
+                    if node["is_expr"] and \
+                            node["kind"] != "lambda":
+                        stats["expression_roots"] += 1
+                        if node["complete"]:
+                            stats["roots_recovered"] += 1
+                        if len(roots) < 200:
+                            roots.append({
+                                "in_type": method["type"],
+                                "in_method": method["name"],
+                                "offset": ins["offset"],
+                                "expression": node["text"],
+                                "recovered": node["complete"],
+                            })
+                stack.clear()
+            elif op in ("br", "br.s", "leave", "leave.s", "throw",
+                        "rethrow", "endfinally", "endfault"):
+                stack.clear()
+            elif op.startswith("br") or op == "switch":
+                # 條件分支：彈出條件，堆疊保留 fall-through
+                # 近似（明標 approx）
+                if op != "switch":
+                    pop()
+                else:
+                    pop()
+            # 其餘指令（nop/ldind/stind/ldobj 等）不建模：
+            # 堆疊可能失衡，後續 pop 以 unknown 明標
+        if method_has_expr[0]:
+            stats["methods_with_expr_calls"] += 1
+    stats["lambdas_truncated"] = (
+        stats["lambda_sites"] > len(lambdas))
+    return {
+        "is_dotnet": True,
+        "runtime_version": ctx["runtime_version"],
+        "metadata_version": ctx["metadata_version"],
+        "stats": stats,
+        "lambdas": lambdas,
+        "expression_roots": roots,
+        "note": ("expression tree 還原（推定）：直線符號執行"
+                 "追蹤 Expression.* 工廠呼叫鏈還原 C# lambda；"
+                 "Try/Switch/Loop 以 C# 陳述式形式呈現"
+                 "（fault/comparison/結果型別以註記保留，"
+                 "形式為推定）；RuntimeVariables 無 C# "
+                 "對應語法，以 pseudo-C# 呈現並註記變數"
+                 "型別清單；Dynamic 依 C# RuntimeBinder "
+                 "binder 種類還原 dynamic 語法（形式為"
+                 "推定，binder/參數資訊未知者計 partial）；"
+                 "含未知來源/未處理工廠方法者計 partial，"
+                 "分支為 fall-through 近似，以 IL 為準"),
+    }
+
+
+def format_dotnet_exprtree_text(result: Dict[str, Any],
+                                path: str = "") -> str:
+    if not result.get("is_dotnet"):
+        return result.get("error", "非 .NET 組件")
+    stats = result["stats"]
+    lines = ["=" * 64,
+             ".NET expression tree 還原（第二十九輪 A，推定）",
+             "=" * 64]
+    if path:
+        lines.append(f"檔案: {path}（靜態分析，未執行）")
+    lines.append(result["note"])
+    lines.append(
+        f"掃描方法 {stats['methods_scanned']}、含 Expression "
+        f"工廠呼叫方法 {stats['methods_with_expr_calls']}；"
+        f"Expressions 相關呼叫 {stats['expr_related_calls']}、"
+        f"工廠呼叫 {stats['factory_calls']}"
+        f"（未處理 {stats['unhandled_factory_calls']}）；"
+        f"Lambda 建立點 {stats['lambda_sites']}"
+        f"（完整還原 {stats['lambdas_recovered']}、"
+        f"partial {stats['lambdas_partial']}）；"
+        f"Parameter {stats['parameter_sites']}、"
+        f"Constant {stats['constant_sites']}、"
+        f"Expression.Call {stats['expression_call_sites']}、"
+        f"Compile {stats['compile_sites']}；"
+        f"非 lambda 表達式根 {stats['expression_roots']}"
+        f"（完整 {stats['roots_recovered']}）")
+    lines.append(
+        f"Try {stats.get('try_sites', 0)}"
+        f"（完整 {stats.get('try_recovered', 0)}）、"
+        f"Switch {stats.get('switch_sites', 0)}"
+        f"（完整 {stats.get('switch_recovered', 0)}）、"
+        f"Loop {stats.get('loop_sites', 0)}"
+        f"（完整 {stats.get('loop_recovered', 0)}）；"
+        f"Catch {stats.get('catch_sites', 0)}、"
+        f"SwitchCase {stats.get('switch_case_sites', 0)}、"
+        f"LabelTarget {stats.get('label_target_sites', 0)}、"
+        f"Goto {stats.get('goto_sites', 0)}")
+    lines.append(
+        f"RuntimeVariables "
+        f"{stats.get('runtime_variables_sites', 0)}"
+        f"（完整 "
+        f"{stats.get('runtime_variables_recovered', 0)}、"
+        f"變數參照 {stats.get('runtime_variable_refs', 0)}）、"
+        f"Variable {stats.get('variable_sites', 0)}；"
+        f"Dynamic {stats.get('dynamic_sites', 0)}"
+        f"（完整 {stats.get('dynamic_recovered', 0)}）、"
+        f"Binder {stats.get('binder_sites', 0)}"
+        f"（完整 {stats.get('binder_recovered', 0)}）、"
+        f"CSharpArgumentInfo "
+        f"{stats.get('arg_info_sites', 0)}")
+    if stats["factory_by_name"]:
+        lines.append(
+            "工廠方法分布: " + ", ".join(
+                f"{k} {v}" for k, v in sorted(
+                    stats["factory_by_name"].items(),
+                    key=lambda kv: -kv[1])))
+    for entry in result["lambdas"]:
+        mark = "完整" if entry["recovered"] else "partial"
+        delegate = (f" [{entry['delegate_type']}]"
+                    if entry.get("delegate_type") else "")
+        lines.append("")
+        lines.append(
+            f"[{mark}]{delegate} {entry['in_type']}::"
+            f"{entry['in_method']} IL_{entry['offset']:04X}")
+        lines.append(f"    {entry['lambda']}")
+    if stats.get("lambdas_truncated"):
+        lines.append("（lambda 清單截斷於 500 筆，JSON 同）")
+    for entry in result["expression_roots"][:50]:
+        mark = "完整" if entry["recovered"] else "partial"
+        lines.append(
+            f"[{mark} 根] {entry['in_type']}::"
+            f"{entry['in_method']} IL_{entry['offset']:04X}: "
+            f"{entry['expression']}")
     return "\n".join(lines)
 
 
@@ -68568,7 +78259,8 @@ _R24B_CC = ["o", "no", "b", "ae", "e", "ne", "be", "a",
 _R24B_ALU = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
 _R24B_SHIFT = ["rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"]
 _R24B_SIZE_NAME = {8: "byte", 16: "word", 32: "dword",
-                   64: "qword", 128: "xmmword"}
+                   64: "qword", 128: "xmmword",
+                   256: "ymmword", 512: "zmmword"}
 
 
 def _r24b_reg_name(idx: int, size: int, rex_present: bool = False) -> str:
@@ -68671,7 +78363,8 @@ def _r24b_decode(data: bytes, va: int, mode64: bool = False
             i += k
             return v
 
-        def modrm(size: int, reg_ext: bool = True):
+        def modrm(size: int, reg_ext: bool = True,
+                  disp_scale: int = 1):
             """解 ModRM/SIB；回傳 (reg_idx, rm_operand, rm_text)。"""
             nonlocal i
             need(1)
@@ -68711,7 +78404,7 @@ def _r24b_decode(data: bytes, va: int, mode64: bool = False
             else:
                 base = rm
             if mod == 1:
-                disp = imm(1, signed=True)
+                disp = imm(1, signed=True) * disp_scale
             elif mod == 2:
                 disp = imm(4, signed=True)
             szn = _R24B_SIZE_NAME.get(size, "dword")
@@ -69370,11 +79063,11 @@ def _r24b_decode(data: bytes, va: int, mode64: bool = False
                     0x37: ("pcmpgtq", True),
                     0x40: ("pmulld", True),
                     0x41: ("phminposuw", True),
-                    0xDB: ("aesimc", False),
-                    0xDC: ("aesenc", False),
-                    0xDD: ("aesenclast", False),
-                    0xDE: ("aesdec", False),
-                    0xDF: ("aesdeclast", False),
+                    0xDB: ("aesimc", True),
+                    0xDC: ("aesenc", True),
+                    0xDD: ("aesenclast", True),
+                    0xDE: ("aesdec", True),
+                    0xDF: ("aesdeclast", True),
                 }
                 if op3 not in _38:
                     # 未知 0F38：解 ModRM 長度後明標未模擬，
@@ -69428,12 +79121,12 @@ def _r24b_decode(data: bytes, va: int, mode64: bool = False
                     0x22: ("pinsrd", True),
                     0x40: ("dpps", True), 0x41: ("dppd", True),
                     0x42: ("mpsadbw", False),
-                    0x44: ("pclmulqdq", False),
+                    0x44: ("pclmulqdq", True),
                     0x60: ("pcmpestrm", False),
                     0x61: ("pcmpestri", False),
                     0x62: ("pcmpistrm", False),
                     0x63: ("pcmpistri", False),
-                    0xDB: ("aeskeygenassist", False),
+                    0xDB: ("aeskeygenassist", True),
                 }
                 if mode64 and rex_w and op3 == 0x16:
                     _3a[0x16] = ("pextrq", True)
@@ -69589,7 +79282,7 @@ def _r24b_decode(data: bytes, va: int, mode64: bool = False
                     return _gpr_finish(
                         "cmpxchg16b" if (mode64 and rex_w)
                         else "cmpxchg8b", [rm_op], [rm_tx],
-                        supported=not (mode64 and rex_w))
+                        supported=True)
                 if rm_op[0] == "reg" and _sub in (6, 7):
                     return _gpr_finish(
                         "rdrand" if _sub == 6 else "rdseed",
@@ -70001,37 +79694,606 @@ def _r24b_decode(data: bytes, va: int, mode64: bool = False
             v = imm(1)
             return finish(name, [rm_op, ("imm", v, 8)],
                           [rm_tx, f"0x{v:x}"])
-        if mode64 and op in (0xC4, 0xC5, 0x62):
-            # VEX (C4/C5) / EVEX (62)：僅解長度不模擬（明標）
-            if op == 0xC5:
+        # ── 第二十六輪 C：AVX/VEX 解碼子集（EVEX 僅解長度）──
+        # VEX 前綴不可有 legacy 前綴；32 位元模式 C4/C5/62 後
+        # ModRM mod=3 才為 VEX/EVEX，否則 les/lds/bound。
+        _vex_ok = op in (0xC4, 0xC5, 0x62) and not (
+            p66 or pF2 or pF3 or seg or lock or rex_present
+            or addr_size_67)
+        if _vex_ok and op == 0x62 and not mode64:
+            _vex_ok = False  # 32 位元 EVEX 需 mod=3，見下方 peek
+            if i + 4 < n and data[i + 4] >> 6 == 3:
+                _vex_ok = True
+        if _vex_ok and not mode64 and op in (0xC4, 0xC5):
+            _peek = i + (2 if op == 0xC5 else 3)
+            if not (_peek < n and data[_peek] >> 6 == 3):
+                _vex_ok = False
+        if _vex_ok:
+            rep = ""
+            if op == 0x62:  # EVEX（AVX-512）：完整欄位解碼
+                # P0: R X B R' 0 0 mm；P1: W vvvv 1 pp；
+                # P2: z L' L b V' aaa（R/X/B/R'/vvvv/V' 反相）
+                need(3)
+                _p0, _p1, _p2 = data[i], data[i + 1], data[i + 2]
+                i += 3
+                _emm = _p0 & 0x03
+                _e_r = not (_p0 & 0x80)
+                _e_x = not (_p0 & 0x40)
+                _e_b = not (_p0 & 0x20)
+                _e_rp = not (_p0 & 0x10)
+                _ew = (_p1 >> 7) & 1
+                _evvvv = ((~((_p1 >> 3) & 15)) & 15) \
+                    | (0 if (_p2 & 0x08) else 16)
+                _epp = _p1 & 3
+                _ez = (_p2 >> 7) & 1
+                _ell = (_p2 >> 5) & 3
+                _eb = (_p2 >> 4) & 1
+                _eaaa = _p2 & 7
+                need(1)
+                _eop = data[i]
+                i += 1
+                rex_r, rex_x, rex_b = _e_r, _e_x, _e_b
+                rex_present = True
+                p66 = _epp == 1
+                pF3 = _epp == 2
+                pF2 = _epp == 3
+                eff_size = 64 if (_ew and mode64) else 32
+                # b=1 且 ModRM mod=3：LL 不再是向量寬，而是
+                # embedded rounding（round 類）或 SAE-only
+                # （LL 必須 0）；packed 寬隱含 512、scalar 128。
+                _mod = data[i] >> 6 if i < n else 3
+                _er_candidate = bool(_eb and _mod == 3)
+                _ll_plan = 2 if _er_candidate else _ell
+                _vec_bits = 128 << min(_ll_plan, 2)
+                _reg_ext = (data[i] >> 3) & 7 if i < n else 0
+                _plan = _r27b_evex_plan(_emm, _eop, _epp, _ew,
+                                        _ll_plan, _reg_ext)
+
+                def _zmm_op(idx, bits):
+                    nm = "zmm" if bits > 256 else \
+                        "ymm" if bits > 128 else "xmm"
+                    return ("zmm", idx & 31, bits), \
+                        f"{nm}{idx & 31}"
+
+                def _evex_rm(mem_bits, reg_bits, scale=1):
+                    reg2, rm2, tx2 = modrm(mem_bits,
+                                           disp_scale=scale)
+                    reg2 = (reg2 & 15) | (16 if _e_rp else 0)
+                    if rm2[0] == "reg":
+                        rm_idx = (rm2[1] & 15) \
+                            | (16 if _e_x else 0)
+                        rm2, tx2 = _zmm_op(rm_idx, reg_bits)
+                    return reg2, rm2, tx2
+
+                def _mask_tx():
+                    if not _eaaa:
+                        return ""
+                    return f"{{k{_eaaa}}}" \
+                        + ("{z}" if _ez else "")
+
+                def _evex_vsib(elem_bits, index_elem,
+                               index_width):
+                    """VSIB：SIB.index 低3 + EVEX.X bit3 +
+                    V' bit4；disp8 以元素大小縮放。"""
+                    nonlocal i
+                    need(1)
+                    m = data[i]
+                    mod = m >> 6
+                    reg2 = (((m >> 3) & 7)
+                            | (8 if rex_r else 0)
+                            | (16 if _e_rp else 0))
+                    if mod == 3 or (m & 7) != 4:
+                        i += 1
+                        return reg2, ("mem", elem_bits, None,
+                                      None, 1, 0, seg), \
+                            "vsib（編碼異常，明標）", False
+                    need(2)
+                    sib = data[i + 1]
+                    i += 2
+                    scale = 1 << (sib >> 6)
+                    idx = (((sib >> 3) & 7)
+                           | (8 if _e_x else 0)
+                           | (16 if _evvvv >= 16 else 0))
+                    bas = (sib & 7) | (8 if _e_b else 0)
+                    base = None
+                    disp = 0
+                    if mod == 0 and (sib & 7) == 5:
+                        disp = imm(4, signed=True)
+                    else:
+                        base = bas
+                    if mod == 1:
+                        disp = imm(1, signed=True) \
+                            * max(1, elem_bits // 8)
+                    elif mod == 2:
+                        disp = imm(4, signed=True)
+                    inm = "zmm" if index_width > 256 else \
+                        "ymm" if index_width > 128 else "xmm"
+                    parts = []
+                    if base is not None:
+                        parts.append(_r24b_reg_name(
+                            base, 64 if mode64 else 32))
+                    parts.append(f"{inm}{idx}"
+                                 + (f"*{scale}"
+                                    if scale > 1 else ""))
+                    inner = " + ".join(parts)
+                    if disp:
+                        inner += f" {'+' if disp >= 0 else '-'} " \
+                            f"0x{abs(disp):x}"
+                    szn = _R24B_SIZE_NAME.get(elem_bits,
+                                              "dword")
+                    segp = f"{seg}:" if seg else ""
+                    operand = ("vsib", elem_bits, base, idx,
+                               scale, disp, seg, index_elem,
+                               index_width)
+                    return reg2, operand, \
+                        f"{szn} ptr {segp}[{inner}]", True
+
+                if _plan is None:
+                    _r, _rm_op, _rm_tx = _evex_rm(128, 512)
+                    if _emm == 3 or (_emm == 1 and _eop in (
+                            0x70, 0x71, 0x72, 0x73,
+                            0xC2, 0xC4, 0xC5, 0xC6)):
+                        imm(1)
+                    r = finish(
+                        "evex", [],
+                        [f"mm={_emm} op=0x{_eop:02x} pp={_epp} "
+                         f"W={_ew} LL={_ell} b={_eb} "
+                         f"aaa={_eaaa} z={_ez} {_rm_tx}"
+                         "（EVEX 子集外未模擬，明標）"])
+                    r["vector"] = True
+                    r["vex"] = True
+                    r["evex"] = True
+                    r["evex_rounding"] = None
+                    r["evex_sae"] = False
+                    r["sim_supported"] = False
+                    return r
+                _form = _plan["form"]
+                _dst_bits = _plan["dst_bits"] or _vec_bits
+                _supported = _plan["supported"]
+                _rounding = None
+                _sae = False
+                _er = _plan.get("er")
+                if _er_candidate:
+                    if _er == "round":
+                        _rounding = _ell
+                        _sae = True
+                    elif _er == "sae" and _ell == 0:
+                        _sae = True
+                    else:
+                        # 非 rounding/SAE 指令的 b=1 reg 形式、
+                        # 或 SAE-only 的 LL!=0 保留編碼
+                        _supported = False
+                elif _ell == 3:
+                    _supported = False  # LL=11 非 rounding 形式
+                if _plan["scalar"] and not _er_candidate \
+                        and _ell != 0:
+                    _supported = False
+                if _eb and _mod != 3 and _form in (
+                        "downcvt", "downcvt_imm", "compress",
+                        "gather", "scatter", "store",
+                        "extract", "broadcast",
+                        "broadcast_gpr", "pmov2m", "pmovm2",
+                        "shift_imm", "k_2op_imm",
+                        "scalar_gpr_src", "scalar_gpr_dst"):
+                    _supported = False
+                if _form in ("gather", "scatter") \
+                        and (not _eaaa or _eb):
+                    _supported = False  # mask 強制、b 必須 0
+                _mem_bits = _plan["mem_bits"] or _vec_bits
+                _src2_bits = _plan["src2_bits"] or _vec_bits
+                # disp8*N：N = 記憶體 tuple 大小/8（broadcast
+                # 時為元素大小/8）
+                _scale = max(1, (_plan.get("bcast_elem")
+                                 or _plan.get("src_elem")
+                                 or _plan["elem"]) // 8) \
+                    if _eb and _mod != 3 \
+                    else max(1, _mem_bits // 8)
+                _ops = []
+                _txs = []
+                _dst_tx = ""
+                if _form in ("2op", "2op_imm", "broadcast",
+                             "pmovm2"):
+                    _reg, _rm_op, _rm_tx = _evex_rm(
+                        _mem_bits, _src2_bits, _scale)
+                    if _form == "pmovm2" and _rm_op[0] == "zmm":
+                        _rm_op = ("kreg", _rm_op[1] & 7,
+                                  _plan["elem"])
+                        _rm_tx = f"k{_rm_op[1]}"
+                    _d_op, _d_tx = _zmm_op(_reg, _dst_bits)
+                    _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+                    _dst_tx = _d_tx
+                    if _form == "broadcast" \
+                            and _rm_op[0] == "zmm":
+                        _chunk = _mem_bits \
+                            if _mem_bits in (64, 128) else 128
+                        _ops[1] = ("zmm", _rm_op[1], _chunk)
+                        _txs[1] = f"xmm{_rm_op[1]}"
+                elif _form == "store":
+                    _reg, _rm_op, _rm_tx = _evex_rm(
+                        _mem_bits, _mem_bits, _scale)
+                    _d_op, _d_tx = _zmm_op(_reg, _dst_bits)
+                    _ops, _txs = [_rm_op, _d_op], [_rm_tx, _d_tx]
+                    _dst_tx = _rm_tx
+                    if _rm_op[0] == "zmm":
+                        _supported = False
+                elif _form == "broadcast_gpr":
+                    _reg, _rm_op, _rm_tx = modrm(
+                        _mem_bits, disp_scale=_scale)
+                    _reg = (_reg & 15) | (16 if _e_rp else 0)
+                    if _rm_op[0] == "reg":
+                        _rm_op, _rm_tx = reg_op(
+                            _rm_op[1], 64 if _ew else 32)
+                    _d_op, _d_tx = _zmm_op(_reg, _dst_bits)
+                    _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+                    _dst_tx = _d_tx
+                elif _form in ("3op", "3op_imm", "cmp_k",
+                               "test_k"):
+                    _reg, _rm_op, _rm_tx = _evex_rm(
+                        _mem_bits, _src2_bits, _scale)
+                    _s_op, _s_tx = _zmm_op(_evvvv, _dst_bits)
+                    if _form in ("cmp_k", "test_k"):
+                        _d_op = ("kreg", _reg & 7,
+                                 _plan["elem"])
+                        _d_tx = f"k{_reg & 7}"
+                        _s_op, _s_tx = _zmm_op(_evvvv, _vec_bits)
+                    else:
+                        _d_op, _d_tx = _zmm_op(_reg, _dst_bits)
+                    _ops = [_d_op, _s_op, _rm_op]
+                    _txs = [_d_tx, _s_tx, _rm_tx]
+                    _dst_tx = _d_tx
+                elif _form == "shift_imm":
+                    _reg, _rm_op, _rm_tx = _evex_rm(
+                        _vec_bits, _vec_bits, _scale)
+                    _d_op, _d_tx = _zmm_op(_evvvv, _vec_bits)
+                    _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+                    _dst_tx = _d_tx
+                elif _form == "extract":
+                    _reg, _rm_op, _rm_tx = _evex_rm(
+                        _mem_bits, _mem_bits, _scale)
+                    _d_op, _d_tx = _zmm_op(_reg, _vec_bits)
+                    _ops, _txs = [_rm_op, _d_op], [_rm_tx, _d_tx]
+                    _dst_tx = _rm_tx
+                elif _form == "pmov2m":
+                    _reg, _rm_op, _rm_tx = _evex_rm(
+                        _vec_bits, _vec_bits, _scale)
+                    _d_op = ("kreg", _reg & 7, _plan["elem"])
+                    _d_tx = f"k{_reg & 7}"
+                    _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+                    _dst_tx = _d_tx
+                elif _form in ("downcvt", "downcvt_imm",
+                               "compress"):
+                    # ModRM.reg = 來源向量，r/m = 較窄/同寬
+                    # 目的（暫存器或記憶體）
+                    _reg, _rm_op, _rm_tx = _evex_rm(
+                        _mem_bits, _dst_bits, _scale)
+                    _s_op, _s_tx = _zmm_op(_reg, _src2_bits)
+                    _ops, _txs = [_rm_op, _s_op], [_rm_tx, _s_tx]
+                    _dst_tx = _rm_tx
+                elif _form == "gather":
+                    _reg, _rm_op, _rm_tx, _ok = _evex_vsib(
+                        _plan["elem"],
+                        _plan.get("index_elem") or 32,
+                        _src2_bits)
+                    if not _ok:
+                        _supported = False
+                    _d_op, _d_tx = _zmm_op(_reg, _dst_bits)
+                    _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+                    _dst_tx = _d_tx
+                elif _form == "scatter":
+                    _reg, _rm_op, _rm_tx, _ok = _evex_vsib(
+                        _plan["elem"],
+                        _plan.get("index_elem") or 32,
+                        _src2_bits)
+                    if not _ok:
+                        _supported = False
+                    _s_op, _s_tx = _zmm_op(_reg, _dst_bits)
+                    _ops, _txs = [_rm_op, _s_op], [_rm_tx, _s_tx]
+                    _dst_tx = _rm_tx
+                elif _form == "k_2op_imm":
+                    _reg, _rm_op, _rm_tx = _evex_rm(
+                        _mem_bits, _src2_bits, _scale)
+                    _d_op = ("kreg", _reg & 7, _plan["elem"])
+                    _d_tx = f"k{_reg & 7}"
+                    _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+                    _dst_tx = _d_tx
+                elif _form == "scalar_gpr_src":
+                    _reg, _rm_op, _rm_tx = modrm(
+                        _mem_bits, disp_scale=_scale)
+                    _reg = (_reg & 15) | (16 if _e_rp else 0)
+                    if _rm_op[0] == "reg":
+                        _rm_op, _rm_tx = reg_op(
+                            _rm_op[1], _mem_bits)
+                    _d_op, _d_tx = _zmm_op(_reg, 128)
+                    _s_op, _s_tx = _zmm_op(_evvvv, 128)
+                    _ops = [_d_op, _s_op, _rm_op]
+                    _txs = [_d_tx, _s_tx, _rm_tx]
+                    _dst_tx = _d_tx
+                elif _form == "scalar_gpr_dst":
+                    _reg, _rm_op, _rm_tx = _evex_rm(
+                        _mem_bits, 128, _scale)
+                    _d_op, _d_tx = reg_op(_reg & 15,
+                                          _dst_bits)
+                    _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+                    _dst_tx = _d_tx
+                else:
+                    _supported = False
+                if _er_candidate and _txs:
+                    if _rounding is not None:
+                        _txs[-1] += "{" + (
+                            "rn", "rd", "ru", "rz")[_rounding] \
+                            + "-sae}"
+                    elif _sae:
+                        _txs[-1] += "{sae}"
+                    else:
+                        _txs[-1] += "{rounding/sae}" \
+                            "（子集外未模擬）"
+                elif _eb and _ops \
+                        and _ops[-1][0] in ("mem", "ripmem") \
+                        and _form in ("3op", "3op_imm",
+                                      "cmp_k", "test_k",
+                                      "2op", "2op_imm"):
+                    _src_elem = _plan.get("bcast_elem") \
+                        or _plan.get("src_elem") \
+                        or _plan["elem"]
+                    _txs[-1] += "{1to%d}" % max(
+                        1, _src2_bits // _src_elem)
+                if _plan["imm8"]:
+                    _v = imm(1)
+                    _ops.append(("imm", _v, 8))
+                    _txs.append(f"0x{_v:x}")
+                if _eaaa and _txs:
+                    _txs[0] = _txs[0] + _mask_tx()
+                r = finish(_plan["name"], _ops, _txs)
+                r["vector"] = True
+                r["vex"] = True
+                r["evex"] = True
+                r["evex_mm"] = _emm
+                r["evex_pp"] = _epp
+                r["evex_w"] = bool(_ew)
+                r["evex_ll"] = _ell
+                r["evex_b"] = bool(_eb)
+                r["evex_aaa"] = _eaaa
+                r["evex_z"] = bool(_ez)
+                r["evex_elem"] = _plan["elem"]
+                r["evex_scalar"] = _plan["scalar"]
+                r["evex_rounding"] = _rounding
+                r["evex_sae"] = _sae
+                r["evex_form"] = _form
+                r["evex_mem_bits"] = _mem_bits
+                r["evex_src2_bits"] = _src2_bits
+                r["evex_dst_bits"] = _dst_bits
+                r["evex_src_elem"] = _plan.get("src_elem") \
+                    or _plan["elem"]
+                r["evex_index_elem"] = \
+                    _plan.get("index_elem")
+                r["evex_bcast_elem"] = \
+                    _plan.get("bcast_elem") \
+                    or _plan.get("src_elem") \
+                    or _plan["elem"]
+                r["sim_supported"] = _supported
+                return r
+            if op == 0xC5:  # 2-byte VEX
                 need(1)
                 _vb = data[i]
                 i += 1
+                _vr = not (_vb & 0x80)
+                _vx = _vbb = False
                 _vmap = 1
-            elif op == 0xC4:
+                _vw = 0
+                _vvvv = (~((_vb >> 3) & 15)) & 15
+                _vl = (_vb >> 2) & 1
+                _vpp = _vb & 3
+            else:  # 3-byte VEX
                 need(2)
-                _vmap = data[i] & 0x1F
+                _vb1, _vb2 = data[i], data[i + 1]
                 i += 2
-            else:
-                need(3)
-                _vmap = data[i] & 0x03
-                i += 3
+                _vr = not (_vb1 & 0x80)
+                _vx = not (_vb1 & 0x40)
+                _vbb = not (_vb1 & 0x20)
+                _vmap = _vb1 & 0x1F
+                _vw = (_vb2 >> 7) & 1
+                _vvvv = (~((_vb2 >> 3) & 15)) & 15
+                _vl = (_vb2 >> 2) & 1
+                _vpp = _vb2 & 3
             need(1)
             _vop = data[i]
             i += 1
-            if _vmap == 1 and _vop == 0x77:
-                _rm_tx = ""  # vzeroupper/vzeroall 無 ModRM
-            else:
+            # VEX 欄位映射到既有 ModRM 解碼（R/X/B 擴展、pp 前綴）
+            rex_r, rex_x, rex_b = _vr, _vx, _vbb
+            rex_present = True
+            p66 = _vpp == 1
+            pF3 = _vpp == 2
+            pF2 = _vpp == 3
+            eff_size = 64 if (_vw and mode64) else 32
+            _reg_ext = (data[i] >> 3) & 7 if i < n else 0
+            _plan = _r26c_vex_plan(_vmap, _vop, _vpp, _vw, _vl,
+                                   _reg_ext)
+            _vec_bits = 256 if _vl else 128
+
+            def _vec_op2(idx, bits):
+                return ("ymm", idx & 15, bits), \
+                    f"{'ymm' if bits > 128 else 'xmm'}{idx & 15}"
+
+            def _rm_vec(mem_bits=None, reg_bits=None):
+                reg2, rm2, tx2 = modrm(mem_bits or _vec_bits)
+                if rm2[0] == "reg":
+                    rm2, tx2 = _vec_op2(rm2[1],
+                                        reg_bits or _vec_bits)
+                return reg2, rm2, tx2
+
+            if _plan is None:
                 _r, _rm_op, _rm_tx = modrm(128)
-            if _vmap == 3 or _vop in (0x70, 0x71, 0x72, 0x73,
-                                      0xC2, 0xC4, 0xC5, 0xC6):
-                imm(1)
-            rep = ""
-            r = finish("evex" if op == 0x62 else "vex", [],
-                       [f"map=0x{_vmap:x} op=0x{_vop:02x} "
-                        f"{_rm_tx}（AVX 未模擬，明標）"])
+                if _vmap == 3 or (_vmap == 1 and _vop in (
+                        0x70, 0x71, 0x72, 0x73,
+                        0xC2, 0xC4, 0xC5, 0xC6)):
+                    imm(1)
+                r = finish("vex", [],
+                           [f"map=0x{_vmap:x} op=0x{_vop:02x} "
+                            f"pp={_vpp} W={_vw} L={_vl} {_rm_tx}"
+                            "（AVX 子集外未模擬，明標）"])
+                r["vector"] = True
+                r["vex"] = True
+                r["vex_w"] = bool(_vw)
+                r["vex_l"] = bool(_vl)
+                r["sim_supported"] = False
+                return r
+            _form = _plan["form"]
+            _dst_bits = _plan["dst_bits"] or _vec_bits
+            _supported = _plan["supported"]
+            if _vl and _plan["dst_bits"] == 128:
+                _supported = False  # L=1 對 128 位元形式無效
+            _ops: List[Any] = []
+            _txs: List[str] = []
+            if _form in ("k3", "k2", "k_imm", "kmov_load",
+                         "kmov_store", "kmov_from_gpr",
+                         "kmov_to_gpr"):
+                _kbits = _plan.get("k_bits", 16)
+                _reg, _rm_op, _rm_tx = modrm(_kbits)
+                _kd = ("kreg", _reg & 7, _kbits)
+                _kd_tx = f"k{_reg & 7}"
+                if _form == "k3":
+                    _ks = ("kreg", _vvvv & 7, _kbits)
+                    _kr = ("kreg", _rm_op[1] & 7, _kbits) \
+                        if _rm_op[0] == "reg" else _rm_op
+                    _ops = [_kd, _ks, _kr]
+                    _txs = [_kd_tx, f"k{_vvvv & 7}",
+                            f"k{_kr[1]}" if _kr[0] == "kreg"
+                            else _rm_tx]
+                    if _rm_op[0] != "reg":
+                        _supported = False
+                elif _form in ("k2", "k_imm"):
+                    _kr = ("kreg", _rm_op[1] & 7, _kbits) \
+                        if _rm_op[0] == "reg" else _rm_op
+                    _ops = [_kd, _kr]
+                    _txs = [_kd_tx,
+                            f"k{_kr[1]}" if _kr[0] == "kreg"
+                            else _rm_tx]
+                    if _rm_op[0] != "reg":
+                        _supported = False
+                elif _form in ("kmov_load", "kmov_from_gpr"):
+                    if _form == "kmov_from_gpr" \
+                            and _rm_op[0] == "reg":
+                        _rm_op, _rm_tx = reg_op(
+                            _rm_op[1], 64 if _vw else 32)
+                    _ops, _txs = [_kd, _rm_op], [_kd_tx, _rm_tx]
+                else:  # kmov_store / kmov_to_gpr
+                    if _form == "kmov_to_gpr" \
+                            and _rm_op[0] == "reg":
+                        _g_op, _g_tx = reg_op(
+                            _rm_op[1], 64 if _vw else 32)
+                        _ops = [_g_op, _kd]
+                        _txs = [_g_tx, _kd_tx]
+                    else:
+                        _ops = [_rm_op, _kd]
+                        _txs = [_rm_tx, _kd_tx]
+            elif _form == "none":
+                pass
+            elif _form in ("2op", "2op_imm"):
+                _reg, _rm_op, _rm_tx = _rm_vec(
+                    _plan["mem_bits"], _plan["src2_bits"])
+                _d_op, _d_tx = _vec_op2(_reg, _dst_bits)
+                _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+            elif _form in ("store", "store_imm"):
+                _reg, _rm_op, _rm_tx = _rm_vec(
+                    _plan["mem_bits"] or _vec_bits,
+                    _plan["mem_bits"] or _vec_bits)
+                _d_op, _d_tx = _vec_op2(_reg, _dst_bits)
+                _ops, _txs = [_rm_op, _d_op], [_rm_tx, _d_tx]
+            elif _form in ("3op", "3op_imm", "blendv",
+                           "maskmov_load", "maskmov_store"):
+                _reg, _rm_op, _rm_tx = _rm_vec(
+                    _plan["mem_bits"], _plan["src2_bits"])
+                _d_op, _d_tx = _vec_op2(_reg, _dst_bits)
+                _s_op, _s_tx = _vec_op2(_vvvv, _dst_bits)
+                if _form == "maskmov_store":
+                    _ops = [_rm_op, _s_op, _d_op]
+                    _txs = [_rm_tx, _s_tx, _d_tx]
+                    if _rm_op[0] == "ymm":
+                        _supported = False
+                else:
+                    _ops = [_d_op, _s_op, _rm_op]
+                    _txs = [_d_tx, _s_tx, _rm_tx]
+                    if _form == "maskmov_load" \
+                            and _rm_op[0] == "ymm":
+                        _supported = False
+            elif _form == "shift_imm":
+                _reg, _rm_op, _rm_tx = _rm_vec()
+                _s_op, _s_tx = _vec_op2(_vvvv, _vec_bits)
+                _ops, _txs = [_rm_op, _s_op], [_rm_tx, _s_tx]
+                if _rm_op[0] != "ymm":
+                    _supported = False
+            elif _form == "extract":
+                _reg, _rm_op, _rm_tx = _rm_vec(
+                    _plan["mem_bits"], _plan["mem_bits"])
+                _d_op, _d_tx = _vec_op2(_reg, 256)
+                _ops, _txs = [_rm_op, _d_op], [_rm_tx, _d_tx]
+            elif _form == "broadcast":
+                _reg, _rm_op, _rm_tx = _rm_vec(
+                    _plan["mem_bits"], 128)
+                _d_op, _d_tx = _vec_op2(_reg, _vec_bits)
+                _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+            elif _form == "broadcast_gpr":
+                _reg, _rm_op, _rm_tx = modrm(_plan["mem_bits"])
+                if _rm_op[0] == "reg":
+                    _rm_op, _rm_tx = reg_op(_rm_op[1], 32)
+                _d_op, _d_tx = _vec_op2(_reg, _vec_bits)
+                _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+            elif _form in ("gpr_dst", "gpr_dst_imm"):
+                _reg, _rm_op, _rm_tx = _rm_vec(
+                    _plan["mem_bits"], _plan["src2_bits"])
+                _d_op, _d_tx = reg_op(_reg, eff_size)
+                _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+                if _plan["rm_reg_only"] and _rm_op[0] != "ymm":
+                    _supported = False
+            elif _form == "dst_gpr":
+                _reg, _rm_op, _rm_tx = modrm(
+                    64 if _vw else 32)
+                _d_op, _d_tx = _vec_op2(_reg, 128)
+                _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+            elif _form in ("store_gpr", "store_gpr_imm"):
+                _reg, _rm_op, _rm_tx = modrm(
+                    _plan["mem_bits"] or (64 if _vw else 32))
+                _d_op, _d_tx = _vec_op2(_reg, 128)
+                _ops, _txs = [_rm_op, _d_op], [_rm_tx, _d_tx]
+            elif _form in ("3op_gpr", "3op_gpr_imm"):
+                _reg, _rm_op, _rm_tx = modrm(
+                    _plan["mem_bits"] or eff_size)
+                _d_op, _d_tx = _vec_op2(_reg, _dst_bits)
+                _s_op, _s_tx = _vec_op2(_vvvv, _dst_bits)
+                _ops = [_d_op, _s_op, _rm_op]
+                _txs = [_d_tx, _s_tx, _rm_tx]
+            elif _form == "gpr3":
+                _reg, _rm_op, _rm_tx = modrm(eff_size)
+                _d_op, _d_tx = reg_op(_reg, eff_size)
+                _s_op, _s_tx = reg_op(_vvvv, eff_size)
+                _ops = [_d_op, _s_op, _rm_op]
+                _txs = [_d_tx, _s_tx, _rm_tx]
+            elif _form == "gpr2_vvvv":
+                _reg, _rm_op, _rm_tx = modrm(eff_size)
+                _d_op, _d_tx = reg_op(_vvvv, eff_size)
+                _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+            elif _form == "gpr2_reg":
+                _reg, _rm_op, _rm_tx = modrm(eff_size)
+                _d_op, _d_tx = reg_op(_reg, eff_size)
+                _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+            elif _form == "gpr2_imm":
+                _reg, _rm_op, _rm_tx = modrm(eff_size)
+                _d_op, _d_tx = reg_op(_reg, eff_size)
+                _ops, _txs = [_d_op, _rm_op], [_d_tx, _rm_tx]
+            else:
+                _supported = False
+            if _plan["imm8"]:
+                _v = imm(1)
+                _ops.append(("imm", _v, 8))
+                _txs.append(f"0x{_v:x}")
+            r = finish(_plan["name"], _ops, _txs)
             r["vector"] = True
-            r["sim_supported"] = False
+            r["vex"] = True
+            r["vex_w"] = bool(_vw)
+            r["vex_l"] = bool(_vl)
+            if _plan.get("k_bits"):
+                r["k_bits"] = _plan["k_bits"]
+            r["sim_supported"] = _supported
             return r
         if not mode64 and op in (0xC4, 0xC5, 0x62):
             _name = {0xC4: "les", 0xC5: "lds",
@@ -70171,6 +80433,9 @@ class _R24BNativeSim:
         self.fpu_cw = 0x027F  # x87 control word（預設）
         self.mm = [0] * 8  # MMX（與 x87 分離保存，近似明標）
         self.xmm = [0] * 16  # SSE（32 位元模式用 xmm0-7）
+        self.ymm = [0] * 16  # AVX 256-bit（xmm 為低半別名）
+        self.zmm = [0] * 32  # AVX-512 512-bit（第二十七輪 B）
+        self.kregs = [0] * 8  # AVX-512 mask 暫存器
         self.mxcsr = 0x1F80
         self.mode64 = False
         self._next_va = 0
@@ -70182,6 +80447,7 @@ class _R24BNativeSim:
         for v in reversed(args):
             self._push(int(v) & 0xFFFFFFFF)
         self._push(_R24B_EXIT_VA)
+        _r26c_init_teb(self, False, stack_top)
 
     # ── 記憶體 ──
     def _region_byte(self, addr: int) -> Optional[int]:
@@ -70283,7 +80549,8 @@ class _R24BNativeSim:
             addr += self.regs[base]
         if index is not None:
             addr += self.regs[index] * scale
-        # fs:/gs: 區段基底未知，以 0 計（明標於步驟備註由呼叫端加）
+        # fs: 合成 TEB 基底（第二十六輪 C）；其他區段基底 0
+        addr += getattr(self, "seg_base", {}).get(seg, 0)
         return addr & 0xFFFFFFFF
 
     def read_op(self, operand) -> int:
@@ -70299,6 +80566,8 @@ class _R24BNativeSim:
             return self.mm[operand[1] & 7]
         if tag == "xmm":
             return self.xmm[operand[1] & 15]
+        if tag == "ymm":
+            return _r26c_read_vec(self, operand)
         if tag == "rel":
             return operand[1]
         raise ValueError(f"未知 operand {operand}")
@@ -70312,7 +80581,9 @@ class _R24BNativeSim:
         elif tag == "mm":
             self.mm[operand[1] & 7] = val & 0xFFFFFFFFFFFFFFFF
         elif tag == "xmm":
-            self.xmm[operand[1] & 15] = val & ((1 << 128) - 1)
+            _r26c_write_xmm(self, operand[1], val)
+        elif tag == "ymm":
+            _r26c_write_vec(self, operand, val)
         elif tag == "imm":
             pass  # seg 佔位等，忽略
         else:
@@ -70933,7 +81204,8 @@ def trace_native_bytes(code: bytes, base_va: int = 0x401000,
                        breakpoints=None, break_action: str = "stop",
                        init_regs=None, stack_args=None,
                        extra_regions=None, iat_map=None,
-                       entry_va: Optional[int] = None
+                       entry_va: Optional[int] = None,
+                       seh_dispatch: bool = False
                        ) -> Dict[str, Any]:
     """模擬一段 x86-32 位元組（合成測試/程序本體）。
 
@@ -70948,14 +81220,18 @@ def trace_native_bytes(code: bytes, base_va: int = 0x401000,
                               break_action=break_action,
                               init_regs=init_regs,
                               stack_args=stack_args,
-                              iat_map=iat_map)
+                              iat_map=iat_map,
+                              seh_dispatch=seh_dispatch)
 
 
 def _r24b_trace_native(regions, entry_va: int, max_steps: int = 10000,
                        stub_spec=None, breakpoints=None,
                        break_action: str = "stop", init_regs=None,
                        stack_args=None, iat_map=None,
-                       max_call_depth: int = 512) -> Dict[str, Any]:
+                       max_call_depth: int = 512,
+                       seh_dispatch: bool = False) -> Dict[str, Any]:
+    # seh_dispatch=True：fault 時依 fs:[0] chain 合成 dispatch
+    # 至 handler（推定明標）；預設 False 維持原停止行為。
     if max_steps <= 0:
         raise ValueError("max_steps 須為正整數")
     if isinstance(stub_spec, str):
@@ -70973,7 +81249,43 @@ def _r24b_trace_native(regions, entry_va: int, max_steps: int = 10000,
     status_note = f"達步數上限 {max_steps}（迴圈保護）"
     eip = entry_va & 0xFFFFFFFF
     step_no = 0
+    _seh_head_prev = sim.read_mem(sim.teb_va, 32)
+    _seh_pending = None  # {resume_va, frames, tried, code}
     while step_no < max_steps:
+        if eip == _R26C_SEH_RESUME_VA and _seh_pending:
+            # handler 回傳：eax=-1 續跑、0 往下一個 handler
+            _disp = sim.regs[0] & 0xFFFFFFFF
+            sim.regs[4] = _seh_pending["saved_esp"]
+            if _disp == 0xFFFFFFFF:
+                # CONTEXT 還原：fault 時暫存器（推定明標）
+                sim.regs[:] = _seh_pending["saved_regs"]
+            sim.seh_dispatches.append({
+                "handler": _seh_pending["handler"],
+                "disposition": _disp,
+                "exception_code": _seh_pending["code"],
+                "fault_va": _seh_pending["fault_va"],
+            })
+            if _disp == 0xFFFFFFFF:
+                eip = _seh_pending["resume_va"]
+                _seh_pending = None
+                continue
+            _next = _seh_pending["frames"][
+                _seh_pending["tried"] + 1:]
+            _seh_pending = None
+            _jumped = False
+            for _fr in _next:
+                if sim.in_exec_region(_fr["handler"]):
+                    _seh_pending = _r26c_seh_dispatch_jump(
+                        sim, _fr, _next, eip)
+                    eip = _fr["handler"]
+                    _jumped = True
+                    break
+            if _jumped:
+                continue
+            status = "fault"
+            status_note = "SEH handler 全數回傳 continue-search" \
+                "（模擬 dispatch 推定，停止）"
+            break
         if eip == _R24B_EXIT_VA:
             status, status_note = "returned", "ret 至合成哨兵（程序結束）"
             break
@@ -71446,6 +81758,35 @@ def _r24b_trace_native(regions, entry_va: int, max_steps: int = 10000,
                 unsupported.append({"va": eip, "mnemonic": mn})
         except Exception as exc:  # 模擬器內部錯誤誠實揭露
             stop = ("fault", f"模擬器錯誤 {type(exc).__name__}: {exc}")
+        # SEH chain 安裝/移除事件（fs:[0] head 變化）
+        _seh_head = sim.read_mem(sim.teb_va, 32)
+        if _seh_head != _seh_head_prev:
+            _chain = _r26c_seh_chain(sim)
+            sim.seh_events.append({
+                "va": eip, "old_head": _seh_head_prev,
+                "new_head": _seh_head,
+                "kind": "install" if _chain else "remove",
+                "chain": _chain,
+            })
+            note = (note + f" SEH chain head "
+                    f"0x{_seh_head_prev:08x}→0x{_seh_head:08x}"
+                    f"（{len(_chain)} frame）").strip()
+            _seh_head_prev = _seh_head
+        # opt-in SEH dispatch：fault 且 chain 有可執行 handler
+        if stop and stop[0] == "fault" and seh_dispatch \
+                and not _seh_pending:
+            _frames = [f for f in _r26c_seh_chain(sim)
+                       if sim.in_exec_region(f["handler"])]
+            if _frames:
+                _code = _r26c_exception_code(mn, stop[1])
+                _seh_pending = _r26c_seh_dispatch_jump(
+                    sim, _frames[0], _frames, next_eip,
+                    fault_va=eip, code=_code)
+                note = (note + f" SEH dispatch→handler "
+                        f"0x{_frames[0]['handler']:08x}"
+                        f"（例外 0x{_code:08x}，合成推定）").strip()
+                stop = None
+                next_eip = _frames[0]["handler"]
         step_no += 1
         mnemonic_counts[mn] = mnemonic_counts.get(mn, 0) + 1
         distinct_vas.add(eip)
@@ -71471,6 +81812,13 @@ def _r24b_trace_native(regions, entry_va: int, max_steps: int = 10000,
         "regs": sim.regs_dict(), "flags": dict(sim.flags),
         "fpu_stack": list(sim.fpu), "fpu_sw": sim.fpu_sw,
         "mm_regs": list(sim.mm), "xmm_regs": list(sim.xmm),
+        "ymm_regs": list(sim.ymm),
+        "zmm_regs": list(_r27b_ensure_zmm(sim)),
+        "k_regs": list(sim.kregs),
+        "seh_chain": _r26c_seh_chain(sim),
+        "seh_events": list(sim.seh_events),
+        "seh_dispatches": list(sim.seh_dispatches),
+        "teb_va": sim.teb_va, "peb_va": sim.peb_va,
         "mxcsr": sim.mxcsr, "mode64": False,
         "breakpoint_hits": bp_hits,
         "unsupported": unsupported,
@@ -71485,9 +81833,9 @@ def _r24b_trace_native(regions, entry_va: int, max_steps: int = 10000,
             "overlay_bytes": len(sim.overlay),
             "max_steps": max_steps,
         },
-        "note": "模擬執行（自有 x86-32 子集，含 MMX/SSE/FPU "
-                "補齊），非執行樣本；外部呼叫全 stub、回傳為"
-                "模擬值；未映射讀取回 0（推定）",
+        "note": "模擬執行（自有 x86-32 子集，含 MMX/SSE/AVX/"
+                "FPU 與合成 TEB/SEH chain），非執行樣本；外部"
+                "呼叫全 stub、回傳為模擬值；未映射讀取回 0（推定）",
     }
 
 
@@ -71544,6 +81892,26 @@ def format_native_trace(result: Dict[str, Any],
         lines.append("xmm: " + " ".join(
             f"xmm{k}=0x{v:032x}"
             for k, v in enumerate(result["xmm_regs"]) if v))
+    if any((v >> 128) for v in (result.get("ymm_regs") or [])):
+        lines.append("ymm: " + " ".join(
+            f"ymm{k}=0x{v:064x}"
+            for k, v in enumerate(result["ymm_regs"]) if v))
+    if any((v >> 256) for v in (result.get("zmm_regs") or [])):
+        lines.append("zmm: " + " ".join(
+            f"zmm{k}=0x{v:0128x}"
+            for k, v in enumerate(result["zmm_regs"]) if v))
+    if any(result.get("k_regs") or []):
+        lines.append("k: " + " ".join(
+            f"k{k}=0x{v:x}"
+            for k, v in enumerate(result["k_regs"]) if v))
+    if result.get("seh_chain"):
+        lines.append("SEH chain（fs:[0] 合成 TEB）: " + " → ".join(
+            f"frame 0x{f['frame']:08x} handler "
+            f"0x{f['handler']:08x}"
+            for f in result["seh_chain"]))
+    if result.get("seh_events"):
+        lines.append(f"SEH 事件 {len(result['seh_events'])} 筆"
+                     "（install/remove）")
     if any(result.get("mm_regs") or []):
         lines.append("mm: " + " ".join(
             f"mm{k}=0x{v:016x}"
@@ -71591,7 +81959,8 @@ def resolve_native_trace_target(analysis, target: str):
 
 def trace_native_for_pe(pe, entry_va: int, max_steps: int = 10000,
                         stub_spec=None, breakpoints=None,
-                        stack_args=None, init_regs=None
+                        stack_args=None, init_regs=None,
+                        seh_dispatch: bool = False
                         ) -> Dict[str, Any]:
     """以 PEInfo 區段為記憶體底圖模擬 Native 程序。
 
@@ -71622,7 +81991,8 @@ def trace_native_for_pe(pe, entry_va: int, max_steps: int = 10000,
         regions, entry_va, max_steps=max_steps,
         stub_spec=stub_spec, breakpoints=breakpoints,
         stack_args=stack_args, init_regs=init_regs,
-        iat_map=getattr(pe, "iat_map", {}) or {})
+        iat_map=getattr(pe, "iat_map", {}) or {},
+        seh_dispatch=seh_dispatch)
 
 
 # ── x64：PE32+ 解析延伸 + x86-64 反組譯基礎 ────────────────────
@@ -71777,6 +82147,130 @@ def parse_pe64(data: bytes) -> Dict[str, Any]:
             imports.append({"dll": dll_name.upper(), "funcs": funcs,
                             "ilt_rva": ilt, "iat_rva": iat})
             off += 20
+    exports = []
+    export_map: Dict[int, str] = {}
+    export_forwarder_map: Dict[int, str] = {}
+    export_rva = directories[0]["rva"] if directories else 0
+    export_size = directories[0]["size"] if directories else 0
+    if export_rva:
+        eoff = rva_to_offset(export_rva)
+        if eoff is not None and eoff + 40 <= len(data):
+            (_echars, _etime, _emaj, _emin, _ename_rva,
+             _ebase, _enfunc, _enname, _efuncs_rva,
+             _enames_rva, _eords_rva) = struct.unpack_from(
+                 "<IIHHIIIII II".replace(" ", ""), data, eoff)
+            if _enfunc <= 100000 and _enname <= 100000:
+                foff = rva_to_offset(_efuncs_rva)
+                func_rvas = []
+                if foff is not None:
+                    for k in range(_enfunc):
+                        if foff + 4 * k + 4 > len(data):
+                            break
+                        func_rvas.append(
+                            u32(data, foff + 4 * k))
+                name_by_index = {}
+                noff = rva_to_offset(_enames_rva)
+                ooff = rva_to_offset(_eords_rva)
+                if noff is not None and ooff is not None:
+                    for k in range(_enname):
+                        if noff + 4 * k + 4 > len(data) \
+                                or ooff + 2 * k + 2 > len(data):
+                            break
+                        nrva = u32(data, noff + 4 * k)
+                        idx = u16(data, ooff + 2 * k)
+                        no = rva_to_offset(nrva)
+                        nm = read_c_string(data, no) \
+                            if no is not None else ""
+                        if nm:
+                            name_by_index[idx] = nm
+                for idx, frva in enumerate(func_rvas):
+                    if not frva:
+                        continue
+                    nm = name_by_index.get(idx)
+                    forwarder = None
+                    if export_rva <= frva \
+                            < export_rva + export_size:
+                        fo = rva_to_offset(frva)
+                        forwarder = read_c_string(data, fo) \
+                            if fo is not None else None
+                    exports.append({
+                        "name": nm, "ordinal": _ebase + idx,
+                        "rva": frva, "va": image_base + frva,
+                        "forwarder": forwarder,
+                    })
+                    if nm and not forwarder:
+                        export_map[frva] = nm
+                    if nm and forwarder:
+                        # handler 可能指向 forwarder 字串 RVA
+                        # （第二十九輪 B）：保留轉送目標身分
+                        export_forwarder_map[frva] = forwarder
+    # Delay-load import（目錄 13，第二十九輪 B）：handler
+    # thunk 若經 delay IAT 跳轉，舊版 iat_map 查不到而誤判
+    # unknown。描述子 32B：attrs/name/moduleH/delayIAT/
+    # delayINT/boundIAT/unloadIAT/timestamp；INT 格式同
+    # 一般 import thunk。只靜態解析，不載入 DLL。
+    delay_imports = []
+    delay_rva = directories[13]["rva"] \
+        if len(directories) > 13 else 0
+    if delay_rva:
+        doff = rva_to_offset(delay_rva)
+        thunk_size = 8 if is64 else 4
+        ordinal_flag = (1 << 63) if is64 else (1 << 31)
+        desc_n = 0
+        while doff is not None and doff + 32 <= len(data) \
+                and desc_n < 512:
+            desc_n += 1
+            (_attrs, dname_rva, _modh, diat_rva, dint_rva,
+             _bound, _unload, _ts) = struct.unpack_from(
+                 "<IIIIIIII", data, doff)
+            if not any((_attrs, dname_rva, diat_rva,
+                        dint_rva)):
+                break
+            dll_off = rva_to_offset(dname_rva) \
+                if dname_rva else None
+            dll_name = read_c_string(data, dll_off) \
+                if dll_off is not None else "?"
+            funcs = []
+            name_thunk_rva = dint_rva or diat_rva
+            if name_thunk_rva and diat_rva:
+                to = rva_to_offset(name_thunk_rva)
+                idx = 0
+                while to is not None \
+                        and to + thunk_size <= len(data) \
+                        and idx < 8192:
+                    if is64:
+                        entry = struct.unpack_from(
+                            "<Q", data, to)[0]
+                    else:
+                        entry = u32(data, to)
+                    if entry == 0:
+                        break
+                    ordinal = None
+                    if entry & ordinal_flag:
+                        ordinal = entry & 0xFFFF
+                        fname = f"#{ordinal}"
+                    else:
+                        fo = rva_to_offset(
+                            entry & 0x7FFFFFFF)
+                        fname = read_c_string(data, fo + 2) \
+                            if fo is not None \
+                            and fo + 2 < len(data) else ""
+                    slot_va = image_base + diat_rva \
+                        + idx * thunk_size
+                    funcs.append({"name": fname,
+                                  "ordinal": ordinal,
+                                  "iat_va": slot_va,
+                                  "delay": True})
+                    if fname:
+                        iat_map.setdefault(
+                            slot_va,
+                            (dll_name.upper(), fname))
+                    idx += 1
+                    to += thunk_size
+            delay_imports.append({
+                "dll": dll_name.upper(), "funcs": funcs,
+                "iat_rva": diat_rva, "int_rva": dint_rva})
+            doff += 32
     return {
         "is64": is64, "machine": machine,
         "machine_name": {0x8664: "x86-64 (AMD64)",
@@ -71793,7 +82287,11 @@ def parse_pe64(data: bytes) -> Dict[str, Any]:
         "subsystem": subsystem,
         "dll_characteristics": dll_characteristics,
         "sections": sections, "imports": imports,
-        "iat_map": iat_map, "directories": directories,
+        "delay_imports": delay_imports,
+        "iat_map": iat_map, "exports": exports,
+        "export_map": export_map,
+        "export_forwarder_map": export_forwarder_map,
+        "directories": directories,
         "num_directories": num_dd,
     }
 
@@ -71888,8 +82386,8 @@ def disassemble_x64(data: bytes, va: Optional[int] = None,
         "stats": {"insns": len(insns), "unknown": unknown_n,
                   "unknown_ratio": (unknown_n / len(insns)
                                     if insns else 0.0)},
-        "note": "x64 反組譯（子集，含 MMX/SSE 解碼、"
-                "VEX/EVEX 僅解長度），未知 opcode 明標；"
+        "note": "x64 反組譯（子集，含 MMX/SSE/AVX-VEX 解碼、"
+                "EVEX 子集解碼），未知 opcode 明標；"
                 "只靜態分析，不執行樣本",
     }
 
@@ -72063,6 +82561,16 @@ def _r25c_read(sim, operand) -> int:
         return sim.mm[operand[1] & 7]
     if tag == "xmm":
         return sim.xmm[operand[1] & 15]
+    if tag == "ymm":
+        return _r26c_read_vec(sim, operand)
+    if tag == "zmm":
+        zmm = _r27b_ensure_zmm(sim)
+        bits = operand[2] if len(operand) > 2 else 512
+        val = zmm[operand[1] & 31]
+        return val & ((1 << bits) - 1) if bits < 512 else val
+    if tag == "kreg":
+        _r27b_ensure_zmm(sim)
+        return sim.kregs[operand[1] & 7]
     if tag == "rel":
         return operand[1]
     raise ValueError(f"未知 operand {operand}")
@@ -72077,8 +82585,16 @@ def _r25c_write(sim, operand, val: int) -> None:
     elif tag == "mm":
         sim.mm[operand[1] & 7] = val & 0xFFFFFFFFFFFFFFFF
     elif tag == "xmm":
-        sim.xmm[operand[1] & 15] = \
-            val & ((1 << 128) - 1)
+        _r26c_write_xmm(sim, operand[1], val)
+    elif tag == "ymm":
+        _r26c_write_vec(sim, operand, val)
+    elif tag == "zmm":
+        _r27b_write_zmm(sim, operand[1],
+                        operand[2] if len(operand) > 2 else 512,
+                        val)
+    elif tag == "kreg":
+        _r27b_ensure_zmm(sim)
+        sim.kregs[operand[1] & 7] = val & ((1 << 64) - 1)
     elif tag == "imm":
         pass  # seg 佔位等，忽略
     else:
@@ -72161,6 +82677,12 @@ def _r25c_exec_vector(sim, insn) -> Optional[str]:
         return f"{mn} 僅解碼未模擬（子集外，明標）"
     if mn in ("emms", "femms"):
         return None  # mm/x87 分離保存近似，明標於文件
+    if mn in ("aesenc", "aesenclast", "aesdec", "aesdeclast",
+              "aesimc", "aeskeygenassist", "pclmulqdq"):
+        return _r26c_exec_aes(
+            sim, insn,
+            lambda op: _r25c_read(sim, op),
+            lambda op, v: _r25c_write(sim, op, v))
 
     def rd(op):
         return _r25c_read(sim, op)
@@ -72920,6 +83442,27 @@ def _r25c_exec_common(sim, insn):
     ops = insn["operands"]
     sim._next_va = insn["addr"] + insn["size"]
     if insn.get("vector"):
+        if insn.get("evex"):
+            err = _r27b_exec_evex(sim, insn)
+            if err:
+                return "", ("unsupported",
+                            f"{err}（明標，停止）")
+            return "EVEX/AVX-512 子集模擬", None
+        if insn.get("k_bits") or mn.startswith(
+                ("kmov", "kand", "kor", "kxor", "kxnor",
+                 "knot", "kortest", "ktest", "kadd",
+                 "kunpck", "kshift")):
+            err = _r27b_exec_k(sim, insn)
+            if err:
+                return "", ("unsupported",
+                            f"{err}（明標，停止）")
+            return "k mask 暫存器子集模擬", None
+        if insn.get("vex"):
+            err = _r26c_exec_vex(sim, insn)
+            if err:
+                return "", ("unsupported",
+                            f"{err}（明標，停止）")
+            return "AVX/VEX 子集模擬", None
         err = _r25c_exec_vector(sim, insn)
         if err:
             return "", ("unsupported", f"{err}（明標，停止）")
@@ -73469,6 +84012,21 @@ def _r25c_exec_common(sim, insn):
             "big")
         wr(ops[0], swapped)
         return "", None
+    if mn == "cmpxchg16b":
+        addr = sim.ea(ops[0])
+        cur = sim.read_mem(addr, 64) \
+            | (sim.read_mem(addr + 8, 64) << 64)
+        expected = (sim.regs[2] << 64) | sim.regs[0]
+        if cur == expected:
+            sim.flags["ZF"] = 1
+            new = (sim.regs[1] << 64) | sim.regs[3]
+            sim.write_mem(addr, 64, new & 0xFFFFFFFFFFFFFFFF)
+            sim.write_mem(addr + 8, 64, new >> 64)
+        else:
+            sim.flags["ZF"] = 0
+            sim.regs[0] = cur & 0xFFFFFFFFFFFFFFFF
+            sim.regs[2] = cur >> 64
+        return "", None
     if mn == "cmpxchg8b":
         addr = sim.ea(ops[0])
         cur = sim.read_mem(addr, 32) \
@@ -73507,16 +84065,46 @@ def _r25c_exec_common(sim, insn):
         sim.write_mem(addr, 16, getattr(sim, "fpu_cw", 0x027F))
         sim.write_mem(addr + 2, 16, sim.fpu_sw)
         sim.write_mem(addr + 24, 32, sim.mxcsr)
-        return f"{mn} 近似：僅寫入 CW/SW/MXCSR（明標）", None
+        # FXSAVE xmm 區 +160..；XSAVE AVX 高半 +576、header +512
+        _r26c_ensure_ymm(sim)
+        for _k in range(16):
+            sim.write_mem(addr + 160 + 16 * _k, 64,
+                          sim.xmm[_k] & 0xFFFFFFFFFFFFFFFF)
+            sim.write_mem(addr + 168 + 16 * _k, 64,
+                          sim.xmm[_k] >> 64)
+        if mn in ("xsave", "xsaveopt"):
+            sim.write_mem(addr + 512, 32, 0b111)  # xstate_bv
+            for _k in range(16):
+                sim.write_mem(addr + 576 + 16 * _k, 64,
+                              (sim.ymm[_k] >> 128)
+                              & 0xFFFFFFFFFFFFFFFF)
+                sim.write_mem(addr + 584 + 16 * _k, 64,
+                              sim.ymm[_k] >> 192)
+        return f"{mn} 近似：CW/SW/MXCSR/xmm" \
+            + ("/ymm 高半" if mn != "fxsave" else "") \
+            + "（x87 堆疊未存，明標）", None
     if mn in ("fxrstor", "xrstor"):
         addr = sim.ea(ops[0])
         sim.fpu_cw = sim.read_mem(addr, 16)
         sim.mxcsr = sim.read_mem(addr + 24, 32)
-        return f"{mn} 近似：僅還原 CW/MXCSR，堆疊未還原（明標）", None
+        _r26c_ensure_ymm(sim)
+        for _k in range(16):
+            _lo = sim.read_mem(addr + 160 + 16 * _k, 64) \
+                | (sim.read_mem(addr + 168 + 16 * _k, 64) << 64)
+            _r26c_write_xmm(sim, _k, _lo)
+        if mn == "xrstor" and sim.read_mem(addr + 512, 32) & 0b100:
+            for _k in range(16):
+                _hi = sim.read_mem(addr + 576 + 16 * _k, 64) \
+                    | (sim.read_mem(addr + 584 + 16 * _k, 64) << 64)
+                sim.ymm[_k] = (sim.ymm[_k] & ((1 << 128) - 1)) \
+                    | (_hi << 128)
+        return f"{mn} 近似：還原 CW/MXCSR/xmm" \
+            + ("/ymm 高半" if mn == "xrstor" else "") \
+            + "，x87 堆疊未還原（明標）", None
     if mn == "cpuid":
         leaf = sim.regs[0] & 0xFFFFFFFF
-        # 模擬 CPU：宣稱 SSE2/SSE3/SSSE3/SSE4.1/SSE4.2/POPCNT，
-        # 不宣稱 AVX（VEX 未模擬，避免誤導路徑，明標）
+        # 模擬 CPU：宣稱 SSE4.2/POPCNT/AVX/FMA（VEX 子集已
+        # 模擬，第二十六輪 C）；leaf7 宣稱 BMI1/AVX2/BMI2
         if leaf == 0:
             sim.set_reg(0, 32, 0x16)
             sim.set_reg(3, 32, 0x756E6547)  # "Genu"
@@ -73525,9 +84113,10 @@ def _r25c_exec_common(sim, insn):
         elif leaf == 1:
             sim.set_reg(0, 32, 0x000906EA)
             sim.set_reg(3, 32, 0x00000000)
-            # ecx: SSE3/SSSE3/FMA?否/SSE4.1/SSE4.2/POPCNT/OSXSAVE
-            ecx = (1 << 0) | (1 << 9) | (1 << 19) | (1 << 20) \
-                | (1 << 23) | (1 << 27)
+            # ecx: SSE3/SSSE3/FMA/SSE4.1/SSE4.2/POPCNT/
+            # OSXSAVE/AVX
+            ecx = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 19) \
+                | (1 << 20) | (1 << 23) | (1 << 27) | (1 << 28)
             sim.set_reg(1, 32, ecx)
             # edx: FPU/MMX/SSE/SSE2 等基本位
             edx = (1 << 0) | (1 << 4) | (1 << 15) | (1 << 23) \
@@ -73535,7 +84124,11 @@ def _r25c_exec_common(sim, insn):
             sim.set_reg(2, 32, edx)
         elif leaf == 7:
             sim.set_reg(0, 32, 0)
-            sim.set_reg(3, 32, 0)
+            # ebx: BMI1(3)/AVX2(5)/BMI2(8)/AVX512F(16)
+            # （EVEX 子集已模擬，第二十七輪 B；BW/DQ/VL
+            # 未宣稱，明標）
+            sim.set_reg(3, 32, (1 << 3) | (1 << 5) | (1 << 8)
+                        | (1 << 16))
             sim.set_reg(1, 32, 0)
             sim.set_reg(2, 32, 0)
         else:
@@ -73543,7 +84136,8 @@ def _r25c_exec_common(sim, insn):
             sim.set_reg(3, 32, 0)
             sim.set_reg(1, 32, 0)
             sim.set_reg(2, 32, 0)
-        return "CPUID 模擬值（SSE4.2/POPCNT，不宣稱 AVX，明標）", None
+        return "CPUID 模擬值（SSE4.2/AVX/AVX2/FMA/BMI/" \
+            "AVX512F 子集，明標）", None
     if mn in ("rdtsc", "rdtscp"):
         sim._tsc = getattr(sim, "_tsc", 0x100000000) + 1000
         sim.set_reg(0, 32, sim._tsc & 0xFFFFFFFF)
@@ -73552,7 +84146,8 @@ def _r25c_exec_common(sim, insn):
             sim.set_reg(1, 32, 0)
         return f"{mn} 模擬計數值（明標）", None
     if mn == "xgetbv":
-        sim.set_reg(0, 32, 0b011)  # x87+SSE，不宣稱 AVX
+        # x87+SSE+AVX+opmask/ZMM_Hi256/Hi16_ZMM（子集明標）
+        sim.set_reg(0, 32, 0b11100111)
         sim.set_reg(2, 32, 0)
         return "XGETBV 模擬值（明標）", None
     return "", ("unsupported", f"{mn} 未模擬（明標，停止）")
@@ -73594,11 +84189,15 @@ class _R25CX64Sim:
         self.fpu_cw = 0x027F
         self.mm = [0] * 8
         self.xmm = [0] * 16
+        self.ymm = [0] * 16  # AVX 256-bit（xmm 為低半別名）
+        self.zmm = [0] * 32  # AVX-512 512-bit（第二十七輪 B）
+        self.kregs = [0] * 8  # AVX-512 mask 暫存器
         self.mxcsr = 0x1F80
         self.call_depth = 0
         self._next_va = 0
         self._tsc = 0x100000000
         self._rand_state = 0x2545F491
+        _r26c_init_teb(self, True, stack_top)
         # Win64 參數：前 4 個 rcx/rdx/r8/r9，其餘堆疊
         # [rsp+0x28..]（shadow space 0x20 + 回傳位址）
         args = list(stack_args or [])
@@ -73714,7 +84313,8 @@ class _R25CX64Sim:
             addr += self.regs[base_i & 15]
         if index_i is not None:
             addr += self.regs[index_i & 15] * scale
-        # fs:/gs: 基底（Win64 gs=TEB）未知，以 0 計（明標）
+        # gs: 合成 TEB 基底（第二十六輪 C）；fs: 基底 0
+        addr += getattr(self, "seg_base", {}).get(_seg, 0)
         return addr & 0xFFFFFFFFFFFFFFFF
 
     def read_op(self, operand) -> int:
@@ -74024,6 +84624,10 @@ def _r25c_trace_x64(regions, entry_va: int,
         "regs": sim.regs_dict(), "flags": dict(sim.flags),
         "fpu_stack": list(sim.fpu), "fpu_sw": sim.fpu_sw,
         "mm_regs": list(sim.mm), "xmm_regs": list(sim.xmm),
+        "ymm_regs": list(sim.ymm),
+        "zmm_regs": list(_r27b_ensure_zmm(sim)),
+        "k_regs": list(sim.kregs),
+        "teb_va": sim.teb_va, "peb_va": sim.peb_va,
         "mxcsr": sim.mxcsr, "mode64": True,
         "breakpoint_hits": bp_hits,
         "unsupported": unsupported,
@@ -74083,6 +84687,17 @@ def trace_x64_for_pe_data(data: bytes,
         stack_args=stack_args, init_regs=init_regs,
         iat_map=pe64["iat_map"])
     result["pe"] = pe64
+    # .pdata 附掛：入口所屬 RUNTIME_FUNCTION（靜態解析明標）
+    try:
+        _pd = parse_pdata(data)
+        result["pdata_count"] = _pd["count"]
+        result["pdata_with_handler"] = _pd["with_handler"]
+        result["entry_runtime_function"] = \
+            find_runtime_function(_pd, entry_va)
+    except Exception as _e:
+        result["pdata_count"] = None
+        result["entry_runtime_function"] = None
+        result["pdata_note"] = f".pdata 解析失敗: {_e}（明標）"
     return result
 
 
@@ -74143,10 +84758,6809 @@ def format_x64_trace(result: Dict[str, Any],
         lines.append("xmm: " + " ".join(
             f"xmm{k}=0x{v:032x}"
             for k, v in enumerate(result["xmm_regs"]) if v))
+    if any((v >> 128) for v in (result.get("ymm_regs") or [])):
+        lines.append("ymm: " + " ".join(
+            f"ymm{k}=0x{v:064x}"
+            for k, v in enumerate(result["ymm_regs"]) if v))
+    if any((v >> 256) for v in (result.get("zmm_regs") or [])):
+        lines.append("zmm: " + " ".join(
+            f"zmm{k}=0x{v:0128x}"
+            for k, v in enumerate(result["zmm_regs"]) if v))
+    if any(result.get("k_regs") or []):
+        lines.append("k: " + " ".join(
+            f"k{k}=0x{v:x}"
+            for k, v in enumerate(result["k_regs"]) if v))
+    if result.get("pdata_count") is not None:
+        _rf = result.get("entry_runtime_function")
+        lines.append(
+            f".pdata: {result['pdata_count']} 筆 "
+            f"RUNTIME_FUNCTION、含 handler "
+            f"{result.get('pdata_with_handler')}"
+            + (f"；入口屬 0x{_rf['begin_va']:x}-"
+               f"0x{_rf['end_va']:x}" if _rf else "；入口無對應筆"))
     if any(result.get("mm_regs") or []):
         lines.append("mm: " + " ".join(
             f"mm{k}=0x{v:016x}"
             for k, v in enumerate(result["mm_regs"]) if v))
+    return "\n".join(lines)
+
+
+
+# ════════════════════════════════════════════════════════════════════
+# 第二十六輪 C：AVX/VEX 模擬子集 + SEH（x86 fs:[0] chain 辨識 /
+# x64 .pdata RUNTIME_FUNCTION 解析）+ Native/x64 補深
+# 純自有模擬器解讀位元組，絕不執行樣本真碼；外部呼叫全 stub。
+# 子集範圍明標：
+#  - AVX/VEX：256-bit ymm 暫存器（xmm 為低 128 位元別名；
+#    VEX.128 寫入清高半、legacy SSE 寫入保留高半）、常用
+#    vmov/vadd/vxor/vpadd 等浮點與整數向量、AVX2 broadcast/
+#    permute/insert/extract/blend、FMA（double 近似）、BMI1/2
+#    VEX GPR 子集。AES/PCLMUL/PCMPISTR/gather/EVEX 僅解碼
+#    （長度正確）不模擬，sim_supported=False 明標。
+#  - SEH x86：合成 TEB（fs 基底、fs:[0] chain head 初值
+#    0xFFFFFFFF）、chain 安裝/移除事件追蹤與走訪、靜態掃描
+#    fs:[0] 樣式、SafeSEH 表（load config）、opt-in 例外
+#    dispatch 模擬（合成 EXCEPTION_RECORD/CONTEXT，handler
+#    回傳 -1 續跑 / 0 往下一個 handler；推定明標）。
+#  - SEH x64：.pdata（exception directory）RUNTIME_FUNCTION +
+#    UNWIND_INFO/UNWIND_CODE 解析、chained info、handler RVA、
+#    prolog 堆疊配置推算；合成 gs TEB（gs:[0x30]=TEB 自身、
+#    gs:[0x60]=PEB）。不做真 unwind 執行（明標）。
+#  - CPUID 改宣稱 AVX/AVX2/FMA/BMI（模擬子集已支援，明標）、
+#    XGETBV XCR0=0b111、XSAVE/FXSAVE 寫入 xmm/ymm 狀態子集、
+#    cmpxchg16b 模擬。
+# ════════════════════════════════════════════════════════════════════
+
+_R26C_SEH_RESUME_VA = 0xFFFFFFE0  # SEH handler 回傳合成哨兵
+
+
+def _r26c_ensure_ymm(sim):
+    ymm = getattr(sim, "ymm", None)
+    if ymm is None:
+        ymm = [0] * 16
+        sim.ymm = ymm
+        for k, v in enumerate(getattr(sim, "xmm", [])[:16]):
+            ymm[k] = v & ((1 << 128) - 1)
+    return ymm
+
+
+def _r26c_read_vec(sim, operand) -> int:
+    """讀 ymm operand（bits=128 回低半，256 回全寬）。"""
+    ymm = _r26c_ensure_ymm(sim)
+    val = ymm[operand[1] & 15]
+    bits = operand[2] if len(operand) > 2 else 256
+    return val & ((1 << bits) - 1) if bits < 256 else val
+
+
+def _r26c_write_vec(sim, operand, val: int) -> None:
+    """寫 ymm operand：128 位元寫入清高半（VEX.128 語意）。"""
+    ymm = _r26c_ensure_ymm(sim)
+    idx = operand[1] & 15
+    bits = operand[2] if len(operand) > 2 else 256
+    if bits >= 256:
+        ymm[idx] = val & ((1 << 256) - 1)
+    else:
+        ymm[idx] = val & ((1 << bits) - 1)
+    if getattr(sim, "xmm", None) is not None:
+        sim.xmm[idx] = ymm[idx] & ((1 << 128) - 1)
+    if getattr(sim, "zmm", None) is not None:
+        # VEX 窄寫入清 zmm 高半（真機語意）
+        sim.zmm[idx] = ymm[idx]
+
+
+def _r26c_write_xmm(sim, idx: int, val: int) -> None:
+    """legacy SSE xmm 寫入：更新低半、保留 ymm 高半。"""
+    idx &= 15
+    sim.xmm[idx] = val & ((1 << 128) - 1)
+    ymm = _r26c_ensure_ymm(sim)
+    ymm[idx] = (ymm[idx] & (((1 << 128) - 1) << 128)) \
+        | sim.xmm[idx]
+    if getattr(sim, "zmm", None) is not None:
+        # legacy SSE 寫入保留 zmm 高半
+        sim.zmm[idx] = (sim.zmm[idx]
+                        & ~((1 << 128) - 1)) | sim.xmm[idx]
+
+
+def _r26c_init_teb(sim, mode64: bool, stack_top: int) -> None:
+    """合成 TEB/PEB 寫入 overlay（不計 unmapped 統計）。
+
+    位址為合成值（推定明標）：x86 fs=0x7FFDF000、PEB=0x7FFDE000；
+    x64 gs=0x7FFFFFDE0000、PEB 在其下 0x1000。欄位只填常用
+    子集（chain head/stack base/limit/self/PEB/client id）。
+    """
+    def put(addr, size_bits, val):
+        for k in range(size_bits // 8):
+            sim.overlay[addr + k] = (val >> (8 * k)) & 0xFF
+    if mode64:
+        gs = 0x7FFFFFDE0000
+        peb = gs - 0x1000
+        sim.seg_base = {"fs": 0, "gs": gs}
+        sim.teb_va = gs
+        sim.peb_va = peb
+        put(gs + 0x00, 64, 0xFFFFFFFFFFFFFFFF)  # ExceptionList（x64 未用）
+        put(gs + 0x08, 64, stack_top)           # StackBase
+        put(gs + 0x10, 64, stack_top - 0x100000)  # StackLimit
+        put(gs + 0x30, 64, gs)                  # Self
+        put(gs + 0x40, 64, 1)                   # ClientId.UniqueProcess
+        put(gs + 0x48, 64, 2)                   # ClientId.UniqueThread
+        put(gs + 0x60, 64, peb)                 # ProcessEnvironmentBlock
+        put(peb + 0x10, 64, 0)                  # ImageBaseAddress（未知）
+    else:
+        fs = 0x7FFDF000
+        peb = 0x7FFDE000
+        sim.seg_base = {"fs": fs, "gs": 0}
+        sim.teb_va = fs
+        sim.peb_va = peb
+        put(fs + 0x00, 32, 0xFFFFFFFF)          # ExceptionList head
+        put(fs + 0x04, 32, stack_top)           # StackBase
+        put(fs + 0x08, 32, stack_top - 0x100000)  # StackLimit
+        put(fs + 0x18, 32, fs)                  # Self
+        put(fs + 0x20, 32, 1)                   # ClientId.UniqueProcess
+        put(fs + 0x24, 32, 2)                   # ClientId.UniqueThread
+        put(fs + 0x30, 32, peb)                 # ProcessEnvironmentBlock
+        put(peb + 0x08, 32, 0)                  # ImageBaseAddress（未知）
+    sim.seh_events = []
+    sim.seh_dispatches = []
+
+
+def _r26c_seh_chain(sim, max_frames: int = 64):
+    """走訪 fs:[0] chain（合成 TEB overlay）；回傳 frame 清單。
+
+    每筆 {frame, next, handler}；head=0xFFFFFFFF 為空 chain。
+    迴圈/異常位址以 max_frames 與已訪集合保護，明標截斷。
+    """
+    if getattr(sim, "mode64", False):
+        return []
+    head = sim.read_mem(sim.teb_va, 32)
+    out = []
+    seen = set()
+    cur = head
+    while cur not in (0, 0xFFFFFFFF) and cur not in seen \
+            and len(out) < max_frames:
+        seen.add(cur)
+        nxt = sim.read_mem(cur, 32)
+        handler = sim.read_mem(cur + 4, 32)
+        out.append({"frame": cur, "next": nxt, "handler": handler})
+        cur = nxt
+    return out
+
+
+# ── VEX 解碼 plan 表 ─────────────────────────────────────────────
+# plan dict：name/form/supported/imm8/mem_bits/src2_bits/dst_bits/
+# rm_reg_only。form 見解碼器組裝處。pp: 0=無 1=66 2=F3 3=F2。
+
+def _r26c_plan(name, form="3op", supported=True, imm8=False,
+               mem_bits=None, src2_bits=None, dst_bits=None,
+               rm_reg_only=False):
+    return {"name": name, "form": form, "supported": supported,
+            "imm8": imm8, "mem_bits": mem_bits,
+            "src2_bits": src2_bits, "dst_bits": dst_bits,
+            "rm_reg_only": rm_reg_only}
+
+
+def _r26c_vex_plan(vmap, op, pp, w, l, reg_ext):
+    """VEX (map,opcode,pp,W,L,modrm.reg) -> plan 或 None（未知）。
+
+    None 時解碼器以通用 vex 名稱 + 長度解碼（imm8 依 map 推定），
+    sim_supported=False，不猜語意。
+    """
+    vec = 256 if l else 128
+    fp_suf = {0: "ps", 1: "pd", 2: "ss", 3: "sd"}[pp]
+    if vmap == 1 and op in (0x41, 0x42, 0x44, 0x45, 0x46,
+                            0x47, 0x4A, 0x4B, 0x90, 0x91,
+                            0x92, 0x93, 0x98, 0x99):
+        # k 暫存器指令（AVX-512BW/DQ，VEX 編碼；第二十七輪 B）
+        # 寬度：W0 pp1=b(8)/pp0=w(16)；W1 pp1=d(32)/pp0=q(64)
+        _kbits = {(0, 1): 8, (0, 0): 16,
+                  (1, 1): 32, (1, 0): 64}.get((w, pp))
+        if _kbits is None:
+            return None
+        _ksuf = {8: "b", 16: "w", 32: "d", 64: "q"}[_kbits]
+        _kname = {0x41: "kand", 0x42: "kandn", 0x44: "knot",
+                  0x45: "kor", 0x46: "kxnor", 0x47: "kxor",
+                  0x4A: "kadd", 0x4B: "kunpck",
+                  0x90: "kmov", 0x91: "kmov", 0x92: "kmov",
+                  0x93: "kmov", 0x98: "kortest",
+                  0x99: "ktest"}[op] + _ksuf
+        if op == 0x4B:
+            _kname = "kunpckbw" if _kbits == 16 else _kname
+        _kform = {0x41: "k3", 0x42: "k3", 0x45: "k3",
+                  0x46: "k3", 0x47: "k3", 0x4A: "k3",
+                  0x4B: "k3", 0x44: "k2", 0x98: "k2",
+                  0x99: "k2", 0x90: "kmov_load",
+                  0x91: "kmov_store", 0x92: "kmov_from_gpr",
+                  0x93: "kmov_to_gpr"}[op]
+        _kp = _r26c_plan(_kname, form=_kform,
+                         mem_bits=_kbits)
+        _kp["k_bits"] = _kbits
+        return _kp
+    if vmap == 3 and op in (0x30, 0x32) and pp in (0, 1):
+        _kbits = {(0, 1): 8, (0, 0): 16,
+                  (1, 1): 32, (1, 0): 64}.get((w, pp))
+        if _kbits is None:
+            return None
+        _ksuf = {8: "b", 16: "w", 32: "d", 64: "q"}[_kbits]
+        _kp = _r26c_plan(
+            ("kshiftr" if op == 0x30 else "kshiftl") + _ksuf,
+            form="k_imm", imm8=True, mem_bits=_kbits)
+        _kp["k_bits"] = _kbits
+        return _kp
+    if vmap == 1:
+        if op == 0x77 and pp == 0:
+            return _r26c_plan("vzeroall" if l else "vzeroupper",
+                              form="none")
+        if op in (0x10, 0x11, 0x28, 0x29):
+            if op in (0x28, 0x29):
+                if pp not in (0, 1):
+                    return None
+                name = "vmovap" + ("d" if pp == 1 else "s")
+                return _r26c_plan(name, form="2op" if op == 0x28
+                                  else "store")
+            name = "v" + {"ps": "movups", "pd": "movupd",
+                          "ss": "movss", "sd": "movsd"}[fp_suf]
+            if fp_suf in ("ps", "pd"):
+                return _r26c_plan(name, form="2op" if op == 0x10
+                                  else "store")
+            bits = 32 if fp_suf == "ss" else 64
+            if op == 0x10:  # vmovss xmm,xmm,xmm/mem32（合併）
+                return _r26c_plan(name, form="3op", mem_bits=bits,
+                                  dst_bits=128)
+            return _r26c_plan(name, form="store", mem_bits=bits,
+                              dst_bits=128)
+        if op in (0x12, 0x16):
+            if pp == 2 and op == 0x12:
+                return _r26c_plan("vmovsldup", form="2op")
+            if pp == 3 and op == 0x12:
+                return _r26c_plan("vmovddup", form="2op",
+                                  mem_bits=64 if not l else 256)
+            if pp == 2 and op == 0x16:
+                return _r26c_plan("vmovshdup", form="2op")
+            if pp in (0, 1):
+                name = ("vmovl" if op == 0x12 else "vmovh") \
+                    + ("pd" if pp == 1 else "ps")
+                return _r26c_plan(name, form="3op", mem_bits=64,
+                                  dst_bits=128)
+            return None
+        if op in (0x13, 0x17):
+            if pp not in (0, 1):
+                return None
+            name = ("vmovl" if op == 0x13 else "vmovh") \
+                + ("pd" if pp == 1 else "ps")
+            return _r26c_plan(name, form="store", mem_bits=64,
+                              dst_bits=128)
+        if op in (0x14, 0x15):
+            if pp not in (0, 1):
+                return None
+            return _r26c_plan(("vunpckl" if op == 0x14
+                               else "vunpckh")
+                              + ("pd" if pp == 1 else "ps"))
+        if op == 0x2A:
+            if pp == 2:
+                return _r26c_plan("vcvtsi2ss", form="3op_gpr",
+                                  dst_bits=128)
+            if pp == 3:
+                return _r26c_plan("vcvtsi2sd", form="3op_gpr",
+                                  dst_bits=128)
+            return None
+        if op in (0x2C, 0x2D):
+            if pp in (2, 3):
+                suf = "ss" if pp == 2 else "sd"
+                return _r26c_plan(
+                    "v" + ("cvtt" if op == 0x2C else "cvt")
+                    + suf + "2si", form="gpr_dst",
+                    mem_bits=32 if pp == 2 else 64, src2_bits=128)
+            return None
+        if op in (0x2E, 0x2F):
+            if pp not in (0, 1):
+                return None
+            return _r26c_plan(("vucomi" if op == 0x2E else "vcomi")
+                              + ("sd" if pp == 1 else "ss"),
+                              form="2op", dst_bits=128,
+                              mem_bits=64 if pp == 1 else 32,
+                              src2_bits=128)
+        if op == 0x2B and pp in (0, 1):
+            return _r26c_plan("vmovntpd" if pp == 1 else "vmovntps",
+                              form="store")
+        if op == 0x50 and pp in (0, 1):
+            return _r26c_plan("vmovmskpd" if pp == 1 else "vmovmskps",
+                              form="gpr_dst", rm_reg_only=True)
+        if op == 0x51:
+            if fp_suf in ("ps", "pd"):
+                return _r26c_plan("vsqrt" + fp_suf, form="2op")
+            return _r26c_plan("vsqrt" + fp_suf, form="3op",
+                              mem_bits=32 if fp_suf == "ss" else 64,
+                              dst_bits=128)
+        if op in (0x52, 0x53):
+            if pp == 1:
+                return None
+            base = "vrsqrt" if op == 0x52 else "vrcp"
+            if pp == 0:
+                return _r26c_plan(base + "ps", form="2op")
+            if pp == 2:
+                return _r26c_plan(base + "ss", form="3op",
+                                  mem_bits=32, dst_bits=128)
+            return None
+        _fp_bin = {0x58: "vadd", 0x59: "vmul", 0x5C: "vsub",
+                   0x5D: "vmin", 0x5E: "vdiv", 0x5F: "vmax"}
+        if op in _fp_bin:
+            if fp_suf in ("ss", "sd"):
+                return _r26c_plan(_fp_bin[op] + fp_suf, form="3op",
+                                  mem_bits=32 if fp_suf == "ss"
+                                  else 64, dst_bits=128)
+            return _r26c_plan(_fp_bin[op] + fp_suf)
+        _logic = {0x54: "vand", 0x55: "vandn", 0x56: "vor",
+                  0x57: "vxor"}
+        if op in _logic and pp in (0, 1):
+            return _r26c_plan(_logic[op] + ("pd" if pp == 1 else "ps"))
+        if op == 0x5A:
+            if pp == 0:
+                return _r26c_plan("vcvtps2pd", form="2op",
+                                  mem_bits=128 if l else 64,
+                                  src2_bits=128)
+            if pp == 1:
+                return _r26c_plan("vcvtpd2ps", form="2op",
+                                  mem_bits=256 if l else 128,
+                                  src2_bits=256 if l else 128,
+                                  dst_bits=128)
+            return _r26c_plan("vcvtss2sd" if pp == 2 else "vcvtsd2ss",
+                              form="3op", dst_bits=128,
+                              mem_bits=32 if pp == 2 else 64)
+        if op == 0x5B:
+            return _r26c_plan({0: "vcvtdq2ps", 1: "vcvttps2dq",
+                               2: "vcvtps2dq"}.get(pp, ""),
+                              form="2op") if pp in (0, 1, 2) else None
+        if op == 0xE6:
+            name = {1: "vcvttpd2dq", 2: "vcvtdq2pd",
+                    3: "vcvtpd2dq"}.get(pp)
+            if not name:
+                return None
+            if name == "vcvtdq2pd":
+                return _r26c_plan(name, form="2op",
+                                  mem_bits=128 if l else 64,
+                                  src2_bits=128)
+            return _r26c_plan(name, form="2op", dst_bits=128,
+                              mem_bits=256 if l else 128,
+                              src2_bits=256 if l else 128)
+        if op == 0xC2:
+            if fp_suf in ("ss", "sd"):
+                return _r26c_plan("vcmp" + fp_suf, form="3op_imm",
+                                  imm8=True, dst_bits=128,
+                                  mem_bits=32 if fp_suf == "ss"
+                                  else 64)
+            return _r26c_plan("vcmp" + fp_suf, form="3op_imm",
+                              imm8=True)
+        if op == 0xC6 and pp in (0, 1):
+            return _r26c_plan("vshufpd" if pp == 1 else "vshufps",
+                              form="3op_imm", imm8=True)
+        if op == 0x6F and pp in (1, 2):
+            return _r26c_plan("vmovdqa" if pp == 1 else "vmovdqu",
+                              form="2op")
+        if op == 0x7F and pp in (1, 2):
+            return _r26c_plan("vmovdqa" if pp == 1 else "vmovdqu",
+                              form="store")
+        if op == 0xE7 and pp == 1:
+            return _r26c_plan("vmovntdq", form="store")
+        if op == 0x6E and pp == 1:
+            return _r26c_plan("vmovq" if w else "vmovd",
+                              form="dst_gpr", dst_bits=128)
+        if op == 0x7E:
+            if pp == 1:
+                return _r26c_plan("vmovq" if w else "vmovd",
+                                  form="store_gpr", dst_bits=128)
+            if pp == 2:
+                return _r26c_plan("vmovq", form="2op", mem_bits=64,
+                                  dst_bits=128, src2_bits=128)
+            return None
+        if op == 0xD6 and pp == 1:
+            return _r26c_plan("vmovq", form="store", mem_bits=64,
+                              dst_bits=128)
+        if op == 0xD7 and pp == 1:
+            return _r26c_plan("vpmovmskb", form="gpr_dst",
+                              rm_reg_only=True)
+        if op == 0xC4 and pp == 1:
+            return _r26c_plan("vpinsrw", form="3op_gpr_imm",
+                              imm8=True, dst_bits=128, mem_bits=16)
+        if op == 0xC5 and pp == 1:
+            return _r26c_plan("vpextrw", form="gpr_dst_imm",
+                              imm8=True, src2_bits=128)
+        if op == 0x70 and pp in (1, 2, 3):
+            return _r26c_plan({1: "vpshufd", 2: "vpshufhw",
+                               3: "vpshuflw"}[pp],
+                              form="2op_imm", imm8=True)
+        if op in (0x71, 0x72, 0x73) and pp == 1:
+            _sh = {0x71: {2: "vpsrlw", 4: "vpsraw", 6: "vpsllw"},
+                   0x72: {2: "vpsrld", 4: "vpsrad", 6: "vpslld"},
+                   0x73: {2: "vpsrlq", 3: "vpsrldq", 6: "vpsllq",
+                          7: "vpslldq"}}[op]
+            name = _sh.get(reg_ext & 7)
+            if not name:
+                return None
+            return _r26c_plan(name, form="shift_imm", imm8=True)
+        if op in (0xD1, 0xD2, 0xD3, 0xE1, 0xE2,
+                  0xF1, 0xF2, 0xF3) and pp == 1:
+            name = {0xD1: "vpsrlw", 0xD2: "vpsrld", 0xD3: "vpsrlq",
+                    0xE1: "vpsraw", 0xE2: "vpsrad", 0xF1: "vpsllw",
+                    0xF2: "vpslld", 0xF3: "vpsllq"}[op]
+            return _r26c_plan(name, form="3op", mem_bits=128,
+                              src2_bits=128)
+        if op == 0xF0 and pp == 2:
+            return _r26c_plan("vlddqu", form="2op")
+        if op in (0x7C, 0x7D) and pp in (1, 2):
+            return _r26c_plan(("vhadd" if op == 0x7C else "vhsub")
+                              + ("pd" if pp == 1 else "ps"))
+        if op == 0xD0 and pp in (1, 2):
+            return _r26c_plan("vaddsubpd" if pp == 1 else "vaddsubps")
+        _int3 = {
+            0x60: "vpunpcklbw", 0x61: "vpunpcklwd",
+            0x62: "vpunpckldq", 0x63: "vpacksswb",
+            0x64: "vpcmpgtb", 0x65: "vpcmpgtw", 0x66: "vpcmpgtd",
+            0x67: "vpackuswb", 0x68: "vpunpckhbw",
+            0x69: "vpunpckhwd", 0x6A: "vpunpckhdq",
+            0x6B: "vpackssdw", 0x6C: "vpunpcklqdq",
+            0x6D: "vpunpckhqdq", 0x74: "vpcmpeqb",
+            0x75: "vpcmpeqw", 0x76: "vpcmpeqd",
+            0xD4: "vpaddq", 0xD5: "vpmullw", 0xD8: "vpsubusb",
+            0xD9: "vpsubusw", 0xDA: "vpminub", 0xDB: "vpand",
+            0xDC: "vpaddusb", 0xDD: "vpaddusw", 0xDE: "vpmaxub",
+            0xDF: "vpandn", 0xE0: "vpavgb", 0xE3: "vpavgw",
+            0xE4: "vpmulhuw", 0xE5: "vpmulhw", 0xE8: "vpsubsb",
+            0xE9: "vpsubsw", 0xEA: "vpminsw", 0xEB: "vpor",
+            0xEC: "vpaddsb", 0xED: "vpaddsw", 0xEE: "vpmaxsw",
+            0xEF: "vpxor", 0xF4: "vpmuludq", 0xF5: "vpmaddwd",
+            0xF6: "vpsadbw", 0xF8: "vpsubb", 0xF9: "vpsubw",
+            0xFA: "vpsubd", 0xFB: "vpsubq", 0xFC: "vpaddb",
+            0xFD: "vpaddw", 0xFE: "vpaddd",
+        }
+        if op in _int3 and pp == 1:
+            return _r26c_plan(_int3[op])
+        return None
+    if vmap == 2:
+        # BMI1/2 VEX GPR（pp 區分）
+        if op == 0xF2 and pp == 0:
+            return _r26c_plan("andn", form="gpr3")
+        if op == 0xF7 and pp == 0:
+            return _r26c_plan("bextr", form="gpr3")
+        if op == 0xF5 and pp == 0:
+            return _r26c_plan("bzhi", form="gpr3")
+        if op == 0xF5 and pp == 2:
+            return _r26c_plan("pdep", form="gpr3")
+        if op == 0xF5 and pp == 3:
+            return _r26c_plan("pext", form="gpr3")
+        if op == 0xF6 and pp == 3:
+            return _r26c_plan("mulx", form="gpr3")
+        if op == 0xF7 and pp == 3:
+            return _r26c_plan("sarx", form="gpr3")
+        if op == 0xF7 and pp == 1:
+            return _r26c_plan("shlx", form="gpr3")
+        if op == 0xF7 and pp == 2:
+            return _r26c_plan("shrx", form="gpr3")
+        if op == 0xF3 and pp == 2:
+            name = {3: "blsi", 2: "blsmsk", 1: "blsr"}.get(
+                reg_ext & 7)
+            if name:
+                return _r26c_plan(name, form="gpr2_vvvv")
+            return None
+        if op == 0xF6 and pp in (1, 2):
+            return _r26c_plan("adcx" if pp == 1 else "adox",
+                              form="gpr2_reg")
+        if pp != 1:
+            return None
+        _38_3 = {
+            0x00: "vpshufb", 0x01: "vphaddw", 0x02: "vphaddd",
+            0x03: "vphaddsw", 0x04: "vpmaddubsw", 0x05: "vphsubw",
+            0x06: "vphsubd", 0x07: "vphsubsw", 0x08: "vpsignb",
+            0x09: "vpsignw", 0x0A: "vpsignd", 0x0B: "vpmulhrsw",
+            0x0C: "vpermilps", 0x28: "vpmuldq", 0x29: "vpcmpeqq",
+            0x2B: "vpackusdw", 0x37: "vpcmpgtq", 0x38: "vpminsb",
+            0x39: "vpminsd", 0x3A: "vpminuw", 0x3B: "vpminud",
+            0x3C: "vpmaxsb", 0x3D: "vpmaxsd", 0x3E: "vpmaxuw",
+            0x3F: "vpmaxud", 0x40: "vpmulld", 0xDB: "vaesimc",
+        }
+        if op == 0x0D:
+            return _r26c_plan("vpermilpd")
+        if op in _38_3:
+            if op == 0xDB:
+                return _r26c_plan("vaesimc", form="2op",
+                                  dst_bits=128)
+            return _r26c_plan(_38_3[op])
+        if op in (0xDC, 0xDD, 0xDE, 0xDF):
+            return _r26c_plan({0xDC: "vaesenc", 0xDD: "vaesenclast",
+                               0xDE: "vaesdec",
+                               0xDF: "vaesdeclast"}[op],
+                              dst_bits=128)
+        if op in (0x45, 0x46, 0x47):
+            # AVX2 variable shift（逐 lane 計數）
+            name = {0x45: "vpsrlvq" if w else "vpsrlvd",
+                    0x46: "vpsravd",
+                    0x47: "vpsllvq" if w else "vpsllvd"}[op]
+            if op == 0x46 and w:
+                return None  # vpsravq 為 EVEX
+            return _r26c_plan(name)
+        if op in (0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD):
+            # SHA extensions：僅解碼命名不模擬（明標）
+            return _r26c_plan(
+                {0xC8: "vsha1nexte", 0xC9: "vsha1msg1",
+                 0xCA: "vsha1msg2", 0xCB: "vsha256rnds2",
+                 0xCC: "vsha256msg1", 0xCD: "vsha256msg2"}[op],
+                supported=False, dst_bits=128)
+        if op == 0x17:
+            return _r26c_plan("vptest", form="2op")
+        if op in (0x1C, 0x1D, 0x1E):
+            return _r26c_plan({0x1C: "vpabsb", 0x1D: "vpabsw",
+                               0x1E: "vpabsd"}[op], form="2op")
+        if op == 0x13:
+            return _r26c_plan("vcvtph2ps", form="2op",
+                              mem_bits=128 if l else 64,
+                              src2_bits=128)
+        if op == 0x2A:
+            return _r26c_plan("vmovntdqa", form="2op")
+        if op == 0x41:
+            return _r26c_plan("vphminposuw", form="2op",
+                              dst_bits=128, src2_bits=128,
+                              mem_bits=128)
+        _pmov = {0x20: ("vpmovsxbw", 64), 0x21: ("vpmovsxbd", 32),
+                 0x22: ("vpmovsxbq", 16), 0x23: ("vpmovsxwd", 64),
+                 0x24: ("vpmovsxwq", 32), 0x25: ("vpmovsxdq", 64),
+                 0x30: ("vpmovzxbw", 64), 0x31: ("vpmovzxbd", 32),
+                 0x32: ("vpmovzxbq", 16), 0x33: ("vpmovzxwd", 64),
+                 0x34: ("vpmovzxwq", 32), 0x35: ("vpmovzxdq", 64)}
+        if op in _pmov:
+            name, src128 = _pmov[op]
+            return _r26c_plan(name, form="2op",
+                              mem_bits=src128 * 2 if l else src128,
+                              src2_bits=128)
+        if op in (0x18, 0x19, 0x1A, 0x58, 0x59, 0x78, 0x79, 0x5A):
+            name = {0x18: "vbroadcastss", 0x19: "vbroadcastsd",
+                    0x1A: "vbroadcastf128", 0x58: "vpbroadcastd",
+                    0x59: "vpbroadcastq", 0x78: "vpbroadcastb",
+                    0x79: "vpbroadcastw",
+                    0x5A: "vbroadcasti128"}[op]
+            bits = {0x18: 32, 0x19: 64, 0x1A: 128, 0x58: 32,
+                    0x59: 64, 0x78: 8, 0x79: 16, 0x5A: 128}[op]
+            form = "broadcast_gpr" if op in (0x78, 0x79) \
+                else "broadcast"
+            return _r26c_plan(name, form=form, mem_bits=bits,
+                              src2_bits=128)
+        if op == 0x36:
+            return _r26c_plan("vpermd" if not w else "vpermps")
+        if op in (0x2C, 0x2D, 0x2E, 0x2F):
+            name = {0x2C: "vmaskmovps", 0x2D: "vmaskmovpd",
+                    0x2E: "vmaskmovps", 0x2F: "vmaskmovpd"}[op]
+            return _r26c_plan(name, form="maskmov_load"
+                              if op in (0x2C, 0x2D)
+                              else "maskmov_store")
+        if op in (0x8C, 0x8E):
+            return _r26c_plan("vpmaskmovq" if w else "vpmaskmovd",
+                              form="maskmov_load" if op == 0x8C
+                              else "maskmov_store")
+        if op in (0x90, 0x91, 0x92, 0x93):
+            return _r26c_plan("vgather", supported=False)
+        # FMA：9x=132 Ax=213 Bx=231；偶數 packed、奇數 scalar
+        if op in (0x96, 0x97, 0x98, 0x9A, 0x9C, 0x9E,
+                  0xA6, 0xA7, 0xA8, 0xAA, 0xAC, 0xAE,
+                  0xB6, 0xB7, 0xB8, 0xBA, 0xBC, 0xBE):
+            kind = {6: "vfmaddsub", 7: "vfmsubadd", 8: "vfmadd",
+                    0xA: "vfmsub", 0xC: "vfnmadd",
+                    0xE: "vfnmsub"}[op & 0xF]
+            form_no = {0x90: "132", 0xA0: "213",
+                       0xB0: "231"}[op & 0xF0]
+            return _r26c_plan(kind + form_no
+                              + ("pd" if w else "ps"))
+        if op in (0x99, 0x9B, 0x9D, 0x9F, 0xA9, 0xAB, 0xAD, 0xAF,
+                  0xB9, 0xBB, 0xBD, 0xBF):
+            kind = {9: "vfmadd", 0xB: "vfmsub", 0xD: "vfnmadd",
+                    0xF: "vfnmsub"}[op & 0xF]
+            form_no = {0x90: "132", 0xA0: "213",
+                       0xB0: "231"}[op & 0xF0]
+            return _r26c_plan(kind + form_no
+                              + ("sd" if w else "ss"),
+                              dst_bits=128,
+                              mem_bits=64 if w else 32)
+        return None
+    if vmap == 3:
+        if op == 0xF0 and pp == 3:  # F2 前綴
+            return _r26c_plan("rorx", form="gpr2_imm", imm8=True)
+        if pp != 1:
+            return None
+        if op == 0x00:
+            return _r26c_plan("vpermq" if w else "vpermpd",
+                              form="2op_imm", imm8=True)
+        if op == 0x02:
+            return _r26c_plan("vpblendd", form="3op_imm", imm8=True)
+        if op == 0x04:
+            return _r26c_plan("vpermilps", form="2op_imm", imm8=True)
+        if op == 0x05:
+            return _r26c_plan("vpermilpd", form="2op_imm", imm8=True)
+        if op in (0x06, 0x46):
+            return _r26c_plan(
+                "vperm2f128" if op == 0x06 else "vperm2i128",
+                form="3op_imm",
+                              imm8=True, dst_bits=256,
+                              src2_bits=256, mem_bits=256)
+        if op in (0x08, 0x09):
+            return _r26c_plan("vroundps" if op == 0x08
+                              else "vroundpd", form="2op_imm",
+                              imm8=True)
+        if op in (0x0A, 0x0B):
+            return _r26c_plan("vroundss" if op == 0x0A
+                              else "vroundsd", form="3op_imm",
+                              imm8=True, dst_bits=128,
+                              mem_bits=32 if op == 0x0A else 64)
+        _3a3 = {0x0C: "vblendps", 0x0D: "vblendpd",
+                0x0E: "vpblendw", 0x0F: "vpalignr",
+                0x40: "vdpps", 0x41: "vdppd"}
+        if op in _3a3:
+            return _r26c_plan(_3a3[op], form="3op_imm", imm8=True)
+        if op in (0x14, 0x16, 0x17):
+            name = {0x14: "vpextrb",
+                    0x16: "vpextrq" if w else "vpextrd",
+                    0x17: "vextractps"}[op]
+            return _r26c_plan(name, form="store_gpr_imm", imm8=True,
+                              dst_bits=128,
+                              mem_bits={0x14: 8, 0x17: 32}.get(
+                                  op, 64 if w else 32))
+        if op in (0x18, 0x38):
+            return _r26c_plan(
+                "vinsertf128" if op == 0x18 else "vinserti128",
+                form="3op_imm",
+                              imm8=True, dst_bits=256,
+                              src2_bits=128, mem_bits=128)
+        if op in (0x19, 0x39):
+            return _r26c_plan(
+                "vextractf128" if op == 0x19 else "vextracti128",
+                form="extract",
+                              imm8=True, dst_bits=256, mem_bits=128)
+        if op == 0x1D:
+            return _r26c_plan("vcvtps2ph", form="store_imm",
+                              imm8=True,
+                              mem_bits=128 if l else 64,
+                              dst_bits=256 if l else 128)
+        if op in (0x20, 0x22):
+            name = "vpinsrb" if op == 0x20 else (
+                "vpinsrq" if w else "vpinsrd")
+            return _r26c_plan(name, form="3op_gpr_imm", imm8=True,
+                              dst_bits=128,
+                              mem_bits=8 if op == 0x20
+                              else 64 if w else 32)
+        if op == 0x21:
+            return _r26c_plan("vinsertps", form="3op_imm", imm8=True,
+                              dst_bits=128, mem_bits=32,
+                              src2_bits=128)
+        if op in (0x4A, 0x4B, 0x4C):
+            return _r26c_plan({0x4A: "vblendvps", 0x4B: "vblendvpd",
+                               0x4C: "vpblendvb"}[op],
+                              form="blendv", imm8=True)
+        if op == 0x42:
+            return _r26c_plan("vmpsadbw", form="3op_imm", imm8=True,
+                              supported=False)
+        if op == 0x44:
+            return _r26c_plan("vpclmulqdq", form="3op_imm",
+                              imm8=True, dst_bits=128)
+        if op in (0x60, 0x61, 0x62, 0x63):
+            return _r26c_plan("vpcmpistr", form="3op_imm", imm8=True,
+                              supported=False, dst_bits=128)
+        if op == 0xDB:
+            return _r26c_plan("vaeskeygenassist", form="2op_imm",
+                              imm8=True, dst_bits=128)
+        if op == 0xCC:
+            return _r26c_plan("vsha1rnds4", form="3op_imm",
+                              imm8=True, supported=False,
+                              dst_bits=128)
+        return None
+    return None
+
+
+# ── VEX 模擬執行 ─────────────────────────────────────────────────
+
+def _r26c_half_to_f32(h: int) -> float:
+    sign = -1.0 if h & 0x8000 else 1.0
+    exp = (h >> 10) & 0x1F
+    frac = h & 0x3FF
+    if exp == 0:
+        return sign * (frac / 1024.0) * (2.0 ** -14)
+    if exp == 0x1F:
+        return float("nan") if frac else sign * float("inf")
+    return sign * (1.0 + frac / 1024.0) * (2.0 ** (exp - 15))
+
+
+def _r26c_f32_to_half(v: float) -> int:
+    bits = _r25c_f32_bits(v)
+    sign = (bits >> 16) & 0x8000
+    exp = ((bits >> 23) & 0xFF) - 112
+    frac = bits & 0x7FFFFF
+    if exp >= 31:
+        return sign | 0x7C00 | (0x200 if frac else 0)
+    if exp <= 0:
+        if exp < -10:
+            return sign
+        frac |= 0x800000
+        shift = 14 - exp
+        half = frac >> shift
+        if (frac >> (shift - 1)) & 1 and \
+                ((frac & ((1 << (shift - 1)) - 1)) or half & 1):
+            half += 1
+        return sign | half
+    half = sign | (exp << 10) | (frac >> 13)
+    if (frac >> 12) & 1 and ((frac & 0xFFF) or half & 1):
+        half += 1
+    return half & 0xFFFF
+
+
+def _r26c_exec_vex(sim, insn):
+    """執行 VEX 子集；回傳 None=已執行，str=未支援說明。"""
+    import math as _math
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    sim._next_va = insn["addr"] + insn["size"]
+    if not insn.get("sim_supported", True):
+        return f"{mn} 僅解碼未模擬（AVX 子集外，明標）"
+    _r26c_ensure_ymm(sim)
+
+    def rd(op):
+        return _r25c_read(sim, op)
+
+    def wr(op, val):
+        _r25c_write(sim, op, val)
+
+    def vec_bits(op):
+        return op[2] if op[0] == "ymm" else _r25c_op_size(op)
+
+    # ── vzeroupper / vzeroall ──
+    if mn in ("vzeroupper", "vzeroall"):
+        _r27b_ensure_zmm(sim)
+        for k in range(16):
+            if mn == "vzeroall":
+                sim.ymm[k] = 0
+                sim.xmm[k] = 0
+                sim.zmm[k] = 0
+            else:
+                sim.ymm[k] &= (1 << 128) - 1
+                sim.zmm[k] &= (1 << 128) - 1
+        return None
+    # ── BMI GPR ──
+    if mn in ("andn", "bextr", "bzhi", "pdep", "pext", "mulx",
+              "sarx", "shlx", "shrx", "rorx", "blsi", "blsmsk",
+              "blsr"):
+        word = 64 if insn.get("vex_w") else 32
+        mask = (1 << word) - 1
+        if mn == "rorx":
+            dst, src, imm = ops[0], ops[1], ops[2][1] & (word - 1)
+            v = rd(src) & mask
+            wr(dst, ((v >> imm) | (v << ((word - imm) % word)))
+               & mask if imm else v)
+            return None
+        if mn in ("blsi", "blsmsk", "blsr"):
+            dst, src = ops[0], ops[1]
+            v = rd(src) & mask
+            if mn == "blsi":
+                r = v & (-v & mask)
+            elif mn == "blsmsk":
+                r = v ^ (v - 1) if v else mask
+            else:
+                r = v & (v - 1)
+            wr(dst, r & mask)
+            sim.flags["CF"] = 1 if v == 0 else 0
+            sim.flags["ZF"] = 1 if (r & mask) == 0 else 0
+            sim.flags["SF"] = (r >> (word - 1)) & 1
+            sim.flags["OF"] = 0
+            return None
+        dst, src1, src2 = ops[0], ops[1], ops[2]
+        a, b = rd(src1) & mask, rd(src2) & mask
+        if mn == "andn":
+            r = (~a) & b
+            wr(dst, r & mask)
+            sim._set_szp(r & mask, word)
+            sim.flags["CF"] = sim.flags["OF"] = 0
+        elif mn == "bextr":
+            start, length = b & 0xFF, (b >> 8) & 0xFF
+            r = (a >> start) & ((1 << length) - 1) if length else 0
+            wr(dst, r & mask)
+            sim._set_szp(r & mask, word)
+            sim.flags["CF"] = sim.flags["OF"] = 0
+        elif mn == "bzhi":
+            n = b & 0xFF
+            r = a & ((1 << n) - 1) if n < word else a
+            wr(dst, r & mask)
+            sim._set_szp(r & mask, word)
+            sim.flags["CF"] = 1 if n >= word else 0
+            sim.flags["OF"] = 0
+        elif mn in ("pdep", "pext"):
+            r, bit = 0, 0
+            for k in range(word):
+                if (b >> k) & 1:
+                    if mn == "pdep":
+                        if (a >> bit) & 1:
+                            r |= 1 << k
+                    elif (a >> k) & 1:
+                        r |= 1 << bit
+                    bit += 1
+            wr(dst, r & mask)
+        elif mn == "mulx":
+            # dst=高半（reg field）、src1=低半（vvvv）、src2=乘數；
+            # 另一乘數為 rdx/edx（推定慣例，明標於文件）
+            prod = (sim.regs[2] & mask) * b
+            wr(src1, prod & mask)
+            wr(dst, (prod >> word) & mask)
+        else:  # sarx/shlx/shrx：計數 src1 低位元組
+            cnt = a & (word - 1)
+            if mn == "sarx":
+                r = _r25c_sx_lane(b, word) >> cnt
+            elif mn == "shlx":
+                r = b << cnt
+            else:
+                r = b >> cnt
+            wr(dst, r & mask)
+        return None
+    # ── 搬移 ──
+    if mn in ("vmovaps", "vmovapd", "vmovups", "vmovupd",
+              "vmovdqa", "vmovdqu", "vmovntps", "vmovntpd",
+              "vmovntdq", "vlddqu", "vmovntdqa"):
+        wr(ops[0], rd(ops[1]))
+        return None
+    if mn in ("vmovss", "vmovsd"):
+        bits = 32 if mn == "vmovss" else 64
+        mask = (1 << bits) - 1
+        if len(ops) == 3:  # 合併：低位元取 src2、其餘 src1
+            wr(ops[0], (rd(ops[1]) & ~mask) | (rd(ops[2]) & mask))
+        else:
+            wr(ops[0], rd(ops[1]) & mask)
+        return None
+    if mn in ("vmovlps", "vmovlpd", "vmovhps", "vmovhpd"):
+        if len(ops) == 3:
+            cur = rd(ops[1])
+            src = rd(ops[2])
+            if ops[2][0] == "ymm":  # vmovhlps/vmovlhps 形式
+                if mn == "vmovlps":
+                    wr(ops[0], (cur & ~0xFFFFFFFFFFFFFFFF)
+                       | ((src >> 64) & 0xFFFFFFFFFFFFFFFF))
+                else:
+                    wr(ops[0], (cur & 0xFFFFFFFFFFFFFFFF)
+                       | ((src & 0xFFFFFFFFFFFFFFFF) << 64))
+            elif mn in ("vmovlps", "vmovlpd"):
+                wr(ops[0], (cur & ~0xFFFFFFFFFFFFFFFF)
+                   | (src & 0xFFFFFFFFFFFFFFFF))
+            else:
+                wr(ops[0], (cur & 0xFFFFFFFFFFFFFFFF)
+                   | ((src & 0xFFFFFFFFFFFFFFFF) << 64))
+        else:  # store 低/高 64
+            src = rd(ops[1])
+            wr(ops[0], src & 0xFFFFFFFFFFFFFFFF
+               if mn in ("vmovlps", "vmovlpd")
+               else (src >> 64) & 0xFFFFFFFFFFFFFFFF)
+        return None
+    if mn in ("vmovd", "vmovq"):
+        wr(ops[0], rd(ops[1]))
+        return None
+    if mn in ("vmovsldup", "vmovshdup", "vmovddup"):
+        src = rd(ops[1])
+        total = vec_bits(ops[0])
+        lanes32 = _r25c_lanes(src, 32, total)
+        if mn == "vmovsldup":
+            out = [lanes32[k - k % 2] for k in range(len(lanes32))]
+            wr(ops[0], _r25c_pack(out, 32))
+        elif mn == "vmovshdup":
+            out = [lanes32[k - k % 2 + 1]
+                   for k in range(len(lanes32))]
+            wr(ops[0], _r25c_pack(out, 32))
+        else:
+            lanes64 = _r25c_lanes(src, 64, total)
+            out = [lanes64[k - k % 2] for k in range(len(lanes64))]
+            wr(ops[0], _r25c_pack(out, 64))
+        return None
+    if mn.startswith("vbroadcast") or mn.startswith("vpbroadcast"):
+        bits = _r25c_op_size(ops[1]) if ops[1][0] in ("mem", "ripmem") \
+            else {32: 32}.get(0, None)
+        lane = {"vbroadcastss": 32, "vbroadcastsd": 64,
+                "vbroadcastf128": 128, "vbroadcasti128": 128,
+                "vpbroadcastd": 32, "vpbroadcastq": 64,
+                "vpbroadcastb": 8, "vpbroadcastw": 16}[mn]
+        src = rd(ops[1]) & ((1 << lane) - 1)
+        total = vec_bits(ops[0])
+        wr(ops[0], _r25c_pack([src] * (total // lane), lane))
+        return None
+    if mn in ("vinsertf128", "vinserti128"):
+        imm = ops[3][1] & 1
+        cur = rd(ops[1])
+        half = rd(ops[2]) & ((1 << 128) - 1)
+        if imm:
+            wr(ops[0], (cur & ((1 << 128) - 1)) | (half << 128))
+        else:
+            wr(ops[0], (cur & (((1 << 128) - 1) << 128)) | half)
+        return None
+    if mn in ("vextractf128", "vextracti128"):
+        imm = ops[2][1] & 1
+        wr(ops[0], (rd(ops[1]) >> (128 if imm else 0))
+           & ((1 << 128) - 1))
+        return None
+    if mn in ("vperm2f128", "vperm2i128"):
+        imm = ops[3][1]
+        a, b = rd(ops[1]), rd(ops[2])
+        halves = [a & ((1 << 128) - 1), a >> 128,
+                  b & ((1 << 128) - 1), b >> 128]
+        lo = 0 if imm & 0x08 else halves[imm & 3]
+        hi = 0 if imm & 0x80 else halves[(imm >> 4) & 3]
+        wr(ops[0], lo | (hi << 128))
+        return None
+    if mn in ("vpermq", "vpermpd"):
+        imm = ops[2][1]
+        src = _r25c_lanes(rd(ops[1]), 64, 256)
+        wr(ops[0], _r25c_pack(
+            [src[(imm >> (2 * k)) & 3] for k in range(4)], 64))
+        return None
+    if mn in ("vpermd", "vpermps"):
+        idx = _r25c_lanes(rd(ops[1]), 32, 256)
+        src = _r25c_lanes(rd(ops[2]), 32, 256)
+        wr(ops[0], _r25c_pack([src[i & 7] for i in idx], 32))
+        return None
+    if mn in ("vpermilps", "vpermilpd") and len(ops) == 3 \
+            and ops[2][0] == "imm":
+        imm = ops[2][1]
+        if mn == "vpermilps":
+            total = vec_bits(ops[0])
+            out = []
+            for base in range(0, total, 128):
+                lanes = _r25c_lanes(rd(ops[1]) >> base, 32, 128)
+                out += [lanes[(imm >> (2 * k)) & 3]
+                        for k in range(4)]
+            wr(ops[0], _r25c_pack(out, 32))
+        else:
+            total = vec_bits(ops[0])
+            out = []
+            for base in range(0, total, 128):
+                lanes = _r25c_lanes(rd(ops[1]) >> base, 64, 128)
+                out += [lanes[(imm >> k) & 1] for k in range(2)]
+            wr(ops[0], _r25c_pack(out, 64))
+        return None
+    if mn in ("vpermilps", "vpermilpd"):  # 暫存器 mask 形式
+        total = vec_bits(ops[0])
+        if mn == "vpermilps":
+            idx = _r25c_lanes(rd(ops[2]), 32, total)
+            src = _r25c_lanes(rd(ops[1]), 32, total)
+            wr(ops[0], _r25c_pack(
+                [src[(base + (idx[base + k] & 3))]
+                 for base in (0, 4)[:total // 128]
+                 for k in range(4)], 32))
+        else:
+            idx = _r25c_lanes(rd(ops[2]), 64, total)
+            src = _r25c_lanes(rd(ops[1]), 64, total)
+            wr(ops[0], _r25c_pack(
+                [src[base + (idx[base + k] & 1)]
+                 for base in (0, 2)[:total // 128]
+                 for k in range(2)], 64))
+        return None
+    if mn in ("vmaskmovps", "vmaskmovpd",
+              "vpmaskmovd", "vpmaskmovq"):
+        lane = 64 if mn.endswith(("pd", "q")) else 32
+        total = vec_bits(ops[0]) if ops[0][0] == "ymm" \
+            else vec_bits(ops[1])
+        maskv = rd(ops[1])
+        if ops[0][0] == "ymm":  # load：dst, mask, mem
+            src = rd(ops[2])
+            lanes = _r25c_lanes(src, lane, total)
+            masks = _r25c_lanes(maskv, lane, total)
+            wr(ops[0], _r25c_pack(
+                [v if m >> (lane - 1) else 0
+                 for v, m in zip(lanes, masks)], lane))
+        else:  # store：mem, mask, src（逐 lane 條件寫）
+            src = rd(ops[2])
+            lanes = _r25c_lanes(src, lane, total)
+            masks = _r25c_lanes(maskv, lane, total)
+            addr = sim.ea(ops[0])
+            for k, (v, m) in enumerate(zip(lanes, masks)):
+                if m >> (lane - 1):
+                    sim.write_mem(addr + k * (lane // 8), lane, v)
+        return None
+    if mn in ("vblendvps", "vblendvpd", "vpblendvb"):
+        lane = {"vblendvps": 32, "vblendvpd": 64,
+                "vpblendvb": 8}[mn]
+        total = vec_bits(ops[0])
+        mask_idx = (ops[3][1] >> 4) & 15
+        maskv = sim.ymm[mask_idx]
+        a = _r25c_lanes(rd(ops[1]), lane, total)
+        b = _r25c_lanes(rd(ops[2]), lane, total)
+        m = _r25c_lanes(maskv, lane, total)
+        wr(ops[0], _r25c_pack(
+            [bv if mv >> (lane - 1) else av
+             for av, bv, mv in zip(a, b, m)], lane))
+        return None
+    if mn == "vptest":
+        a, b = rd(ops[0]), rd(ops[1])
+        total = vec_bits(ops[0])
+        mask = (1 << total) - 1
+        sim.flags["ZF"] = 1 if (a & b) & mask == 0 else 0
+        sim.flags["CF"] = 1 if ((~a) & b) & mask == 0 else 0
+        sim.flags["OF"] = sim.flags["SF"] = 0
+        sim.flags["AF"] = sim.flags["PF"] = 0
+        return None
+    if mn in ("vmovmskps", "vmovmskpd", "vpmovmskb"):
+        src = rd(ops[1])
+        total = vec_bits(ops[1])
+        if mn == "vpmovmskb":
+            lanes = _r25c_lanes(src, 8, total)
+            r = sum(((v >> 7) & 1) << k
+                    for k, v in enumerate(lanes))
+        else:
+            lane = 32 if mn == "vmovmskps" else 64
+            lanes = _r25c_lanes(src, lane, total)
+            r = sum(((v >> (lane - 1)) & 1) << k
+                    for k, v in enumerate(lanes))
+        wr(ops[0], r)
+        return None
+    if mn.lstrip("v") in ("aesenc", "aesenclast", "aesdec",
+                          "aesdeclast", "aesimc",
+                          "aeskeygenassist", "pclmulqdq"):
+        return _r26c_exec_aes(sim, insn, rd, wr)
+    if mn in ("adcx", "adox"):
+        word = 64 if insn.get("vex_w") else 32
+        mask = (1 << word) - 1
+        carry_flag = "CF" if mn == "adcx" else "OF"
+        total_v = (rd(ops[0]) & mask) + (rd(ops[1]) & mask) \
+            + sim.flags[carry_flag]
+        wr(ops[0], total_v & mask)
+        sim.flags[carry_flag] = 1 if total_v > mask else 0
+        return None
+    if mn in ("vpsrlvd", "vpsrlvq", "vpsravd",
+              "vpsllvd", "vpsllvq"):
+        lane = 64 if mn.endswith("q") else 32
+        total = vec_bits(ops[0])
+        la = _r25c_lanes(rd(ops[1]), lane, total)
+        lb = _r25c_lanes(rd(ops[2]), lane, total)
+        out = []
+        for v, cnt in zip(la, lb):
+            cnt &= (1 << lane) - 1
+            if "psll" in mn:
+                out.append(v << cnt if cnt < lane else 0)
+            elif "psra" in mn:
+                out.append(_r25c_sx_lane(v, lane) >> cnt
+                           if cnt < lane else
+                           -1 if _r25c_sx_lane(v, lane) < 0 else 0)
+            else:
+                out.append(v >> cnt if cnt < lane else 0)
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    # ── FMA（double 近似明標）──
+    if "fmadd" in mn or "fmsub" in mn:
+        scalar = mn.endswith(("ss", "sd"))
+        lane = 64 if mn.endswith(("pd", "sd")) else 32
+        total = 128 if scalar else vec_bits(ops[0])
+        form_no = "132" if "132" in mn else \
+            "213" if "213" in mn else "231"
+        neg_prod = mn.startswith("vfnm")
+        sub = "fmsub" in mn or "fnmsub" in mn
+        addsub = "addsub" in mn
+        subadd = "subadd" in mn
+        dst_v, s1_v, s2_v = rd(ops[0]), rd(ops[1]), rd(ops[2])
+        # 132: dst=dst*s2+s1; 213: dst=s1*dst+s2; 231: dst=s1*s2+dst
+        if form_no == "132":
+            mul_a, mul_b, add_v = dst_v, s2_v, s1_v
+        elif form_no == "213":
+            mul_a, mul_b, add_v = s1_v, dst_v, s2_v
+        else:
+            mul_a, mul_b, add_v = s1_v, s2_v, dst_v
+        conv = _r25c_f64 if lane == 64 else _r25c_f32
+        bits_fn = _r25c_f64_bits if lane == 64 else _r25c_f32_bits
+        la = _r25c_lanes(mul_a, lane, total)
+        lb = _r25c_lanes(mul_b, lane, total)
+        lc = _r25c_lanes(add_v, lane, total)
+        out = []
+        for k, (x, y, z) in enumerate(zip(la, lb, lc)):
+            if scalar and k > 0:
+                out.append(_r25c_lanes(s1_v, lane, total)[k])
+                continue
+            prod = conv(x) * conv(y)
+            if neg_prod:
+                prod = -prod
+            if addsub:
+                r = prod - conv(z) if k % 2 == 0 else prod + conv(z)
+            elif subadd:
+                r = prod + conv(z) if k % 2 == 0 else prod - conv(z)
+            elif sub:
+                r = prod - conv(z)
+            else:
+                r = prod + conv(z)
+            out.append(bits_fn(r))
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    # ── 浮點二元/一元/cmp/comi/cvt ──
+    _fp_bin = ("vadd", "vsub", "vmul", "vdiv", "vmin", "vmax",
+               "vand", "vandn", "vor", "vxor")
+    if any(mn.startswith(p) for p in _fp_bin) and \
+            mn.endswith(("ps", "pd", "ss", "sd")):
+        suf = mn[-2:]
+        lane = 64 if suf in ("pd", "sd") else 32
+        scalar = suf in ("ss", "sd")
+        total = 128 if scalar else vec_bits(ops[0])
+        a, b = rd(ops[1]), rd(ops[2])
+        if mn.startswith(("vand", "vor", "vxor")):
+            if mn.startswith("vandn"):
+                r = (~a) & b
+            elif mn.startswith("vand"):
+                r = a & b
+            elif mn.startswith("vor"):
+                r = a | b
+            else:
+                r = a ^ b
+            wr(ops[0], r & ((1 << total) - 1))
+            return None
+        conv = _r25c_f64 if lane == 64 else _r25c_f32
+        bits_fn = _r25c_f64_bits if lane == 64 else _r25c_f32_bits
+        la = _r25c_lanes(a, lane, total)
+        lb = _r25c_lanes(b, lane, total)
+        out = []
+        for k, (x, y) in enumerate(zip(la, lb)):
+            if scalar and k > 0:
+                out.append(la[k])
+                continue
+            fx, fy = conv(x), conv(y)
+            if mn.startswith("vadd"):
+                r = fx + fy
+            elif mn.startswith("vsub"):
+                r = fx - fy
+            elif mn.startswith("vmul"):
+                r = fx * fy
+            elif mn.startswith("vdiv"):
+                r = _r25c_fdiv(fx, fy)
+            elif mn.startswith("vmin"):
+                r = fy if (fy < fx or fx != fx) else fx
+            else:
+                r = fy if (fy > fx or fx != fx) else fx
+            out.append(bits_fn(r))
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn.startswith(("vsqrt", "vrsqrt", "vrcp")):
+        suf = mn[-2:]
+        lane = 64 if suf in ("pd", "sd") else 32
+        scalar = suf in ("ss", "sd")
+        total = 128 if scalar else vec_bits(ops[0])
+        src_op = ops[2] if scalar else ops[1]
+        conv = _r25c_f64 if lane == 64 else _r25c_f32
+        bits_fn = _r25c_f64_bits if lane == 64 else _r25c_f32_bits
+        src = _r25c_lanes(rd(src_op), lane, total)
+        keep = _r25c_lanes(rd(ops[1]), lane, total) if scalar \
+            else src
+        out = []
+        for k, x in enumerate(src):
+            if scalar and k > 0:
+                out.append(keep[k])
+                continue
+            fx = conv(x)
+            if mn.startswith("vsqrt"):
+                r = _math.sqrt(fx) if fx >= 0 else float("nan")
+            elif mn.startswith("vrsqrt"):
+                r = _r25c_fdiv(1.0, _math.sqrt(fx)) if fx > 0 \
+                    else float("inf") if fx == 0 else float("nan")
+            else:
+                r = _r25c_fdiv(1.0, fx)
+            out.append(bits_fn(r))
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn.startswith("vcmp") and mn.endswith(("ps", "pd", "ss", "sd")):
+        suf = mn[-2:]
+        lane = 64 if suf in ("pd", "sd") else 32
+        scalar = suf in ("ss", "sd")
+        total = 128 if scalar else vec_bits(ops[0])
+        pred = ops[3][1] & 31
+        conv = _r25c_f64 if lane == 64 else _r25c_f32
+        la = _r25c_lanes(rd(ops[1]), lane, total)
+        lb = _r25c_lanes(rd(ops[2]), lane, total)
+        out = []
+        for k, (x, y) in enumerate(zip(la, lb)):
+            if scalar and k > 0:
+                out.append(la[k])
+                continue
+            fx, fy = conv(x), conv(y)
+            unord = fx != fx or fy != fy
+            res = {0: fx == fy, 1: fx < fy, 2: fx <= fy,
+                   3: unord, 4: fx != fy, 5: not fx < fy,
+                   6: not fx <= fy, 7: not unord,
+                   8: fx == fy and not unord,
+                   9: fx < fy or unord, 10: fx <= fy or unord,
+                   11: False, 12: fx != fy or unord,
+                   13: fx >= fy, 14: fx > fy, 15: True}.get(
+                       pred, False)
+            out.append((1 << lane) - 1 if res else 0)
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn in ("vucomiss", "vcomiss", "vucomisd", "vcomisd"):
+        lane = 64 if mn.endswith("sd") else 32
+        conv = _r25c_f64 if lane == 64 else _r25c_f32
+        fx = conv(rd(ops[0]) & ((1 << lane) - 1))
+        fy = conv(rd(ops[1]) & ((1 << lane) - 1))
+        if fx != fx or fy != fy:
+            sim.flags["ZF"] = sim.flags["PF"] = sim.flags["CF"] = 1
+        elif fx > fy:
+            sim.flags["ZF"] = sim.flags["PF"] = sim.flags["CF"] = 0
+        elif fx < fy:
+            sim.flags["ZF"] = sim.flags["PF"] = 0
+            sim.flags["CF"] = 1
+        else:
+            sim.flags["ZF"] = 1
+            sim.flags["PF"] = sim.flags["CF"] = 0
+        sim.flags["OF"] = sim.flags["SF"] = sim.flags["AF"] = 0
+        return None
+    if mn in ("vunpcklps", "vunpckhps", "vunpcklpd", "vunpckhpd"):
+        lane = 64 if mn.endswith("pd") else 32
+        total = vec_bits(ops[0])
+        out = []
+        for base in range(0, total, 128):
+            la = _r25c_lanes(rd(ops[1]) >> base, lane, 128)
+            lb = _r25c_lanes(rd(ops[2]) >> base, lane, 128)
+            half = len(la) // 2
+            start = 0 if "unpckl" in mn else half
+            for k in range(start, start + half):
+                out += [la[k], lb[k]]
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn in ("vshufps", "vshufpd"):
+        imm = ops[3][1]
+        total = vec_bits(ops[0])
+        out = []
+        if mn == "vshufps":
+            for base in range(0, total, 128):
+                la = _r25c_lanes(rd(ops[1]) >> base, 32, 128)
+                lb = _r25c_lanes(rd(ops[2]) >> base, 32, 128)
+                out += [la[imm & 3], la[(imm >> 2) & 3],
+                        lb[(imm >> 4) & 3], lb[(imm >> 6) & 3]]
+            wr(ops[0], _r25c_pack(out, 32))
+        else:
+            for base in range(0, total, 128):
+                la = _r25c_lanes(rd(ops[1]) >> base, 64, 128)
+                lb = _r25c_lanes(rd(ops[2]) >> base, 64, 128)
+                out += [la[imm & 1], lb[(imm >> 1) & 1]]
+            wr(ops[0], _r25c_pack(out, 64))
+        return None
+    if mn in ("vhaddps", "vhaddpd", "vhsubps", "vhsubpd",
+              "vaddsubps", "vaddsubpd"):
+        lane = 64 if mn.endswith("pd") else 32
+        total = vec_bits(ops[0])
+        conv = _r25c_f64 if lane == 64 else _r25c_f32
+        bits_fn = _r25c_f64_bits if lane == 64 else _r25c_f32_bits
+        la = _r25c_lanes(rd(ops[1]), lane, total)
+        lb = _r25c_lanes(rd(ops[2]), lane, total)
+        out = []
+        for k in range(len(la)):
+            if mn.startswith("vaddsub"):
+                r = conv(la[k]) - conv(lb[k]) if k % 2 == 0 \
+                    else conv(la[k]) + conv(lb[k])
+            else:
+                src = la if k % 2 == 0 else lb
+                pair = k - k % 2
+                r = conv(src[pair]) + conv(src[pair + 1]) \
+                    if "hadd" in mn else \
+                    conv(src[pair]) - conv(src[pair + 1])
+            out.append(bits_fn(r))
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn in ("vcvtps2pd", "vcvtpd2ps", "vcvtdq2ps", "vcvttps2dq",
+              "vcvtps2dq", "vcvttpd2dq", "vcvtdq2pd", "vcvtpd2dq",
+              "vcvtss2sd", "vcvtsd2ss", "vcvtsi2ss", "vcvtsi2sd",
+              "vcvtss2si", "vcvtsd2si", "vcvttss2si",
+              "vcvttsd2si", "vcvtph2ps", "vcvtps2ph"):
+        return _r26c_exec_vcvt(sim, insn, rd, wr)
+    if mn in ("vroundps", "vroundpd", "vroundss", "vroundsd"):
+        lane = 64 if mn.endswith(("pd", "sd")) else 32
+        scalar = mn.endswith(("ss", "sd"))
+        total = 128 if scalar else vec_bits(ops[0])
+        imm = ops[-1][1]
+        mode = imm & 3
+        if imm & 4:
+            mode = (sim.mxcsr >> 13) & 3
+        conv = _r25c_f64 if lane == 64 else _r25c_f32
+        bits_fn = _r25c_f64_bits if lane == 64 else _r25c_f32_bits
+        src = _r25c_lanes(rd(ops[-2]), lane, total)
+        keep = _r25c_lanes(rd(ops[1]), lane, total) if scalar \
+            else src
+        out = []
+        for k, x in enumerate(src):
+            if scalar and k > 0:
+                out.append(keep[k])
+                continue
+            fx = conv(x)
+            if fx != fx or fx in (float("inf"), float("-inf")):
+                r = fx
+            elif mode == 0:
+                r = float(round(fx))
+            elif mode == 1:
+                r = float(_math.floor(fx))
+            elif mode == 2:
+                r = float(_math.ceil(fx))
+            else:
+                r = float(_math.trunc(fx))
+            out.append(bits_fn(r))
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn in ("vblendps", "vblendpd", "vpblendw", "vpblendd"):
+        lane = {"vblendps": 32, "vblendpd": 64, "vpblendw": 16,
+                "vpblendd": 32}[mn]
+        total = vec_bits(ops[0])
+        imm = ops[3][1]
+        la = _r25c_lanes(rd(ops[1]), lane, total)
+        lb = _r25c_lanes(rd(ops[2]), lane, total)
+        out = []
+        for k, (x, y) in enumerate(zip(la, lb)):
+            sel_bit = k % 8 if lane == 16 else k
+            out.append(y if (imm >> sel_bit) & 1 else x)
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn in ("vdpps", "vdppd"):
+        lane = 64 if mn == "vdppd" else 32
+        total = vec_bits(ops[0])
+        imm = ops[3][1]
+        conv = _r25c_f64 if lane == 64 else _r25c_f32
+        bits_fn = _r25c_f64_bits if lane == 64 else _r25c_f32_bits
+        out = []
+        for base in range(0, total, 128):
+            la = _r25c_lanes(rd(ops[1]) >> base, lane, 128)
+            lb = _r25c_lanes(rd(ops[2]) >> base, lane, 128)
+            dot = 0.0
+            for k in range(len(la)):
+                if (imm >> (4 + k)) & 1:
+                    dot += conv(la[k]) * conv(lb[k])
+            for k in range(len(la)):
+                out.append(bits_fn(dot) if (imm >> k) & 1 else 0)
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn in ("vpinsrb", "vpinsrd", "vpinsrq", "vpinsrw",
+              "vpextrb", "vpextrd", "vpextrq", "vpextrw",
+              "vextractps", "vinsertps"):
+        return _r26c_exec_vpinsr(sim, insn, rd, wr)
+    # ── 整數向量 ──
+    return _r26c_exec_vint(sim, insn, rd, wr)
+
+
+def _r26c_exec_vcvt(sim, insn, rd, wr):
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    if mn in ("vcvtsi2ss", "vcvtsi2sd"):
+        lane = 32 if mn.endswith("ss") else 64
+        size = _r25c_op_size(ops[2])
+        val = _r25c_sx_lane(rd(ops[2]), size)
+        bits = _r25c_f32_bits(float(val)) if lane == 32 \
+            else _r25c_f64_bits(float(val))
+        mask = (1 << lane) - 1
+        wr(ops[0], (rd(ops[1]) & ~mask) | (bits & mask))
+        return None
+    if mn in ("vcvtss2si", "vcvtsd2si", "vcvttss2si",
+              "vcvttsd2si"):
+        lane = 32 if "ss2" in mn else 64
+        conv = _r25c_f32 if lane == 32 else _r25c_f64
+        fx = conv(rd(ops[1]) & ((1 << lane) - 1))
+        word = 64 if insn.get("vex_w") else 32
+        if fx != fx:
+            r = 1 << (word - 1)
+        elif "cvtt" in mn:
+            r = int(fx) if abs(fx) < (1 << 63) else 1 << (word - 1)
+        else:
+            r = round(fx)
+        wr(ops[0], r & ((1 << word) - 1))
+        return None
+    if mn in ("vcvtss2sd", "vcvtsd2ss"):
+        if mn == "vcvtss2sd":
+            bits = _r25c_f64_bits(
+                _r25c_f32(rd(ops[2]) & 0xFFFFFFFF))
+            wr(ops[0], (rd(ops[1]) & ~0xFFFFFFFFFFFFFFFF) | bits)
+        else:
+            bits = _r25c_f32_bits(_r25c_f64(
+                rd(ops[2]) & 0xFFFFFFFFFFFFFFFF))
+            wr(ops[0], (rd(ops[1]) & ~0xFFFFFFFF) | bits)
+        return None
+    if mn == "vcvtph2ps":
+        total = ops[0][2]
+        src = _r25c_lanes(rd(ops[1]), 16, total // 2)
+        wr(ops[0], _r25c_pack(
+            [_r25c_f32_bits(_r26c_half_to_f32(h)) for h in src], 32))
+        return None
+    if mn == "vcvtps2ph":
+        total = ops[1][2]
+        src = _r25c_lanes(rd(ops[1]), 32, total)
+        wr(ops[0], _r25c_pack(
+            [_r26c_f32_to_half(_r25c_f32(x)) for x in src], 16))
+        return None
+    total_dst = ops[0][2]
+    if mn == "vcvtps2pd":
+        src = _r25c_lanes(rd(ops[1]), 32, total_dst // 2)
+        wr(ops[0], _r25c_pack(
+            [_r25c_f64_bits(_r25c_f32(x)) for x in src], 64))
+    elif mn == "vcvtpd2ps":
+        src = _r25c_lanes(rd(ops[1]), 64, total_dst * 2)
+        wr(ops[0], _r25c_pack(
+            [_r25c_f32_bits(_r25c_f64(x)) for x in src], 32))
+    elif mn == "vcvtdq2ps":
+        src = _r25c_lanes(rd(ops[1]), 32, total_dst)
+        wr(ops[0], _r25c_pack(
+            [_r25c_f32_bits(float(_r25c_sx_lane(x, 32)))
+             for x in src], 32))
+    elif mn in ("vcvttps2dq", "vcvtps2dq"):
+        src = _r25c_lanes(rd(ops[1]), 32, total_dst)
+        out = []
+        for x in src:
+            fx = _r25c_f32(x)
+            out.append((int(fx) if mn == "vcvttps2dq"
+                        else round(fx)) & 0xFFFFFFFF
+                       if fx == fx else 0x80000000)
+        wr(ops[0], _r25c_pack(out, 32))
+    elif mn in ("vcvttpd2dq", "vcvtpd2dq"):
+        src = _r25c_lanes(rd(ops[1]), 64, total_dst * 2)
+        out = []
+        for x in src:
+            fx = _r25c_f64(x)
+            out.append((int(fx) if mn == "vcvttpd2dq"
+                        else round(fx)) & 0xFFFFFFFF
+                       if fx == fx else 0x80000000)
+        wr(ops[0], _r25c_pack(out, 32))
+    elif mn == "vcvtdq2pd":
+        src = _r25c_lanes(rd(ops[1]), 32, total_dst // 2)
+        wr(ops[0], _r25c_pack(
+            [_r25c_f64_bits(float(_r25c_sx_lane(x, 32)))
+             for x in src], 64))
+    else:
+        return f"{mn} 未模擬（明標）"
+    return None
+
+
+def _r26c_exec_vpinsr(sim, insn, rd, wr):
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    imm = ops[-1][1]
+    if mn.startswith("vpinsr"):
+        lane = {"vpinsrb": 8, "vpinsrw": 16, "vpinsrd": 32,
+                "vpinsrq": 64}[mn]
+        lanes = _r25c_lanes(rd(ops[1]), lane, 128)
+        lanes[imm % len(lanes)] = rd(ops[2]) & ((1 << lane) - 1)
+        wr(ops[0], _r25c_pack(lanes, lane))
+        return None
+    if mn.startswith("vpextr") or mn == "vextractps":
+        lane = {"vpextrb": 8, "vpextrw": 16, "vpextrd": 32,
+                "vpextrq": 64, "vextractps": 32}[mn]
+        lanes = _r25c_lanes(rd(ops[1]), lane, 128)
+        wr(ops[0], lanes[imm % len(lanes)])
+        return None
+    if mn == "vinsertps":
+        dst = _r25c_lanes(rd(ops[1]), 32, 128)
+        src = _r25c_lanes(rd(ops[2]), 32, 128)
+        dst[(imm >> 4) & 3] = src[(imm >> 6) & 3]
+        for k in range(4):
+            if (imm >> k) & 1:
+                dst[k] = 0
+        wr(ops[0], _r25c_pack(dst, 32))
+        return None
+    return f"{mn} 未模擬（明標）"
+
+
+def _r26c_exec_vint(sim, insn, rd, wr):
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    total = ops[0][2] if ops and ops[0][0] == "ymm" else 128
+    # shift imm：dst=ops0, src=ops1, imm=ops2
+    if mn in ("vpsrlw", "vpsrld", "vpsrlq", "vpsraw", "vpsrad",
+              "vpsllw", "vpslld", "vpsllq", "vpsrldq", "vpslldq") \
+            and len(ops) == 3 and ops[2][0] == "imm":
+        cnt = ops[2][1]
+        src = rd(ops[1])
+        if mn in ("vpsrldq", "vpslldq"):
+            out = 0
+            for base in range(0, total, 128):
+                half = (src >> base) & ((1 << 128) - 1)
+                if mn == "vpsrldq":
+                    half = half >> (cnt * 8) if cnt < 16 else 0
+                else:
+                    half = (half << (cnt * 8)) & ((1 << 128) - 1) \
+                        if cnt < 16 else 0
+                out |= half << base
+            wr(ops[0], out)
+            return None
+        lane = 16 if mn.endswith("w") else 32 if mn.endswith("d") \
+            else 64
+        lanes = _r25c_lanes(src, lane, total)
+        out = []
+        for v in lanes:
+            if "psll" in mn:
+                out.append(v << cnt if cnt < lane else 0)
+            elif "psra" in mn:
+                out.append(_r25c_sx_lane(v, lane) >> cnt
+                           if cnt < lane else
+                           -1 if _r25c_sx_lane(v, lane) < 0 else 0)
+            else:
+                out.append(v >> cnt if cnt < lane else 0)
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn in ("vpsrlw", "vpsrld", "vpsrlq", "vpsraw", "vpsrad",
+              "vpsllw", "vpslld", "vpsllq"):
+        cnt = rd(ops[2]) & 0xFFFFFFFFFFFFFFFF
+        lane = 16 if mn.endswith("w") else 32 if mn.endswith("d") \
+            else 64
+        lanes = _r25c_lanes(rd(ops[1]), lane, total)
+        out = []
+        for v in lanes:
+            if "psll" in mn:
+                out.append(v << cnt if cnt < lane else 0)
+            elif "psra" in mn:
+                out.append(_r25c_sx_lane(v, lane) >> cnt
+                           if cnt < lane else
+                           -1 if _r25c_sx_lane(v, lane) < 0 else 0)
+            else:
+                out.append(v >> cnt if cnt < lane else 0)
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn in ("vpshufd", "vpshufhw", "vpshuflw"):
+        imm = ops[2][1]
+        src = rd(ops[1])
+        out = []
+        if mn == "vpshufd":
+            for base in range(0, total, 128):
+                lanes = _r25c_lanes(src >> base, 32, 128)
+                out += [lanes[(imm >> (2 * k)) & 3]
+                        for k in range(4)]
+            wr(ops[0], _r25c_pack(out, 32))
+        else:
+            for base in range(0, total, 128):
+                lanes = _r25c_lanes(src >> base, 16, 128)
+                if mn == "vpshufhw":
+                    out += lanes[:4] + [lanes[4 + ((imm >> (2 * k))
+                                                    & 3)]
+                                        for k in range(4)]
+                else:
+                    out += [lanes[(imm >> (2 * k)) & 3]
+                            for k in range(4)] + lanes[4:]
+            wr(ops[0], _r25c_pack(out, 16))
+        return None
+    if mn == "vpalignr":
+        imm = ops[3][1]
+        out = 0
+        for base in range(0, total, 128):
+            a = (rd(ops[1]) >> base) & ((1 << 128) - 1)
+            b = (rd(ops[2]) >> base) & ((1 << 128) - 1)
+            concat = (a << 128) | b
+            half = (concat >> (imm * 8)) & ((1 << 128) - 1) \
+                if imm < 32 else 0
+            out |= half << base
+        wr(ops[0], out)
+        return None
+    if mn.startswith("vpmovsx") or mn.startswith("vpmovzx"):
+        signed = "sx" in mn
+        src_lane = {"bw": 8, "bd": 8, "bq": 8, "wd": 16,
+                    "wq": 16, "dq": 32}[mn[-2:]]
+        dst_lane = {"bw": 16, "bd": 32, "bq": 64, "wd": 32,
+                    "wq": 64, "dq": 64}[mn[-2:]]
+        count = total // dst_lane
+        src = _r25c_lanes(rd(ops[1]), src_lane, count * src_lane)
+        out = [(_r25c_sx_lane(v, src_lane) if signed else v)
+               & ((1 << dst_lane) - 1) for v in src]
+        wr(ops[0], _r25c_pack(out, dst_lane))
+        return None
+    if mn in ("vpabsb", "vpabsw", "vpabsd"):
+        lane = {"vpabsb": 8, "vpabsw": 16, "vpabsd": 32}[mn]
+        lanes = _r25c_lanes(rd(ops[1]), lane, total)
+        wr(ops[0], _r25c_pack(
+            [abs(_r25c_sx_lane(v, lane)) for v in lanes], lane))
+        return None
+    if mn == "vphminposuw":
+        lanes = _r25c_lanes(rd(ops[1]), 16, 128)
+        idx = min(range(8), key=lambda k: lanes[k])
+        wr(ops[0], lanes[idx] | (idx << 16))
+        return None
+    if mn.startswith(("vpack", "vpunpck")):
+        return _r26c_exec_vpack(sim, insn, rd, wr)
+    if mn in ("vphaddw", "vphaddd", "vphaddsw", "vphsubw",
+              "vphsubd", "vphsubsw", "vpmaddubsw", "vpmulhrsw",
+              "vpsignb", "vpsignw", "vpsignd", "vpshufb"):
+        return _r26c_exec_vssse3(sim, insn, rd, wr)
+    # 一般二元整數 lane 運算
+    _lane_map = {}
+    for _suf, _lane in (("b", 8), ("w", 16), ("d", 32), ("q", 64)):
+        for _base in ("vpadd", "vpsub", "vpcmpeq", "vpcmpgt",
+                      "vpmin", "vpmax"):
+            _lane_map[_base + _suf] = _lane
+    _lane_map.update({
+        "vpaddsb": 8, "vpaddsw": 16, "vpaddusb": 8,
+        "vpaddusw": 16, "vpsubsb": 8, "vpsubsw": 16,
+        "vpsubusb": 8, "vpsubusw": 16, "vpmullw": 16,
+        "vpmulld": 32, "vpmulhw": 16, "vpmulhuw": 16,
+        "vpmuludq": 64, "vpmuldq": 64, "vpmaddwd": 32,
+        "vpsadbw": 64, "vpavgb": 8, "vpavgw": 16,
+        "vpminsb": 8, "vpminsd": 32, "vpminuw": 16,
+        "vpminud": 32, "vpmaxsb": 8, "vpmaxsd": 32,
+        "vpmaxuw": 16, "vpmaxud": 32, "vpminub": 8,
+        "vpminsw": 16, "vpmaxub": 8, "vpmaxsw": 16,
+    })
+    if mn in ("vpand", "vpandn", "vpor", "vpxor"):
+        a, b = rd(ops[1]), rd(ops[2])
+        r = {"vpand": a & b, "vpandn": (~a) & b,
+             "vpor": a | b, "vpxor": a ^ b}[mn]
+        wr(ops[0], r & ((1 << total) - 1))
+        return None
+    if mn not in _lane_map:
+        return f"{mn} 未模擬（AVX 子集外，明標）"
+    lane = _lane_map[mn]
+    la = _r25c_lanes(rd(ops[1]), lane, total)
+    lb = _r25c_lanes(rd(ops[2]), lane, total)
+    out = []
+    for x, y in zip(la, lb):
+        sx, sy = _r25c_sx_lane(x, lane), _r25c_sx_lane(y, lane)
+        if mn in ("vpaddsb", "vpaddsw"):
+            r = _r25c_sat(sx + sy, lane, True)
+        elif mn in ("vpaddusb", "vpaddusw"):
+            r = _r25c_sat(x + y, lane, False)
+        elif mn in ("vpsubsb", "vpsubsw"):
+            r = _r25c_sat(sx - sy, lane, True)
+        elif mn in ("vpsubusb", "vpsubusw"):
+            r = _r25c_sat(x - y, lane, False)
+        elif mn.startswith("vpadd"):
+            r = x + y
+        elif mn.startswith("vpsub"):
+            r = x - y
+        elif mn.startswith("vpcmpeq"):
+            r = (1 << lane) - 1 if x == y else 0
+        elif mn.startswith("vpcmpgt"):
+            r = (1 << lane) - 1 if sx > sy else 0
+        elif mn.startswith("vpmin"):
+            signed = mn in ("vpminsb", "vpminsd", "vpminsw")
+            r = min(sx, sy) if signed else min(x, y)
+        elif mn.startswith("vpmax"):
+            signed = mn in ("vpmaxsb", "vpmaxsd", "vpmaxsw")
+            r = max(sx, sy) if signed else max(x, y)
+        elif mn in ("vpmullw", "vpmulld"):
+            r = sx * sy
+        elif mn == "vpmulhw":
+            r = (sx * sy) >> 16
+        elif mn == "vpmulhuw":
+            r = (x * y) >> 16
+        elif mn == "vpmuludq":
+            r = (x & 0xFFFFFFFF) * (y & 0xFFFFFFFF)
+        elif mn == "vpmuldq":
+            r = _r25c_sx_lane(x & 0xFFFFFFFF, 32) \
+                * _r25c_sx_lane(y & 0xFFFFFFFF, 32)
+        elif mn == "vpavgb" or mn == "vpavgw":
+            r = (x + y + 1) >> 1
+        else:
+            r = 0
+        out.append(r & ((1 << lane) - 1))
+    if mn == "vpmaddwd":
+        wa = _r25c_lanes(rd(ops[1]), 16, total)
+        wb = _r25c_lanes(rd(ops[2]), 16, total)
+        out = []
+        for k in range(0, len(wa), 2):
+            r = _r25c_sx_lane(wa[k], 16) * _r25c_sx_lane(wb[k], 16) \
+                + _r25c_sx_lane(wa[k + 1], 16) \
+                * _r25c_sx_lane(wb[k + 1], 16)
+            out.append(r & 0xFFFFFFFF)
+        wr(ops[0], _r25c_pack(out, 32))
+        return None
+    if mn == "vpsadbw":
+        ba = _r25c_lanes(rd(ops[1]), 8, total)
+        bb = _r25c_lanes(rd(ops[2]), 8, total)
+        out = []
+        for k in range(0, len(ba), 8):
+            out.append(sum(abs(ba[k + j] - bb[k + j])
+                           for j in range(8)))
+        wr(ops[0], _r25c_pack(out, 64))
+        return None
+    wr(ops[0], _r25c_pack(out, lane))
+    return None
+
+
+def _r26c_exec_vpack(sim, insn, rd, wr):
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    total = ops[0][2]
+    if mn.startswith("vpack"):
+        src_lane = 16 if mn in ("vpacksswb", "vpackuswb") else 32
+        dst_lane = src_lane // 2
+        signed_src = True
+        unsigned_dst = mn in ("vpackuswb", "vpackusdw")
+        out = []
+        for base in range(0, total, 128):
+            for src_op in (ops[1], ops[2]):
+                lanes = _r25c_lanes(rd(src_op) >> base, src_lane, 128)
+                for v in lanes:
+                    sv = _r25c_sx_lane(v, src_lane)
+                    out.append(_r25c_sat(sv, dst_lane,
+                                         not unsigned_dst))
+        wr(ops[0], _r25c_pack(out, dst_lane))
+        return None
+    lane = {"vpunpcklbw": 8, "vpunpckhbw": 8, "vpunpcklwd": 16,
+            "vpunpckhwd": 16, "vpunpckldq": 32, "vpunpckhdq": 32,
+            "vpunpcklqdq": 64, "vpunpckhqdq": 64}[mn]
+    high = "punpckh" in mn
+    out = []
+    for base in range(0, total, 128):
+        la = _r25c_lanes(rd(ops[1]) >> base, lane, 128)
+        lb = _r25c_lanes(rd(ops[2]) >> base, lane, 128)
+        half = len(la) // 2
+        start = half if high else 0
+        for k in range(start, start + half):
+            out += [la[k], lb[k]]
+    wr(ops[0], _r25c_pack(out, lane))
+    return None
+
+
+def _r26c_exec_vssse3(sim, insn, rd, wr):
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    total = ops[0][2]
+    if mn == "vpshufb":
+        out = []
+        for base in range(0, total, 128):
+            src = _r25c_lanes(rd(ops[1]) >> base, 8, 128)
+            idx = _r25c_lanes(rd(ops[2]) >> base, 8, 128)
+            out += [0 if i & 0x80 else src[i & 15] for i in idx]
+        wr(ops[0], _r25c_pack(out, 8))
+        return None
+    if mn.startswith("vpsign"):
+        lane = {"vpsignb": 8, "vpsignw": 16, "vpsignd": 32}[mn]
+        la = _r25c_lanes(rd(ops[1]), lane, total)
+        lb = _r25c_lanes(rd(ops[2]), lane, total)
+        out = []
+        for x, y in zip(la, lb):
+            sy = _r25c_sx_lane(y, lane)
+            r = 0 if sy == 0 else -_r25c_sx_lane(x, lane) \
+                if sy < 0 else _r25c_sx_lane(x, lane)
+            out.append(r & ((1 << lane) - 1))
+        wr(ops[0], _r25c_pack(out, lane))
+        return None
+    if mn == "vpmaddubsw":
+        ba = _r25c_lanes(rd(ops[1]), 8, total)
+        bb = _r25c_lanes(rd(ops[2]), 8, total)
+        out = []
+        for k in range(0, len(ba), 2):
+            r = ba[k] * _r25c_sx_lane(bb[k], 8) \
+                + ba[k + 1] * _r25c_sx_lane(bb[k + 1], 8)
+            out.append(_r25c_sat(r, 16, True))
+        wr(ops[0], _r25c_pack(out, 16))
+        return None
+    if mn == "vpmulhrsw":
+        wa = _r25c_lanes(rd(ops[1]), 16, total)
+        wb = _r25c_lanes(rd(ops[2]), 16, total)
+        out = [((_r25c_sx_lane(x, 16) * _r25c_sx_lane(y, 16)
+                 + 0x4000) >> 15) & 0xFFFF
+               for x, y in zip(wa, wb)]
+        wr(ops[0], _r25c_pack(out, 16))
+        return None
+    # phadd/phsub：逐 128 位元半部配對
+    lane = 16 if mn.endswith(("w", "sw")) else 32
+    sat = mn.endswith("sw")
+    out = []
+    for base in range(0, total, 128):
+        for src_op in (ops[1], ops[2]):
+            lanes = _r25c_lanes(rd(src_op) >> base, lane, 128)
+            for k in range(0, len(lanes), 2):
+                x = _r25c_sx_lane(lanes[k], lane)
+                y = _r25c_sx_lane(lanes[k + 1], lane)
+                r = x + y if "phadd" in mn else x - y
+                out.append(_r25c_sat(r, lane, True) if sat
+                           else r & ((1 << lane) - 1))
+    wr(ops[0], _r25c_pack(out, lane))
+    return None
+
+
+
+# ── AES / PCLMULQDQ（legacy SSE 與 VEX 共用）────────────────────
+
+def _r26c_aes_sboxes():
+    """GF(2^8) 求逆 + affine 產生 S-box/InvS-box（不抄表）。"""
+    def gf_mul(a, b):
+        r = 0
+        for _ in range(8):
+            if b & 1:
+                r ^= a
+            a = ((a << 1) ^ (0x1B if a & 0x80 else 0)) & 0xFF
+            b >>= 1
+        return r
+
+    def gf_inv(a):
+        if a == 0:
+            return 0
+        r = 1
+        for _ in range(254):
+            r = gf_mul(r, a)
+        return r
+    sbox = []
+    for a in range(256):
+        inv = gf_inv(a)
+        s = inv
+        for shift in (1, 2, 3, 4):
+            s ^= ((inv << shift) | (inv >> (8 - shift))) & 0xFF
+        sbox.append((s ^ 0x63) & 0xFF)
+    inv_sbox = [0] * 256
+    for i, v in enumerate(sbox):
+        inv_sbox[v] = i
+    return sbox, inv_sbox, gf_mul
+
+
+_R26C_AES_SBOX, _R26C_AES_INV_SBOX, _R26C_GF_MUL = \
+    _r26c_aes_sboxes()
+
+
+def _r26c_aes_mix(state, inverse=False):
+    out = [0] * 16
+    coeffs = (14, 11, 13, 9) if inverse else (2, 3, 1, 1)
+    for col in range(4):
+        a = state[col * 4:col * 4 + 4]
+        for row in range(4):
+            out[col * 4 + row] = (
+                _R26C_GF_MUL(coeffs[(0 - row) % 4], a[0])
+                ^ _R26C_GF_MUL(coeffs[(1 - row) % 4], a[1])
+                ^ _R26C_GF_MUL(coeffs[(2 - row) % 4], a[2])
+                ^ _R26C_GF_MUL(coeffs[(3 - row) % 4], a[3]))
+    return out
+
+
+def _r26c_exec_aes(sim, insn, rd, wr):
+    """AES/PCLMULQDQ 模擬；legacy 2op 與 VEX 3op 共用。"""
+    mn = insn["mnemonic"].lstrip("v")
+    ops = insn["operands"]
+    if mn == "pclmulqdq":
+        imm = ops[-1][1]
+        a = rd(ops[1] if len(ops) == 4 else ops[0])
+        b = rd(ops[-2])
+        x = (a >> 64) & 0xFFFFFFFFFFFFFFFF if imm & 0x01 \
+            else a & 0xFFFFFFFFFFFFFFFF
+        y = (b >> 64) & 0xFFFFFFFFFFFFFFFF if imm & 0x10 \
+            else b & 0xFFFFFFFFFFFFFFFF
+        r = 0
+        for k in range(64):
+            if (y >> k) & 1:
+                r ^= x << k
+        wr(ops[0], r & ((1 << 128) - 1))
+        return None
+    if mn == "aeskeygenassist":
+        src = rd(ops[-2])
+        imm = ops[-1][1] & 0xFF
+        words = _r25c_lanes(src, 32, 128)
+        # RotWord/SubWord of word3、SubWord of word1，rcon 進低位
+        def sub_word(w):
+            return sum(_R26C_AES_SBOX[(w >> (8 * k)) & 0xFF]
+                       << (8 * k) for k in range(4))
+        rot = ((words[3] >> 8) | (words[3] << 24)) & 0xFFFFFFFF
+        out = [sub_word(rot) ^ imm, sub_word(words[3]),
+               sub_word(words[1]), sub_word(words[1])]
+        wr(ops[0], _r25c_pack(out, 32))
+        return None
+    if mn == "aesimc":
+        state = list((rd(ops[-1]) & ((1 << 128) - 1))
+                     .to_bytes(16, "little"))
+        out = _r26c_aes_mix(state, inverse=True)
+        wr(ops[0], int.from_bytes(bytes(out), "little"))
+        return None
+    # aesenc/aesenclast/aesdec/aesdeclast
+    state_val = rd(ops[1]) if len(ops) == 3 else rd(ops[0])
+    key_val = rd(ops[2]) if len(ops) == 3 else rd(ops[1])
+    state = list((state_val & ((1 << 128) - 1))
+                 .to_bytes(16, "little"))
+    if mn in ("aesenc", "aesenclast"):
+        # ShiftRows：row r 左旋 r（column-major 佈局）
+        shifted = [0] * 16
+        for col in range(4):
+            for row in range(4):
+                shifted[col * 4 + row] = \
+                    state[((col + row) % 4) * 4 + row]
+        state = [_R26C_AES_SBOX[b] for b in shifted]
+        if mn == "aesenc":
+            state = _r26c_aes_mix(state)
+    else:
+        shifted = [0] * 16
+        for col in range(4):
+            for row in range(4):
+                shifted[col * 4 + row] = \
+                    state[((col - row) % 4) * 4 + row]
+        state = [_R26C_AES_INV_SBOX[b] for b in shifted]
+        if mn == "aesdec":
+            state = _r26c_aes_mix(state, inverse=True)
+    result = int.from_bytes(bytes(state), "little") \
+        ^ (key_val & ((1 << 128) - 1))
+    wr(ops[0], result)
+    return None
+
+# ── SEH x86 靜態掃描 + SafeSEH / load config ────────────────────
+
+def parse_load_config(data: bytes) -> Dict[str, Any]:
+    """解析 IMAGE_LOAD_CONFIG_DIRECTORY（目錄 10）常用欄位。
+
+    PE32：SecurityCookie +60、SEHandlerTable +64、SEHandlerCount
+    +68、GuardCFCheckFunctionPointer +72、GuardFlags +88（依
+    結構大小守衛，短結構回 None 明標）。PE32+：SecurityCookie
+    +88、SEHandlerTable +96、SEHandlerCount +104、GuardCFCheck
+    +112、GuardFlags +144。只靜態解析，不執行樣本。
+    """
+    pe = parse_pe64(data)
+    out: Dict[str, Any] = {"is64": pe["is64"], "present": False,
+                           "size": 0, "security_cookie_va": None,
+                           "seh_table_va": None, "seh_count": None,
+                           "guard_cf_check_va": None,
+                           "guard_flags": None, "note": ""}
+    dirs = pe["directories"]
+    if len(dirs) <= 10 or not dirs[10]["rva"]:
+        out["note"] = "無 load config 目錄"
+        return out
+    off = _r24b_pe64_va_to_offset(
+        pe, data, pe["image_base"] + dirs[10]["rva"])
+    if off is None:
+        out["note"] = "load config RVA 不在區段 raw 範圍"
+        return out
+    size = u32(data, off) if off + 4 <= len(data) else 0
+    out["present"] = True
+    out["size"] = size
+    limit = min(off + max(size, 0), len(data))
+
+    def rd32(rel):
+        return u32(data, off + rel) if off + rel + 4 <= limit \
+            else None
+
+    def rd64(rel):
+        return struct.unpack_from("<Q", data, off + rel)[0] \
+            if off + rel + 8 <= limit else None
+
+    if pe["is64"]:
+        out["security_cookie_va"] = rd64(88)
+        out["seh_table_va"] = rd64(96)
+        out["seh_count"] = rd64(104)
+        out["guard_cf_check_va"] = rd64(112)
+        out["guard_flags"] = rd32(144)
+    else:
+        out["security_cookie_va"] = rd32(60)
+        out["seh_table_va"] = rd32(64)
+        out["seh_count"] = rd32(68)
+        out["guard_cf_check_va"] = rd32(72)
+        out["guard_flags"] = rd32(88)
+    return out
+
+
+def scan_seh_x86(data: bytes, max_sites: int = 4096
+                 ) -> Dict[str, Any]:
+    """靜態掃描 PE32 可執行區段的 fs:[0] SEH chain 樣式。
+
+    線性解碼（指令邊界假設連續，含資料誤判可能，明標）辨識：
+    install（mov fs:[0], reg/esp）、remove（pop fs:[0] /
+    mov fs:[0], reg 且前文為還原樣式）、read（mov reg, fs:[0]）、
+    push_prev（push fs:[0]）。install 站點往回 8 條找 push imm
+    handler 候選（落在可執行區段才採計）。SafeSEH 表由 load
+    config 讀出 handler RVA 清單。只靜態分析，不執行。
+    """
+    pe = parse_pe64(data)
+    if pe["is64"]:
+        raise ValueError("scan_seh_x86 僅適用 PE32；x64 請用 "
+                         "parse_pdata（.pdata）")
+    exec_ranges = [(s["va"], s["va"] + max(s["virtual_size"],
+                                           s["raw_size"]))
+                   for s in pe["sections"] if s["executable"]]
+
+    def in_exec(va):
+        return any(a <= va < b for a, b in exec_ranges)
+
+    sites: List[Dict[str, Any]] = []
+    counts = {"install": 0, "remove": 0, "read": 0, "push_prev": 0}
+    scanned = 0
+    for s in pe["sections"]:
+        if not s["executable"] or not s["raw_size"]:
+            continue
+        blob = data[s["raw_ptr"]:s["raw_ptr"] + s["raw_size"]]
+        base_va = s["va"]
+        recent: List[Dict[str, Any]] = []
+        off = 0
+        while off < len(blob):
+            insn = _r24b_decode(blob[off:off + 15], base_va + off,
+                                mode64=False)
+            scanned += 1
+            mn = insn["mnemonic"]
+            ops = insn["operands"]
+            kind = None
+            handler = None
+            if insn.get("seg") == "fs" and ops:
+                def is_fs0(op):
+                    return op[0] == "mem" and op[2] is None \
+                        and op[3] is None and op[5] == 0
+                if mn == "mov" and len(ops) == 2 and is_fs0(ops[0]):
+                    kind = "install"
+                    for prev in reversed(recent[-8:]):
+                        if prev["mnemonic"] == "push" \
+                                and prev["operands"] \
+                                and prev["operands"][0][0] == "imm":
+                            cand = prev["operands"][0][1] \
+                                & 0xFFFFFFFF
+                            if in_exec(cand):
+                                handler = cand
+                                break
+                elif mn == "mov" and len(ops) == 2 \
+                        and is_fs0(ops[1]):
+                    kind = "read"
+                elif mn == "push" and is_fs0(ops[0]):
+                    kind = "push_prev"
+                elif mn == "pop" and is_fs0(ops[0]):
+                    kind = "remove"
+            if kind:
+                counts[kind] += 1
+                if len(sites) < max_sites:
+                    sites.append({
+                        "va": base_va + off, "kind": kind,
+                        "mnemonic": mn, "op_str": insn["op_str"],
+                        "bytes": insn["bytes"],
+                        "handler_candidate": handler,
+                        "section": s["name"],
+                    })
+            recent.append(insn)
+            if len(recent) > 16:
+                recent.pop(0)
+            off += max(1, insn["size"])
+    lc = parse_load_config(data)
+    safeseh: List[int] = []
+    if lc.get("seh_table_va") and lc.get("seh_count"):
+        table_va = lc["seh_table_va"]
+        count = min(int(lc["seh_count"]), 65536)
+        off = _r24b_pe64_va_to_offset(pe, data, table_va)
+        if off is not None:
+            for k in range(count):
+                if off + 4 * k + 4 > len(data):
+                    break
+                safeseh.append(u32(data, off + 4 * k))
+    handlers = sorted({s["handler_candidate"] for s in sites
+                       if s["handler_candidate"]})
+    return {
+        "is64": False, "image_base": pe["image_base"],
+        "scanned_insns": scanned, "counts": counts,
+        "sites": sites, "handler_candidates": handlers,
+        "load_config": lc, "safeseh_handler_rvas": safeseh,
+        "note": "線性掃描 fs:[0] 樣式（含資料誤判可能，明標）；"
+                "handler 候選為 install 前 push imm 且落在"
+                "可執行區段者（推定）；只靜態分析，不執行樣本",
+    }
+
+
+# ── x64 .pdata / RUNTIME_FUNCTION / UNWIND_INFO ─────────────────
+
+_R26C_UWOP_NAMES = {
+    0: "UWOP_PUSH_NONVOL", 1: "UWOP_ALLOC_LARGE",
+    2: "UWOP_ALLOC_SMALL", 3: "UWOP_SET_FPREG",
+    4: "UWOP_SAVE_NONVOL", 5: "UWOP_SAVE_NONVOL_FAR",
+    6: "UWOP_EPILOG", 7: "UWOP_SPARE",
+    8: "UWOP_SAVE_XMM128", 9: "UWOP_SAVE_XMM128_FAR",
+    10: "UWOP_PUSH_MACHFRAME",
+}
+_R26C_REG64_NAMES = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp",
+                     "rsi", "rdi", "r8", "r9", "r10", "r11",
+                     "r12", "r13", "r14", "r15"]
+
+
+def _r26c_parse_unwind_info(data, pe, unwind_rva):
+    """解析 UNWIND_INFO；回傳 dict 或 None（範圍外/截斷）。"""
+    off = _r24b_pe64_va_to_offset(pe, data,
+                                  pe["image_base"] + unwind_rva)
+    if off is None or off + 4 > len(data):
+        return None
+    ver_flags = data[off]
+    version = ver_flags & 7
+    flags = ver_flags >> 3
+    size_prolog = data[off + 1]
+    count_codes = data[off + 2]
+    frame_reg = data[off + 3] & 15
+    frame_off = (data[off + 3] >> 4) & 15
+    codes = []
+    stack_alloc = 0
+    saved_regs: List[str] = []
+    saved_xmm: List[int] = []
+    pos = off + 4
+    idx = 0
+    while idx < count_codes:
+        if pos + 2 > len(data):
+            break
+        code_off = data[pos]
+        op = data[pos + 1] & 15
+        op_info = (data[pos + 1] >> 4) & 15
+        entry = {"code_offset": code_off, "op": op,
+                 "op_name": _R26C_UWOP_NAMES.get(op, f"UWOP_{op}"),
+                 "op_info": op_info}
+        slots = 1
+        if op == 0:  # PUSH_NONVOL
+            entry["reg"] = _R26C_REG64_NAMES[op_info]
+            saved_regs.append(entry["reg"])
+            stack_alloc += 8
+        elif op == 1:  # ALLOC_LARGE
+            if op_info == 0:
+                if pos + 4 <= len(data):
+                    alloc = u16(data, pos + 2) * 8
+                    slots = 2
+                else:
+                    alloc = 0
+            else:
+                if pos + 6 <= len(data):
+                    alloc = u32(data, pos + 2)
+                    slots = 3
+                else:
+                    alloc = 0
+            entry["alloc"] = alloc
+            stack_alloc += alloc
+        elif op == 2:  # ALLOC_SMALL
+            alloc = op_info * 8 + 8
+            entry["alloc"] = alloc
+            stack_alloc += alloc
+        elif op == 3:  # SET_FPREG
+            entry["reg"] = _R26C_REG64_NAMES[frame_reg]
+        elif op == 4:  # SAVE_NONVOL
+            entry["reg"] = _R26C_REG64_NAMES[op_info]
+            if pos + 4 <= len(data):
+                entry["stack_offset"] = u16(data, pos + 2) * 8
+            slots = 2
+            saved_regs.append(entry["reg"])
+        elif op == 5:  # SAVE_NONVOL_FAR
+            entry["reg"] = _R26C_REG64_NAMES[op_info]
+            if pos + 6 <= len(data):
+                entry["stack_offset"] = u32(data, pos + 2)
+            slots = 3
+            saved_regs.append(entry["reg"])
+        elif op == 8:  # SAVE_XMM128
+            entry["xmm"] = op_info
+            if pos + 4 <= len(data):
+                entry["stack_offset"] = u16(data, pos + 2) * 16
+            slots = 2
+            saved_xmm.append(op_info)
+        elif op == 9:  # SAVE_XMM128_FAR
+            entry["xmm"] = op_info
+            if pos + 6 <= len(data):
+                entry["stack_offset"] = u32(data, pos + 2)
+            slots = 3
+            saved_xmm.append(op_info)
+        elif op == 10:  # PUSH_MACHFRAME
+            entry["error_code"] = bool(op_info)
+            stack_alloc += 40 if op_info else 32
+        codes.append(entry)
+        pos += 2 * slots
+        idx += slots
+    # unwind code 陣列以偶數槽對齊
+    tail = off + 4 + ((count_codes + 1) & ~1) * 2
+    handler_rva = None
+    chained = None
+    if flags & 0x4:  # UNW_FLAG_CHAININFO
+        if tail + 12 <= len(data):
+            chained = {
+                "begin_rva": u32(data, tail),
+                "end_rva": u32(data, tail + 4),
+                "unwind_rva": u32(data, tail + 8),
+            }
+    elif flags & 0x3:  # EHANDLER | UHANDLER
+        if tail + 4 <= len(data):
+            handler_rva = u32(data, tail)
+    return {
+        "version": version, "flags": flags,
+        "flag_names": [n for bit, n in (
+            (1, "UNW_FLAG_EHANDLER"), (2, "UNW_FLAG_UHANDLER"),
+            (4, "UNW_FLAG_CHAININFO")) if flags & bit],
+        "size_of_prolog": size_prolog,
+        "count_of_codes": count_codes,
+        "frame_register": _R26C_REG64_NAMES[frame_reg]
+        if frame_reg else None,
+        "frame_offset": frame_off * 16,
+        "codes": codes, "stack_alloc": stack_alloc,
+        "saved_regs": saved_regs, "saved_xmm": saved_xmm,
+        "handler_rva": handler_rva,
+        "handler_va": pe["image_base"] + handler_rva
+        if handler_rva else None,
+        "chained": chained,
+    }
+
+
+def parse_pdata(data: bytes, max_entries: int = 100000
+                ) -> Dict[str, Any]:
+    """解析 x64 exception directory（.pdata）RUNTIME_FUNCTION 表。
+
+    每筆 12B：BeginAddress/EndAddress/UnwindInfoAddress（RVA）。
+    附 UNWIND_INFO 解析（prolog 大小、unwind codes、handler、
+    chained、堆疊配置推算）。只靜態解析，不執行樣本、不做真
+    unwind。PE32 明標拒絕（請用 scan_seh_x86）。
+    """
+    pe = parse_pe64(data)
+    if not pe["is64"]:
+        raise ValueError("此檔為 PE32（32 位元），無 .pdata；"
+                         "SEH 請用 scan_seh_x86（fs:[0] 掃描）")
+    dirs = pe["directories"]
+    out: Dict[str, Any] = {
+        "is64": True, "image_base": pe["image_base"],
+        "present": False, "entries": [], "count": 0,
+        "with_handler": 0, "chained": 0,
+        "unwind_op_histogram": {}, "load_config": None,
+        "note": ".pdata 靜態解析（RUNTIME_FUNCTION/UNWIND_INFO），"
+                "不做真 unwind 執行；只靜態分析，不執行樣本",
+    }
+    out["load_config"] = parse_load_config(data)
+    if len(dirs) <= 3 or not dirs[3]["rva"] or not dirs[3]["size"]:
+        out["note"] += "；無 exception directory"
+        return out
+    off = _r24b_pe64_va_to_offset(
+        pe, data, pe["image_base"] + dirs[3]["rva"])
+    if off is None:
+        out["note"] += "；exception directory RVA 不在 raw 範圍"
+        return out
+    out["present"] = True
+    out["directory_rva"] = dirs[3]["rva"]
+    out["directory_size"] = dirs[3]["size"]
+    n = min(dirs[3]["size"] // 12, max_entries)
+    hist: Dict[str, int] = {}
+    for k in range(n):
+        o = off + k * 12
+        if o + 12 > len(data):
+            break
+        begin, end, unwind = struct.unpack_from("<III", data, o)
+        if begin == 0 and end == 0 and unwind == 0:
+            continue
+        info = _r26c_parse_unwind_info(data, pe, unwind) \
+            if unwind else None
+        entry = {
+            "begin_rva": begin, "end_rva": end,
+            "begin_va": pe["image_base"] + begin,
+            "end_va": pe["image_base"] + end,
+            "size": end - begin if end > begin else 0,
+            "unwind_rva": unwind, "unwind": info,
+        }
+        if info:
+            if info["handler_rva"]:
+                out["with_handler"] += 1
+            if info["chained"]:
+                out["chained"] += 1
+            for c in info["codes"]:
+                hist[c["op_name"]] = hist.get(c["op_name"], 0) + 1
+        out["entries"].append(entry)
+    out["count"] = len(out["entries"])
+    out["unwind_op_histogram"] = hist
+    return out
+
+
+def find_runtime_function(pdata: Dict[str, Any], va_or_rva: int,
+                          image_base: Optional[int] = None):
+    """在 parse_pdata 結果中找涵蓋 VA/RVA 的 RUNTIME_FUNCTION。"""
+    base = image_base if image_base is not None \
+        else pdata.get("image_base", 0)
+    rva = va_or_rva - base if va_or_rva >= base else va_or_rva
+    for e in pdata.get("entries", []):
+        if e["begin_rva"] <= rva < e["end_rva"]:
+            return e
+    return None
+
+
+def seh_info_for_pe_data(data: bytes) -> Dict[str, Any]:
+    """SEH 總覽：PE32 fs:[0] 掃描+SafeSEH；PE32+ .pdata 解析。"""
+    pe = parse_pe64(data)
+    if pe["is64"]:
+        result = parse_pdata(data)
+        result["kind"] = "x64_pdata"
+        return result
+    result = scan_seh_x86(data)
+    result["kind"] = "x86_fs_chain"
+    return result
+
+
+def format_seh_info(result: Dict[str, Any],
+                    max_shown: int = 64) -> str:
+    """SEH 總覽繁中文字輸出（x86 fs chain / x64 .pdata）。"""
+    lines = []
+    if result.get("kind") == "x64_pdata" or result.get("is64"):
+        lines.append("== SEH x64 .pdata / RUNTIME_FUNCTION 解析 ==")
+        lines.append(result["note"])
+        lines.append(
+            f"ImageBase=0x{result['image_base']:x}、"
+            f"RUNTIME_FUNCTION {result['count']} 筆、"
+            f"含 handler {result['with_handler']}、"
+            f"chained {result['chained']}")
+        if result.get("unwind_op_histogram"):
+            lines.append("unwind op 分布: " + ", ".join(
+                f"{k}={v}" for k, v in sorted(
+                    result["unwind_op_histogram"].items(),
+                    key=lambda kv: -kv[1])))
+        lc = result.get("load_config") or {}
+        if lc.get("present"):
+            lines.append(
+                f"load config: size={lc['size']}、"
+                f"cookie={lc['security_cookie_va']}、"
+                f"guard_flags={lc['guard_flags']}")
+        for e in result["entries"][:max_shown]:
+            info = e.get("unwind") or {}
+            handler = info.get("handler_va")
+            lines.append(
+                f"  0x{e['begin_va']:x}-0x{e['end_va']:x} "
+                f"({e['size']}B) prolog={info.get('size_of_prolog')}"
+                f" codes={info.get('count_of_codes')}"
+                f" stack_alloc={info.get('stack_alloc')}"
+                f" saved={info.get('saved_regs')}"
+                f" xmm={info.get('saved_xmm')}"
+                + (f" handler=0x{handler:x}" if handler else "")
+                + (" chained" if info.get("chained") else ""))
+        if result["count"] > max_shown:
+            lines.append(f"…（僅顯示前 {max_shown} 筆，"
+                         f"共 {result['count']} 筆）")
+        return "\n".join(lines)
+    lines.append("== SEH x86 fs:[0] chain 靜態掃描 ==")
+    lines.append(result["note"])
+    c = result["counts"]
+    lines.append(
+        f"ImageBase=0x{result['image_base']:x}、線性掃描 "
+        f"{result['scanned_insns']} 條、install={c['install']}、"
+        f"remove={c['remove']}、read={c['read']}、"
+        f"push_prev={c['push_prev']}、handler 候選 "
+        f"{len(result['handler_candidates'])}、SafeSEH 表 "
+        f"{len(result['safeseh_handler_rvas'])} 筆")
+    for s in result["sites"][:max_shown]:
+        handler = s.get("handler_candidate")
+        lines.append(
+            f"  0x{s['va']:08x} [{s['kind']}] {s['mnemonic']} "
+            f"{s['op_str']}"
+            + (f" handler≈0x{handler:08x}（推定）"
+               if handler else ""))
+    if len(result["sites"]) > max_shown:
+        lines.append(f"…（僅顯示前 {max_shown} 站點，"
+                     f"共 {len(result['sites'])}）")
+    if result["safeseh_handler_rvas"]:
+        lines.append("SafeSEH handler RVA: " + ", ".join(
+            f"0x{r:x}" for r in result["safeseh_handler_rvas"][:32]))
+    return "\n".join(lines)
+
+
+def _r26c_exception_code(mnemonic: str, note: str) -> int:
+    """fault -> NTSTATUS 例外碼推定（明標）。"""
+    if "除以零" in note or mnemonic in ("div", "idiv"):
+        return 0xC0000094  # STATUS_INTEGER_DIVIDE_BY_ZERO
+    if mnemonic == "int3":
+        return 0x80000003  # STATUS_BREAKPOINT
+    if mnemonic == "ud2":
+        return 0xC000001D  # STATUS_ILLEGAL_INSTRUCTION
+    if "溢位" in note:
+        return 0xC0000095  # STATUS_INTEGER_OVERFLOW
+    return 0xC0000005  # STATUS_ACCESS_VIOLATION（推定）
+
+
+def _r26c_seh_dispatch_jump(sim, frame, frames, resume_va,
+                            fault_va=0, code=0xC0000005):
+    """合成 SEH dispatch 堆疊並回傳 pending 狀態（推定明標）。
+
+    在 esp 下方配置 EXCEPTION_RECORD（80B）與 CONTEXT 子集
+    （716B 零填 + Eip/Esp/Ebp 欄位），依 stdcall handler 慣例
+    push DispatcherContext(0)/ContextRecord/EstablisherFrame/
+    ExceptionRecord 與合成回傳哨兵。handler 以 ret 16 回傳，
+    eax=-1 續跑 resume_va、0 往下一個 handler。
+    """
+    esp = sim.regs[4]
+    saved_regs = list(sim.regs)
+    ctx_va = (esp - 0x400) & 0xFFFFFFFF
+    rec_va = (esp - 0x480) & 0xFFFFFFFF
+    for k in range(0x480):
+        sim.overlay[(rec_va + k) & 0xFFFFFFFF] = 0
+    sim.write_mem(rec_va, 32, code)            # ExceptionCode
+    sim.write_mem(rec_va + 4, 32, 0)           # ExceptionFlags
+    sim.write_mem(rec_va + 8, 32, 0)           # ExceptionRecord*
+    sim.write_mem(rec_va + 12, 32, fault_va)   # ExceptionAddress
+    sim.write_mem(rec_va + 16, 32, 0)          # NumberParameters
+    # CONTEXT 子集：Ebp +0xB4、Eip +0xB8、Esp +0xC4（x86 佈局）
+    sim.write_mem(ctx_va + 0xB4, 32, sim.regs[5])
+    sim.write_mem(ctx_va + 0xB8, 32, fault_va)
+    sim.write_mem(ctx_va + 0xC4, 32, esp)
+    sim.regs[4] = ctx_va
+    sim._push(0)                    # DispatcherContext（合成 0）
+    sim._push(ctx_va)               # ContextRecord
+    sim._push(frame["frame"])       # EstablisherFrame
+    sim._push(rec_va)               # ExceptionRecord
+    sim._push(_R26C_SEH_RESUME_VA)  # 合成回傳哨兵
+    return {"handler": frame["handler"], "frames": frames,
+            "tried": frames.index(frame), "resume_va": resume_va,
+            "fault_va": fault_va, "code": code,
+            "exception_record_va": rec_va, "context_va": ctx_va,
+            "saved_esp": esp,
+            "saved_regs": saved_regs}
+
+
+
+# ════════════════════════════════════════════════════════════════════
+# 第二十七/二十八/二十九輪 B：EVEX（AVX-512）解碼+模擬子集 + C++ 例外還原
+# 純自有模擬器解讀位元組，絕不執行樣本真碼；外部呼叫全 stub。
+# 子集範圍明標：
+#  - EVEX：P0-P3 完整欄位解碼（mm/pp/W/vvvv+V'/R/X/B/R' 五位元
+#    暫存器編號、LL 向量寬、b broadcast、aaa writemask、z
+#    zeroing、disp8*N 縮放）。模擬子集：vmovaps/upd/dqa/dqu、
+#    浮點 add/sub/mul/div/min/max/sqrt 與 logic、整數
+#    add/sub/mul/min/max/and/or/xor/abs、vcmp/vpcmp 寫 k、
+#    vptestnm/m、vblendm、broadcast、permute/valign/insert/
+#    extract、shift（imm 與 variable）、vpternlog、FMA、
+#    cvt 子集、vpopcnt/vplzcnt、scalef/getexp/rndscale。
+#    k 暫存器指令（kmov/kand/kor/kxor/knot/kortest/kshift，
+#    VEX 編碼）一併解碼模擬。第二十八輪 B 擴充：byte/word
+#    permute、expand/compress/conflict、rotate、down/up cvt、
+#    FP/int cvt 擴充、range/reduce/fixupimm/fpclass、VSIB
+#    gather/scatter、VAES/VPCLMULQDQ/GFNI/IFMA/VNNI/BF16/
+#    BITALG、broadcast 擴充；b=1+mod=3 embedded rounding
+#    （rn/rd/ru/rz，exact Fraction 捨入）與 SAE-only 已模擬
+#    （SAE 無 FP exception 數值效果，明標）。子集外 EVEX
+#    僅解長度+欄位、sim_supported=False 明標；非法 rounding
+#    形式亦明標未支援。rsqrt14/rcp14/exp2/rsqrt28/rcp28 以
+#    精確值近似（真機為近似指令，差異明標）。
+#  - C++ EH：x86 __CxxFrameHandler FuncInfo（magic
+#    0x19930520/21/22、unwind map、try block map、catch
+#    handler 型別 TypeDescriptor 名稱）與 x64 .pdata handler
+#    分類（__CxxFrameHandler3 FuncInfo RVA / __CxxFrameHandler4
+#    FuncInfo4 壓縮 map / __C_specific_handler scope table /
+#    GS handler cookie）。第二十八輪 B：FuncInfo4 compressed
+#    int、unwind/try/handler/IP-to-state/separated/catch
+#    funclet 解析；BBT/EHS/to_state bias 為推定明標，截斷/
+#    超界 partial 明標。第二十九輪 B：handler unknown 削減
+#    ——jmp thunk 鏈解析後再做本體判準（GS stub 經 ILT 跳轉
+#    為主因）、GS+SEH 全形（scope table+cookie）、組語 SEH
+#    handler（CONTEXT 還原+RtlVirtualUnwind）、嚴格驗證的
+#    FuncInfo4 推定分類、delay import/forwarder 身分、
+#    chained 計數與 unknown 原因分桶。只靜態解析，
+#    不執行 handler、不做真 unwind。
+# ════════════════════════════════════════════════════════════════════
+
+
+def _r27b_ensure_zmm(sim):
+    """zmm[32]（512-bit）+ kregs[8] 惰性初始化，與 ymm/xmm 同步。
+
+    zmm0-15 低 256 位元即 ymm、低 128 位元即 xmm；寫入路徑
+    （_r26c_write_vec/_r26c_write_xmm/_r27b_write_zmm）互相
+    同步，legacy SSE 寫入保留 zmm 高半、VEX/EVEX 窄寫入
+    清高半（真機語意）。
+    """
+    zmm = getattr(sim, "zmm", None)
+    if zmm is None:
+        zmm = [0] * 32
+        sim.zmm = zmm
+        for k, v in enumerate(_r26c_ensure_ymm(sim)[:16]):
+            zmm[k] = v & ((1 << 256) - 1)
+    if getattr(sim, "kregs", None) is None:
+        sim.kregs = [0] * 8
+    return zmm
+
+
+def _r27b_write_zmm(sim, idx: int, bits: int, val: int) -> None:
+    """EVEX 向量寫入：bits<512 清高半，同步 ymm/xmm（idx<16）。"""
+    zmm = _r27b_ensure_zmm(sim)
+    idx &= 31
+    zmm[idx] = val & ((1 << bits) - 1) if bits < 512 \
+        else val & ((1 << 512) - 1)
+    if idx < 16:
+        _r26c_ensure_ymm(sim)
+        sim.ymm[idx] = zmm[idx] & ((1 << 256) - 1)
+        sim.xmm[idx] = zmm[idx] & ((1 << 128) - 1)
+
+
+def _r27b_plan(name, form="3op", elem=32, supported=True,
+               imm8=False, mem_bits=None, src2_bits=None,
+               dst_bits=None, scalar=False, er=None,
+               src_elem=None, index_elem=None,
+               bcast_elem=None):
+    # er: "round"=embedded rounding+SAE、"sae"=SAE-only、
+    # None=b=1 reg 形式為保留/子集外（assembler 核對，明標）
+    return {"name": name, "form": form, "elem": elem,
+            "supported": supported, "imm8": imm8,
+            "mem_bits": mem_bits, "src2_bits": src2_bits,
+            "dst_bits": dst_bits, "scalar": scalar,
+            "er": er, "src_elem": src_elem,
+            "index_elem": index_elem,
+            "bcast_elem": bcast_elem}
+
+
+def _r27b_evex_plan(mm, op, pp, w, ll, reg_ext):
+    """EVEX (mm,opcode,pp,W,LL,modrm.reg低3位) -> plan 或 None。
+
+    None 時解碼器以通用 evex 名稱 + 長度解碼（imm8 依 map
+    推定，明標），sim_supported=False，不猜語意。向量寬
+    vec=128<<LL（LL=3 時以 512 計、模擬明標未支援）。
+    """
+    vec = 128 << min(ll, 2)
+    fp = {0: "ps", 1: "pd", 2: "ss", 3: "sd"}[pp]
+    if mm == 1:
+        if op in (0x10, 0x11, 0x28, 0x29):
+            if op in (0x28, 0x29):
+                if pp not in (0, 1):
+                    return None
+                return _r27b_plan(
+                    "vmovap" + ("d" if pp == 1 else "s"),
+                    form="2op" if op == 0x28 else "store",
+                    elem=64 if pp == 1 else 32)
+            name = "v" + {"ps": "movups", "pd": "movupd",
+                          "ss": "movss", "sd": "movsd"}[fp]
+            if fp in ("ps", "pd"):
+                return _r27b_plan(
+                    name, form="2op" if op == 0x10 else "store",
+                    elem=64 if fp == "pd" else 32)
+            bits = 32 if fp == "ss" else 64
+            if op == 0x10:
+                return _r27b_plan(name, form="3op", elem=bits,
+                                  mem_bits=bits, dst_bits=128,
+                                  scalar=True)
+            return _r27b_plan(name, form="store", elem=bits,
+                              mem_bits=bits, dst_bits=128,
+                              scalar=True)
+        if op in (0x14, 0x15) and pp in (0, 1):
+            return _r27b_plan(
+                ("vunpckl" if op == 0x14 else "vunpckh")
+                + ("pd" if pp == 1 else "ps"),
+                elem=64 if pp == 1 else 32)
+        if op == 0x2B and pp in (0, 1):
+            return _r27b_plan("vmovntpd" if pp == 1
+                              else "vmovntps", form="store",
+                              elem=64 if pp == 1 else 32)
+        if op == 0x51:
+            if fp in ("ps", "pd"):
+                return _r27b_plan("vsqrt" + fp, form="2op",
+                                  elem=64 if fp == "pd" else 32,
+                                  er="round")
+            bits = 32 if fp == "ss" else 64
+            return _r27b_plan("vsqrt" + fp, form="3op",
+                              elem=bits, mem_bits=bits,
+                              dst_bits=128, scalar=True,
+                              er="round")
+        _fp_bin = {0x58: "vadd", 0x59: "vmul", 0x5C: "vsub",
+                   0x5D: "vmin", 0x5E: "vdiv", 0x5F: "vmax"}
+        if op in _fp_bin:
+            _er = "sae" if op in (0x5D, 0x5F) else "round"
+            if fp in ("ss", "sd"):
+                bits = 32 if fp == "ss" else 64
+                return _r27b_plan(_fp_bin[op] + fp, elem=bits,
+                                  mem_bits=bits, dst_bits=128,
+                                  scalar=True, er=_er)
+            return _r27b_plan(_fp_bin[op] + fp,
+                              elem=64 if fp == "pd" else 32,
+                              er=_er)
+        _logic = {0x54: "vand", 0x55: "vandn", 0x56: "vor",
+                  0x57: "vxor"}
+        if op in _logic and pp in (0, 1):
+            return _r27b_plan(
+                _logic[op] + ("pd" if pp == 1 else "ps"),
+                elem=64 if pp == 1 else 32)
+        if op == 0x5A:
+            if pp == 0:  # vcvtps2pd：src 半寬
+                return _r27b_plan("vcvtps2pd", form="2op",
+                                  elem=64, mem_bits=vec // 2,
+                                  src2_bits=vec // 2,
+                                  src_elem=32, er="sae")
+            if pp == 1:  # vcvtpd2ps：dst 半寬
+                return _r27b_plan("vcvtpd2ps", form="2op",
+                                  elem=32, dst_bits=vec // 2,
+                                  src_elem=64, er="round")
+            bits = 32 if pp == 2 else 64
+            return _r27b_plan(
+                "vcvtss2sd" if pp == 2 else "vcvtsd2ss",
+                elem=bits, mem_bits=bits, dst_bits=128,
+                scalar=True,
+                er="sae" if pp == 2 else "round",
+                src_elem=32 if pp == 2 else 64)
+        if op == 0x5B and pp in (0, 1, 2):
+            if pp == 0 and w:  # vcvtqq2ps：dst 半寬
+                return _r27b_plan("vcvtqq2ps", form="2op",
+                                  elem=32, dst_bits=vec // 2,
+                                  src_elem=64, er="round")
+            return _r27b_plan(
+                {0: "vcvtdq2ps", 1: "vcvtps2dq",
+                 2: "vcvttps2dq"}[pp], form="2op", elem=32,
+                er="sae" if pp == 2 else "round")
+        if op == 0xE6 and pp in (1, 2, 3):
+            if pp == 2 and w:  # vcvtqq2pd
+                return _r27b_plan("vcvtqq2pd", form="2op",
+                                  elem=64, src_elem=64,
+                                  er="round")
+            name = {1: "vcvttpd2dq", 2: "vcvtdq2pd",
+                    3: "vcvtpd2dq"}[pp]
+            if name == "vcvtdq2pd":
+                return _r27b_plan(name, form="2op", elem=64,
+                                  mem_bits=vec // 2,
+                                  src2_bits=vec // 2,
+                                  src_elem=32)
+            return _r27b_plan(name, form="2op", elem=32,
+                              dst_bits=vec // 2, src_elem=64,
+                              er="sae" if pp == 1 else "round")
+        if op in (0x78, 0x79):
+            # pp0: ps/pd->udq；pp1: ps/pd->uqq；
+            # pp2/3: scalar ss/sd->usi（GPR dst）
+            _trunc = op == 0x78
+            if pp == 0:
+                return _r27b_plan(
+                    ("vcvttpd2udq" if _trunc
+                     else "vcvtpd2udq") if w else
+                    ("vcvttps2udq" if _trunc
+                     else "vcvtps2udq"),
+                    form="2op", elem=32,
+                    dst_bits=vec // 2 if w else vec,
+                    src_elem=64 if w else 32,
+                    er="sae" if _trunc else "round")
+            if pp == 1:
+                return _r27b_plan(
+                    ("vcvttpd2uqq" if _trunc
+                     else "vcvtpd2uqq") if w else
+                    ("vcvttps2uqq" if _trunc
+                     else "vcvtps2uqq"),
+                    form="2op", elem=64,
+                    mem_bits=vec if w else vec // 2,
+                    src2_bits=vec if w else vec // 2,
+                    src_elem=64 if w else 32,
+                    er="sae" if _trunc else "round")
+            if (pp == 2 and not w) or (pp == 3 and w):
+                bits = 32 if pp == 2 else 64
+                return _r27b_plan(
+                    ("vcvttss2usi" if _trunc
+                     else "vcvtss2usi") if pp == 2 else
+                    ("vcvttsd2usi" if _trunc
+                     else "vcvtsd2usi"),
+                    form="scalar_gpr_dst", elem=bits,
+                    mem_bits=bits, dst_bits=bits,
+                    scalar=True,
+                    er="sae" if _trunc else "round")
+            return None
+        if op == 0x7A:
+            if pp == 1:  # vcvttps2qq / vcvttpd2qq
+                return _r27b_plan(
+                    "vcvttpd2qq" if w else "vcvttps2qq",
+                    form="2op", elem=64,
+                    mem_bits=vec if w else vec // 2,
+                    src2_bits=vec if w else vec // 2,
+                    src_elem=64 if w else 32, er="sae")
+            if pp == 2:
+                if w:  # vcvtuqq2pd
+                    return _r27b_plan("vcvtuqq2pd",
+                                      form="2op", elem=64,
+                                      src_elem=64, er="round")
+                return _r27b_plan("vcvtudq2pd", form="2op",
+                                  elem=64, mem_bits=vec // 2,
+                                  src2_bits=vec // 2,
+                                  src_elem=32)
+            if pp == 3:
+                if w:  # vcvtuqq2ps：dst 半寬
+                    return _r27b_plan("vcvtuqq2ps",
+                                      form="2op", elem=32,
+                                      dst_bits=vec // 2,
+                                      src_elem=64, er="round")
+                return _r27b_plan("vcvtudq2ps", form="2op",
+                                  elem=32, src_elem=32,
+                                  er="round")
+            return None
+        if op == 0x7B:
+            if pp == 1:  # vcvtps2qq / vcvtpd2qq
+                return _r27b_plan(
+                    "vcvtpd2qq" if w else "vcvtps2qq",
+                    form="2op", elem=64,
+                    mem_bits=vec if w else vec // 2,
+                    src2_bits=vec if w else vec // 2,
+                    src_elem=64 if w else 32, er="round")
+            if (pp == 2 and not w) or (pp == 3 and w):
+                bits = 32 if pp == 2 else 64
+                return _r27b_plan(
+                    "vcvtusi2ss" if pp == 2
+                    else "vcvtusi2sd",
+                    form="scalar_gpr_src", elem=bits,
+                    mem_bits=bits, dst_bits=128,
+                    scalar=True, er="round")
+            return None
+        if op == 0xC2:  # vcmpps/pd/ss/sd k,src1,src2,imm8
+            if fp in ("ss", "sd"):
+                bits = 32 if fp == "ss" else 64
+                return _r27b_plan("vcmp" + fp, form="cmp_k",
+                                  elem=bits, imm8=True,
+                                  mem_bits=bits, dst_bits=128,
+                                  scalar=True, er="sae")
+            return _r27b_plan("vcmp" + fp, form="cmp_k",
+                              elem=64 if fp == "pd" else 32,
+                              imm8=True, er="sae")
+        if op == 0xC6 and pp in (0, 1):
+            return _r27b_plan("vshufpd" if pp == 1
+                              else "vshufps", form="3op_imm",
+                              elem=64 if pp == 1 else 32,
+                              imm8=True)
+        if op in (0x6F, 0x7F):
+            # vmovdqa32/64（pp=1）、vmovdqu8/16（pp=3）、
+            # vmovdqu32/64（pp=2）；W 選 32/64 或 8/16
+            if pp == 1:
+                name = "vmovdqa64" if w else "vmovdqa32"
+                elem = 64 if w else 32
+            elif pp == 3:
+                name = "vmovdqu16" if w else "vmovdqu8"
+                elem = 16 if w else 8
+            elif pp == 2:
+                name = "vmovdqu64" if w else "vmovdqu32"
+                elem = 64 if w else 32
+            else:
+                return None
+            return _r27b_plan(
+                name, form="2op" if op == 0x6F else "store",
+                elem=elem)
+        if op == 0xE7 and pp == 1:
+            return _r27b_plan("vmovntdq", form="store",
+                              elem=64 if w else 32)
+        if op == 0x70 and pp in (2, 3):
+            return _r27b_plan(
+                "vpshufhw" if pp == 2 else "vpshuflw",
+                form="2op_imm", elem=16, imm8=True)
+        if op == 0x12 and pp == 2 and not w:
+            return _r27b_plan("vmovsldup", form="2op",
+                              elem=32)
+        if op == 0x16 and pp == 2 and not w:
+            return _r27b_plan("vmovshdup", form="2op",
+                              elem=32)
+        if op == 0x12 and pp == 3 and w:
+            return _r27b_plan("vmovddup", form="2op",
+                              elem=64)
+        if op == 0x70 and pp == 1:
+            return _r27b_plan("vpshufd", form="2op_imm",
+                              elem=32, imm8=True)
+        if op in (0x71, 0x72, 0x73) and pp == 1:
+            _sh = {0x71: {2: ("vpsrlw", 16), 4: ("vpsraw", 16),
+                          6: ("vpsllw", 16)},
+                   0x72: {0: ("vprorq" if w else "vprord",
+                              64 if w else 32),
+                          1: ("vprolq" if w else "vprold",
+                              64 if w else 32),
+                          2: ("vpsrld", 32), 4: ("vpsrad", 32),
+                          6: ("vpslld", 32)},
+                   0x73: {2: ("vpsrlq", 64), 3: ("vpsrldq", 8),
+                          6: ("vpsllq", 64),
+                          7: ("vpslldq", 8)}}[op]
+            got = _sh.get(reg_ext & 7)
+            if not got:
+                return None
+            return _r27b_plan(got[0], form="shift_imm",
+                              elem=got[1], imm8=True)
+        if op in (0xD1, 0xD2, 0xD3, 0xE1, 0xE2,
+                  0xF1, 0xF2, 0xF3) and pp == 1:
+            name, elem = {
+                0xD1: ("vpsrlw", 16), 0xD2: ("vpsrld", 32),
+                0xD3: ("vpsrlq", 64), 0xE1: ("vpsraw", 16),
+                0xE2: ("vpsrad", 32), 0xF1: ("vpsllw", 16),
+                0xF2: ("vpslld", 32), 0xF3: ("vpsllq", 64),
+            }[op]
+            return _r27b_plan(name, elem=elem, mem_bits=128,
+                              src2_bits=128)
+        _int3 = {
+            0x60: ("vpunpcklbw", 8), 0x61: ("vpunpcklwd", 16),
+            0x62: ("vpunpckldq", 32), 0x63: ("vpacksswb", 8),
+            0x67: ("vpackuswb", 8), 0x68: ("vpunpckhbw", 8),
+            0x69: ("vpunpckhwd", 16), 0x6A: ("vpunpckhdq", 32),
+            0x6B: ("vpackssdw", 16), 0x6C: ("vpunpcklqdq", 64),
+            0x6D: ("vpunpckhqdq", 64),
+            0xD4: ("vpaddq", 64), 0xD5: ("vpmullw", 16),
+            0xD8: ("vpsubusb", 8), 0xD9: ("vpsubusw", 16),
+            0xDA: ("vpminub", 8), 0xDC: ("vpaddusb", 8),
+            0xDD: ("vpaddusw", 16), 0xDE: ("vpmaxub", 8),
+            0xE0: ("vpavgb", 8), 0xE3: ("vpavgw", 16),
+            0xE4: ("vpmulhuw", 16), 0xE5: ("vpmulhw", 16),
+            0xE8: ("vpsubsb", 8), 0xE9: ("vpsubsw", 16),
+            0xEA: ("vpminsw", 16), 0xEC: ("vpaddsb", 8),
+            0xED: ("vpaddsw", 16), 0xEE: ("vpmaxsw", 16),
+            0xF4: ("vpmuludq", 64), 0xF5: ("vpmaddwd", 16),
+            0xF6: ("vpsadbw", 64), 0xF8: ("vpsubb", 8),
+            0xF9: ("vpsubw", 16), 0xFA: ("vpsubd", 32),
+            0xFB: ("vpsubq", 64), 0xFC: ("vpaddb", 8),
+            0xFD: ("vpaddw", 16), 0xFE: ("vpaddd", 32),
+        }
+        if op in _int3 and pp == 1:
+            name, elem = _int3[op]
+            return _r27b_plan(name, elem=elem)
+        if op in (0xDB, 0xDF, 0xEB, 0xEF) and pp == 1:
+            base = {0xDB: "vpand", 0xDF: "vpandn",
+                    0xEB: "vpor", 0xEF: "vpxor"}[op]
+            return _r27b_plan(base + ("q" if w else "d"),
+                              elem=64 if w else 32)
+        if op in (0x74, 0x75, 0x76, 0x64, 0x65, 0x66) \
+                and pp == 1:
+            # vpcmpeq*/vpcmpgt* b/w/d 寫 k（EVEX 形式）
+            kind = "vpcmpeq" if op >= 0x74 else "vpcmpgt"
+            suf, elem = {0x74: ("b", 8), 0x75: ("w", 16),
+                         0x76: ("d", 32), 0x64: ("b", 8),
+                         0x65: ("w", 16), 0x66: ("d", 32)}[op]
+            return _r27b_plan(kind + suf, form="test_k",
+                              elem=elem)
+        return None
+    if mm == 2:
+        if pp == 1 and op == 0x00:
+            return _r27b_plan("vpshufb", elem=8)
+        if pp == 1 and op in (0x1C, 0x1D, 0x1E):
+            name, elem = {0x1C: ("vpabsb", 8),
+                          0x1D: ("vpabsw", 16),
+                          0x1E: ("vpabsd", 32)}[op]
+            return _r27b_plan(name, form="2op", elem=elem)
+        if pp in (1, 2) and op == 0x27:
+            name = ("vptestnm" if pp == 2 else "vptestm") \
+                + ("q" if w else "d")
+            return _r27b_plan(name, form="test_k",
+                              elem=64 if w else 32)
+        if pp == 2 and op in (0x28, 0x29, 0x38, 0x39):
+            # vpmovm2b/w/d/q（28/38）與 vpmovb/w/d/q2m（29/39）
+            elem = 64 if w else 32
+            if op in (0x28, 0x29):
+                elem = 16 if w else 8
+            suf = {8: "b", 16: "w", 32: "d", 64: "q"}[elem]
+            if op in (0x29, 0x39):
+                return _r27b_plan(f"vpmov{suf}2m",
+                                  form="pmov2m", elem=elem)
+            return _r27b_plan(f"vpmovm2{suf}", form="pmovm2",
+                              elem=elem)
+        if pp == 1 and op == 0x2A:
+            return _r27b_plan("vmovntdqa", form="2op",
+                              elem=64 if w else 32)
+        if pp == 1 and op in (0x38, 0x39, 0x3A, 0x3B, 0x3C,
+                              0x3D, 0x3E, 0x3F, 0x40):
+            name, elem = {
+                0x38: ("vpminsb", 8), 0x39: ("vpminsd", 32),
+                0x3A: ("vpminuw", 16), 0x3B: ("vpminud", 32),
+                0x3C: ("vpmaxsb", 8), 0x3D: ("vpmaxsd", 32),
+                0x3E: ("vpmaxuw", 16), 0x3F: ("vpmaxud", 32),
+                0x40: (("vpmullq", 64) if w
+                       else ("vpmulld", 32))}[op]
+            return _r27b_plan(name, elem=elem)
+        if pp == 1 and op in (0x45, 0x46, 0x47):
+            name = {0x45: "vpsrlv", 0x46: "vpsrav",
+                    0x47: "vpsllv"}[op] + ("q" if w else "d")
+            return _r27b_plan(name, elem=64 if w else 32)
+        if pp == 1 and op in (0x18, 0x19, 0x1A, 0x5A, 0x58,
+                              0x59):
+            if op == 0x19 and not w:
+                return _r27b_plan("vbroadcastf32x2",
+                                  form="broadcast", elem=32,
+                                  mem_bits=64, src2_bits=64)
+            if op == 0x59 and not w:
+                return _r27b_plan("vbroadcasti32x2",
+                                  form="broadcast", elem=32,
+                                  mem_bits=64, src2_bits=64)
+            name, elem = {
+                0x18: ("vbroadcastss", 32),
+                0x19: ("vbroadcastsd", 64),
+                0x1A: ("vbroadcastf32x4", 128),
+                0x5A: ("vbroadcasti32x4", 128),
+                0x58: ("vpbroadcastd", 32),
+                0x59: ("vpbroadcastq", 64)}[op]
+            return _r27b_plan(name, form="broadcast",
+                              elem=32 if elem == 128 else elem,
+                              mem_bits=elem, src2_bits=128)
+        if pp == 1 and op in (0x7A, 0x7B, 0x7C):
+            name, elem = {0x7A: ("vpbroadcastb", 8),
+                          0x7B: ("vpbroadcastw", 16)} .get(
+                              op, ("vpbroadcastq" if w
+                                   else "vpbroadcastd",
+                                   64 if w else 32))
+            return _r27b_plan(name, form="broadcast_gpr",
+                              elem=elem, mem_bits=elem)
+        if pp == 1 and op in (0x16, 0x36):
+            return _r27b_plan(
+                "vpermps" if op == 0x16 else "vpermd",
+                elem=32)
+        if pp == 1 and op in (0x64, 0x65, 0x66):
+            if op == 0x65:
+                return _r27b_plan(
+                    "vblendmpd" if w else "vblendmps",
+                    elem=64 if w else 32)
+            if op == 0x64:
+                return _r27b_plan(
+                    "vpblendmq" if w else "vpblendmd",
+                    elem=64 if w else 32)
+            return _r27b_plan(
+                "vpblendmw" if w else "vpblendmb",
+                elem=16 if w else 8)
+        if pp == 1 and op in (0x76, 0x77, 0x7E, 0x7F):
+            kind = "vpermi2" if op in (0x76, 0x77) \
+                else "vpermt2"
+            suf = ("pd" if w else "ps") if op in (0x77, 0x7F) \
+                else ("q" if w else "d")
+            return _r27b_plan(kind + suf,
+                              elem=64 if w else 32)
+        if pp == 1 and op in (0x42, 0x44, 0x4C, 0x4E, 0x55):
+            name = {0x42: "vgetexp", 0x44: "vplzcnt",
+                    0x4C: "vrcp14", 0x4E: "vrsqrt14",
+                    0x55: "vpopcnt"}[op]
+            if op in (0x44, 0x55):
+                return _r27b_plan(name + ("q" if w else "d"),
+                                  form="2op",
+                                  elem=64 if w else 32)
+            return _r27b_plan(name + ("pd" if w else "ps"),
+                              form="2op",
+                              elem=64 if w else 32,
+                              er="sae" if op == 0x42
+                              else None)
+        if pp == 1 and op == 0x2C:
+            return _r27b_plan(
+                "vscalef" + ("pd" if w else "ps"),
+                elem=64 if w else 32, er="round")
+        if pp == 1 and op in (0x2D, 0x43, 0x4D, 0x4F):
+            # scalar scalef/getexp/rcp14/rsqrt14
+            _nm = {0x2D: "vscalef", 0x43: "vgetexp",
+                   0x4D: "vrcp14", 0x4F: "vrsqrt14"}[op]
+            bits = 64 if w else 32
+            return _r27b_plan(
+                _nm + ("sd" if w else "ss"), elem=bits,
+                mem_bits=bits, dst_bits=128, scalar=True,
+                er="round" if op == 0x2D else
+                "sae" if op == 0x43 else None)
+        # FMA：9x=132 Ax=213 Bx=231（與 VEX 相同編碼，EVEX 寬）
+        if pp == 1 and op in (0x96, 0x97, 0x98, 0x9A, 0x9C,
+                              0x9E, 0xA6, 0xA7, 0xA8, 0xAA,
+                              0xAC, 0xAE, 0xB6, 0xB7, 0xB8,
+                              0xBA, 0xBC, 0xBE):
+            kind = {6: "vfmaddsub", 7: "vfmsubadd",
+                    8: "vfmadd", 0xA: "vfmsub",
+                    0xC: "vfnmadd", 0xE: "vfnmsub"}[op & 0xF]
+            form_no = {0x90: "132", 0xA0: "213",
+                       0xB0: "231"}[op & 0xF0]
+            return _r27b_plan(
+                kind + form_no + ("pd" if w else "ps"),
+                elem=64 if w else 32, er="round")
+        if pp == 1 and op in (0x99, 0x9B, 0x9D, 0x9F, 0xA9,
+                              0xAB, 0xAD, 0xAF, 0xB9, 0xBB,
+                              0xBD, 0xBF):
+            kind = {9: "vfmadd", 0xB: "vfmsub",
+                    0xD: "vfnmadd", 0xF: "vfnmsub"}[op & 0xF]
+            form_no = {0x90: "132", 0xA0: "213",
+                       0xB0: "231"}[op & 0xF0]
+            bits = 64 if w else 32
+            return _r27b_plan(
+                kind + form_no + ("sd" if w else "ss"),
+                elem=bits, mem_bits=bits, dst_bits=128,
+                scalar=True, er="round")
+        # ── 第二十八輪 B：EVEX 子集外擴充（mm2）──
+        if pp == 1 and op in (0x75, 0x7D, 0x8D):
+            _kind = {0x75: "vpermi2", 0x7D: "vpermt2",
+                     0x8D: "vperm"}[op]
+            return _r27b_plan(_kind + ("w" if w else "b"),
+                              elem=16 if w else 8)
+        if pp == 1 and op == 0x8F and not w:
+            return _r27b_plan("vpshufbitqmb", form="test_k",
+                              elem=8)
+        if op == 0x26 and pp in (1, 2):
+            return _r27b_plan(
+                ("vptestnm" if pp == 2 else "vptestm")
+                + ("w" if w else "b"), form="test_k",
+                elem=16 if w else 8)
+        if pp == 1 and op == 0xC4:
+            return _r27b_plan(
+                "vpconflictq" if w else "vpconflictd",
+                form="2op", elem=64 if w else 32)
+        if pp == 1 and op in (0x88, 0x89):
+            _nm = ("vexpandpd" if w else "vexpandps") \
+                if op == 0x88 else \
+                ("vpexpandq" if w else "vpexpandd")
+            return _r27b_plan(_nm, form="2op",
+                              elem=64 if w else 32)
+        if pp == 1 and op in (0x8A, 0x8B):
+            _nm = ("vcompresspd" if w else "vcompressps") \
+                if op == 0x8A else \
+                ("vpcompressq" if w else "vpcompressd")
+            return _r27b_plan(_nm, form="compress",
+                              elem=64 if w else 32,
+                              mem_bits=vec, dst_bits=vec,
+                              src2_bits=vec)
+        if pp == 1 and op in (0x14, 0x15):
+            return _r27b_plan(
+                ("vprolv" if op == 0x15 else "vprorv")
+                + ("q" if w else "d"),
+                elem=64 if w else 32)
+        if pp == 1 and w and op in (0x10, 0x11, 0x12):
+            return _r27b_plan(
+                {0x10: "vpsrlvw", 0x11: "vpsravw",
+                 0x12: "vpsllvw"}[op], elem=16)
+        if pp == 1 and op == 0x28 and w:
+            return _r27b_plan("vpmuldq", elem=64)
+        if pp == 1 and op == 0x0B and not w:
+            return _r27b_plan("vpmulhrsw", elem=16)
+        if pp == 1 and op == 0x04 and not w:
+            return _r27b_plan("vpmaddubsw", elem=16,
+                              bcast_elem=32)
+        if pp == 1 and w and op in (0x29, 0x37):
+            return _r27b_plan(
+                "vpcmpeqq" if op == 0x29 else "vpcmpgtq",
+                form="test_k", elem=64)
+        if pp == 2 and 0x10 <= op <= 0x35 and \
+                (op & 0xF0) in (0x10, 0x20, 0x30) \
+                and (op & 0x0F) <= 5:
+            # down-convert：30 trunc / 20 signed sat /
+            # 10 unsigned sat；idx 0..5 = wb/db/qb/dw/qw/qd
+            _idx = op & 0x0F
+            _se, _de = ((16, 8), (32, 8), (64, 8),
+                        (32, 16), (64, 16), (64, 32))[_idx]
+            _suf = ("wb", "db", "qb", "dw", "qw", "qd")[_idx]
+            _pre = {0x30: "vpmov", 0x20: "vpmovs",
+                    0x10: "vpmovus"}[op & 0xF0]
+            _dst = max(128, vec * _de // _se)
+            return _r27b_plan(
+                _pre + _suf, form="downcvt", elem=_de,
+                mem_bits=vec * _de // _se, dst_bits=_dst,
+                src2_bits=vec, src_elem=_se)
+        if pp == 1 and (0x20 <= op <= 0x25
+                        or 0x30 <= op <= 0x35):
+            # up-convert：20 sx / 30 zx；idx = bw/bd/bq/wd/wq/dq
+            _idx = op & 0x0F
+            _se, _de = ((8, 16), (8, 32), (8, 64),
+                        (16, 32), (16, 64), (32, 64))[_idx]
+            _suf = ("bw", "bd", "bq", "wd", "wq", "dq")[_idx]
+            _src_w = vec * _se // _de
+            return _r27b_plan(
+                ("vpmovsx" if op < 0x30 else "vpmovzx")
+                + _suf, form="2op", elem=_de,
+                mem_bits=_src_w, src2_bits=_src_w,
+                src_elem=_se)
+        if pp == 1 and op == 0x13 and not w:
+            return _r27b_plan("vcvtph2ps", form="2op",
+                              elem=32, mem_bits=vec // 2,
+                              src2_bits=vec // 2,
+                              src_elem=16, er="sae")
+        if pp == 1 and op in (0x0C, 0x0D):
+            return _r27b_plan(
+                "vpermilpd" if op == 0x0D else "vpermilps",
+                elem=64 if op == 0x0D else 32)
+        if pp == 1 and op in (0x90, 0x91, 0x92, 0x93,
+                              0xA0, 0xA1, 0xA2, 0xA3):
+            _scatter = op >= 0xA0
+            _fp = (op & 0x0F) >= 2
+            _qidx = bool(op & 1)
+            _elem = 64 if w else 32
+            _index_elem = 64 if _qidx else 32
+            if _qidx and not w:
+                _dst, _iw = vec // 2, vec
+            elif not _qidx and w:
+                _dst, _iw = vec, vec // 2
+            else:
+                _dst, _iw = vec, vec
+            _nm = ("vscatter" if _scatter else "vgather") \
+                if _fp else \
+                ("vpscatter" if _scatter else "vpgather")
+            _nm += ("q" if _qidx else "d") \
+                + (("pd" if w else "ps") if _fp
+                   else ("q" if w else "d"))
+            return _r27b_plan(
+                _nm, form="scatter" if _scatter else "gather",
+                elem=_elem, mem_bits=_elem, dst_bits=_dst,
+                src2_bits=_iw, index_elem=_index_elem)
+        if pp == 1 and not w and op in (0xDC, 0xDD,
+                                        0xDE, 0xDF):
+            return _r27b_plan(
+                {0xDC: "vaesenc", 0xDD: "vaesenclast",
+                 0xDE: "vaesdec", 0xDF: "vaesdeclast"}[op],
+                elem=32, bcast_elem=32)
+        if pp == 1 and not w and op == 0xCF:
+            return _r27b_plan("vgf2p8mulb", elem=8)
+        if pp == 1 and w and op in (0xB4, 0xB5):
+            return _r27b_plan(
+                "vpmadd52luq" if op == 0xB4
+                else "vpmadd52huq", elem=64)
+        if pp == 1 and w and op == 0x83:
+            return _r27b_plan("vpmultishiftqb", elem=8)
+        if pp == 1 and op == 0x54:
+            return _r27b_plan(
+                "vpopcntw" if w else "vpopcntb",
+                form="2op", elem=16 if w else 8)
+        if pp == 1 and not w and op in (0x50, 0x51,
+                                        0x52, 0x53):
+            return _r27b_plan(
+                {0x50: "vpdpbusd", 0x51: "vpdpbusds",
+                 0x52: "vpdpwssd", 0x53: "vpdpwssds"}[op],
+                elem=32, bcast_elem=32)
+        if op == 0x72 and pp == 2 and not w:
+            return _r27b_plan("vcvtneps2bf16",
+                              form="downcvt", elem=16,
+                              mem_bits=vec // 2,
+                              dst_bits=max(128, vec // 2),
+                              src2_bits=vec, src_elem=32)
+        if op == 0x72 and pp == 3 and not w:
+            return _r27b_plan("vcvtne2ps2bf16", elem=16,
+                              bcast_elem=32)
+        if op == 0x52 and pp == 2 and not w:
+            return _r27b_plan("vdpbf16ps", elem=32,
+                              bcast_elem=32)
+        if pp == 2 and op == 0x2A and w:
+            return _r27b_plan("vpbroadcastmb2q",
+                              form="pmovm2", elem=64)
+        if pp == 2 and op == 0x3A and not w:
+            return _r27b_plan("vpbroadcastmw2d",
+                              form="pmovm2", elem=32)
+        if pp == 1 and op in (0xC8, 0xCA, 0xCC):
+            # AVX512ER 近似指令：以精確值模擬，明標於文件
+            return _r27b_plan(
+                {0xC8: "vexp2", 0xCA: "vrcp28",
+                 0xCC: "vrsqrt28"}[op]
+                + ("pd" if w else "ps"), form="2op",
+                elem=64 if w else 32)
+        return None
+    if mm == 3:
+        if pp == 1 and op in (0x00, 0x01):
+            return _r27b_plan(
+                "vpermpd" if op == 0x01 else "vpermq",
+                form="2op_imm", elem=64, imm8=True)
+        if pp == 1 and op == 0x03:
+            return _r27b_plan(
+                "valign" + ("q" if w else "d"),
+                form="3op_imm", elem=64 if w else 32,
+                imm8=True)
+        if pp == 1 and op in (0x08, 0x09, 0x0A, 0x0B):
+            name = {0x08: "vrndscaleps", 0x09: "vrndscalepd",
+                    0x0A: "vrndscaless",
+                    0x0B: "vrndscalesd"}[op]
+            if op in (0x0A, 0x0B):
+                bits = 32 if op == 0x0A else 64
+                return _r27b_plan(name, form="3op_imm",
+                                  elem=bits, imm8=True,
+                                  mem_bits=bits, dst_bits=128,
+                                  scalar=True, er="sae")
+            return _r27b_plan(name, form="2op_imm",
+                              elem=64 if op == 0x09 else 32,
+                              imm8=True, er="sae")
+        if pp == 1 and op in (0x18, 0x19, 0x38, 0x39):
+            # vinsertf32x4/f64x2/i32x4/i64x2 與 extract 對應
+            if op in (0x18, 0x38):
+                name = ("vinsert" + ("i" if op == 0x38
+                                     else "f")
+                        + ("64x2" if w else "32x4"))
+                return _r27b_plan(name, form="3op_imm",
+                                  elem=64 if w else 32,
+                                  imm8=True, mem_bits=128,
+                                  src2_bits=128)
+            name = ("vextract" + ("i" if op == 0x39 else "f")
+                    + ("64x2" if w else "32x4"))
+            return _r27b_plan(name, form="extract",
+                              elem=64 if w else 32, imm8=True,
+                              mem_bits=128, dst_bits=vec)
+        if pp == 1 and op in (0x1E, 0x1F):
+            # vpcmpud/q（1E）、vpcmpd/q（1F）寫 k，imm8 predicate
+            return _r27b_plan(
+                ("vpcmpu" if op == 0x1E else "vpcmp")
+                + ("q" if w else "d"),
+                form="cmp_k", elem=64 if w else 32, imm8=True)
+        if pp == 1 and op == 0x25:
+            return _r27b_plan(
+                "vpternlogq" if w else "vpternlogd",
+                form="3op_imm", elem=64 if w else 32,
+                imm8=True)
+        if pp == 1 and op == 0x26:
+            return _r27b_plan(
+                "vgetmantpd" if w else "vgetmantps",
+                form="2op_imm", elem=64 if w else 32,
+                imm8=True, er="sae")
+        if pp == 1 and op == 0x27:
+            bits = 64 if w else 32
+            return _r27b_plan(
+                "vgetmantsd" if w else "vgetmantss",
+                form="3op_imm", elem=bits, imm8=True,
+                mem_bits=bits, dst_bits=128, scalar=True,
+                er="sae")
+        # ── 第二十八輪 B：EVEX 子集外擴充（mm3）──
+        if pp == 1 and op in (0x04, 0x05):
+            return _r27b_plan(
+                "vpermilpd" if op == 0x05 else "vpermilps",
+                form="2op_imm",
+                elem=64 if op == 0x05 else 32, imm8=True)
+        if pp == 1 and op in (0x1A, 0x3A):
+            return _r27b_plan(
+                "vinsert" + ("i" if op == 0x3A else "f")
+                + ("64x4" if w else "32x8"),
+                form="3op_imm", elem=64 if w else 32,
+                imm8=True, mem_bits=256, src2_bits=256)
+        if pp == 1 and op in (0x1B, 0x3B):
+            return _r27b_plan(
+                "vextract" + ("i" if op == 0x3B else "f")
+                + ("64x4" if w else "32x8"),
+                form="extract", elem=64 if w else 32,
+                imm8=True, mem_bits=256, dst_bits=vec)
+        if pp == 1 and op == 0x1D and not w:
+            return _r27b_plan("vcvtps2ph",
+                              form="downcvt_imm", elem=16,
+                              imm8=True, mem_bits=vec // 2,
+                              dst_bits=max(128, vec // 2),
+                              src2_bits=vec, src_elem=32,
+                              er="sae")
+        if pp == 1 and op in (0x3E, 0x3F):
+            return _r27b_plan(
+                ("vpcmpu" if op == 0x3E else "vpcmp")
+                + ("w" if w else "b"), form="cmp_k",
+                elem=16 if w else 8, imm8=True)
+        if pp == 1 and not w and op == 0x44:
+            return _r27b_plan("vpclmulqdq", form="3op_imm",
+                              elem=64, imm8=True,
+                              src_elem=64)
+        if pp == 1 and op in (0x50, 0x51):
+            if op == 0x51:
+                bits = 64 if w else 32
+                return _r27b_plan(
+                    "vrangesd" if w else "vrangess",
+                    form="3op_imm", elem=bits, imm8=True,
+                    mem_bits=bits, dst_bits=128,
+                    scalar=True, er="sae")
+            return _r27b_plan(
+                "vrangepd" if w else "vrangeps",
+                form="3op_imm", elem=64 if w else 32,
+                imm8=True, er="sae")
+        if pp == 1 and op in (0x56, 0x57):
+            if op == 0x57:
+                bits = 64 if w else 32
+                return _r27b_plan(
+                    "vreducesd" if w else "vreducess",
+                    form="3op_imm", elem=bits, imm8=True,
+                    mem_bits=bits, dst_bits=128,
+                    scalar=True, er="sae")
+            return _r27b_plan(
+                "vreducepd" if w else "vreduceps",
+                form="2op_imm", elem=64 if w else 32,
+                imm8=True, er="sae")
+        if pp == 1 and op in (0x54, 0x55):
+            if op == 0x55:
+                bits = 64 if w else 32
+                return _r27b_plan(
+                    "vfixupimmsd" if w else "vfixupimmss",
+                    form="3op_imm", elem=bits, imm8=True,
+                    mem_bits=bits, dst_bits=128,
+                    scalar=True, er="sae")
+            return _r27b_plan(
+                "vfixupimmpd" if w else "vfixupimmps",
+                form="3op_imm", elem=64 if w else 32,
+                imm8=True, er="sae")
+        if pp == 1 and op in (0x66, 0x67):
+            if op == 0x67:
+                bits = 64 if w else 32
+                return _r27b_plan(
+                    "vfpclasssd" if w else "vfpclassss",
+                    form="k_2op_imm", elem=bits, imm8=True,
+                    mem_bits=bits, src2_bits=128,
+                    scalar=True)
+            return _r27b_plan(
+                "vfpclasspd" if w else "vfpclassps",
+                form="k_2op_imm", elem=64 if w else 32,
+                imm8=True, mem_bits=vec, src2_bits=vec)
+        if pp == 1 and w and op in (0xCE, 0xCF):
+            return _r27b_plan(
+                "vgf2p8affineqb" if op == 0xCE
+                else "vgf2p8affineinvqb",
+                form="3op_imm", elem=8, imm8=True)
+        return None
+    return None
+
+
+def _r27b_mask_apply(result, old, width, elem, mask, zeroing):
+    """writemask 合併：mask bit=0 的 lane 保留 old（或 z 清零）。"""
+    if not mask:
+        return result & ((1 << width) - 1) if width < 512 \
+            else result
+    lanes = _r25c_lanes(result, elem, width)
+    olds = _r25c_lanes(old, elem, width)
+    out = [v if (mask >> k) & 1 else (0 if zeroing else olds[k])
+           for k, v in enumerate(lanes)]
+    return _r25c_pack(out, elem)
+
+
+# ── 第二十八輪 B：EVEX rounding 精確捨入 + 子集外擴充模擬 ──
+# rounding mode 編碼（EVEX LL / imm 低2位）：0 rn、1 rd、
+# 2 ru、3 rz。SAE 本身無數值效果（未模擬 FP 例外，明標）。
+
+def _r28b_fp_params(bits):
+    return {16: (5, 10), 32: (8, 23), 64: (11, 52)}[bits]
+
+
+def _r28b_fp_split(val, bits):
+    """回傳 (kind, sign, Fraction|None)；kind=zero/finite/
+    inf/nan。"""
+    from fractions import Fraction
+    exp_bits, mant_bits = _r28b_fp_params(bits)
+    sign = (val >> (bits - 1)) & 1
+    exp = (val >> mant_bits) & ((1 << exp_bits) - 1)
+    mant = val & ((1 << mant_bits) - 1)
+    if exp == (1 << exp_bits) - 1:
+        return ("nan" if mant else "inf"), sign, None
+    if exp == 0 and mant == 0:
+        return "zero", sign, Fraction(0)
+    bias = (1 << (exp_bits - 1)) - 1
+    if exp == 0:
+        fr = Fraction(mant, 1 << (bias - 1 + mant_bits))
+    else:
+        fr = Fraction((1 << mant_bits) | mant,
+                      1 << mant_bits) * Fraction(2) ** (exp - bias)
+    return "finite", sign, -fr if sign else fr
+
+
+def _r28b_fp_qnan(bits, sign=1, payload=0):
+    exp_bits, mant_bits = _r28b_fp_params(bits)
+    return ((sign & 1) << (bits - 1)) \
+        | (((1 << exp_bits) - 1) << mant_bits) \
+        | (1 << (mant_bits - 1)) | (payload
+                                    & ((1 << (mant_bits - 1)) - 1))
+
+
+def _r28b_round_int(fr, mode, sign):
+    """Fraction fr>=0 依 mode/sign 捨入為整數（magnitude）。"""
+    from fractions import Fraction
+    floor = fr.numerator // fr.denominator
+    rem = fr - floor
+    if rem == 0:
+        return floor
+    if mode == 0:  # rn ties-to-even
+        if rem > Fraction(1, 2) or (
+                rem == Fraction(1, 2) and floor & 1):
+            return floor + 1
+        return floor
+    if mode == 3:  # rz
+        return floor
+    if mode == 1:  # rd：正 trunc、負 ceil magnitude
+        return floor if not sign else floor + 1
+    # ru：正 ceil、負 trunc magnitude
+    return floor + 1 if not sign else floor
+
+
+def _r28b_round_fraction(fr, bits, mode, sign_hint=0):
+    """精確 Fraction -> binary16/32/64 bits（含 subnormal、
+    overflow 依捨入模式）。fr 可為 Fraction 或 int。"""
+    from fractions import Fraction
+    fr = Fraction(fr)
+    exp_bits, mant_bits = _r28b_fp_params(bits)
+    bias = (1 << (exp_bits - 1)) - 1
+    emin = 1 - bias
+    emax = bias
+    sign_bit = 1 << (bits - 1)
+    if fr == 0:
+        return sign_bit if sign_hint else 0
+    sign = 1 if fr < 0 else 0
+    a = -fr if sign else fr
+    max_finite = Fraction((1 << (mant_bits + 1)) - 1,
+                          1 << mant_bits) * Fraction(2) ** emax
+    inf_bits = (sign << (bits - 1)) \
+        | (((1 << exp_bits) - 1) << mant_bits)
+    max_bits = (sign << (bits - 1)) \
+        | (((1 << exp_bits) - 2) << mant_bits) \
+        | ((1 << mant_bits) - 1)
+
+    def overflow():
+        if mode == 3:
+            return max_bits
+        if mode == 1:
+            return max_bits if not sign else inf_bits
+        if mode == 2:
+            return inf_bits if not sign else max_bits
+        return inf_bits
+
+    if a > max_finite:
+        # rn 需達 max+半 ulp 才溢位，其餘模式 a>max 即依
+        # 方向決定 inf/max（overflow() 已含）
+        if mode == 0:
+            thresh = max_finite + Fraction(2) ** (
+                emax - mant_bits - 1)
+            if a < thresh:
+                return max_bits
+        return overflow()
+    # floor log2
+    e = a.numerator.bit_length() - a.denominator.bit_length()
+    while Fraction(2) ** e > a:
+        e -= 1
+    while Fraction(2) ** (e + 1) <= a:
+        e += 1
+    if e >= emin:
+        qexp = e - mant_bits
+    else:
+        qexp = emin - mant_bits
+    scaled = a / Fraction(2) ** qexp
+    n = _r28b_round_int(scaled, mode, sign)
+    if n == 0:
+        return sign << (bits - 1)
+    if n >= (1 << (mant_bits + 1)):
+        n >>= 1
+        qexp += 1
+        e += 1
+    if e > emax:
+        return overflow()
+    if n < (1 << mant_bits):
+        # subnormal（或捨入至 min normal 由下方處理）
+        return (sign << (bits - 1)) | n
+    e = qexp + mant_bits
+    if e > emax:
+        return overflow()
+    exp_field = e + bias
+    if exp_field >= (1 << exp_bits) - 1:
+        return overflow()
+    return (sign << (bits - 1)) | (exp_field << mant_bits) \
+        | (n - (1 << mant_bits))
+
+
+def _r28b_fp_arith(x, y, bits, op, mode):
+    """add/sub/mul/div 精確捨入；x/y 為 bits 整數。"""
+    kx, sx, fx = _r28b_fp_split(x, bits)
+    ky, sy, fy = _r28b_fp_split(y, bits)
+    if op == "sub":
+        sy ^= 1
+        if fy is not None:
+            fy = -fy
+        op = "add"
+    if kx == "nan":
+        return x | (1 << (_r28b_fp_params(bits)[1] - 1))
+    if ky == "nan":
+        return y | (1 << (_r28b_fp_params(bits)[1] - 1))
+    if op == "add":
+        if kx == "inf" or ky == "inf":
+            if kx == "inf" and ky == "inf" and sx != sy:
+                return _r28b_fp_qnan(bits, 1)
+            s = sx if kx == "inf" else sy
+            return _r28b_round_fraction(
+                Fraction(10) ** 400 if not s
+                else -Fraction(10) ** 400, bits, 0) \
+                if False else ((s << (bits - 1))
+                               | (((1 << _r28b_fp_params(
+                                   bits)[0]) - 1)
+                                  << _r28b_fp_params(bits)[1]))
+        fr = fx + fy
+        hint = sx if (kx == "zero" and ky == "zero"
+                      and sx == sy) else (1 if mode == 1
+                                          and fr == 0 else 0)
+        return _r28b_round_fraction(fr, bits, mode, hint)
+    if op == "mul":
+        sign = sx ^ sy
+        if kx == "inf" or ky == "inf":
+            if kx == "zero" or ky == "zero":
+                return _r28b_fp_qnan(bits, 1)
+            exp_bits, mant_bits = _r28b_fp_params(bits)
+            return (sign << (bits - 1)) \
+                | (((1 << exp_bits) - 1) << mant_bits)
+        return _r28b_round_fraction(fx * fy, bits, mode, sign)
+    # div
+    sign = sx ^ sy
+    exp_bits, mant_bits = _r28b_fp_params(bits)
+    inf_bits = (sign << (bits - 1)) \
+        | (((1 << exp_bits) - 1) << mant_bits)
+    if kx == "inf" and ky == "inf":
+        return _r28b_fp_qnan(bits, 1)
+    if kx == "inf":
+        return inf_bits
+    if ky == "inf":
+        return sign << (bits - 1)
+    if ky == "zero":
+        if kx == "zero":
+            return _r28b_fp_qnan(bits, 1)
+        return inf_bits
+    return _r28b_round_fraction(fx / fy, bits, mode, sign)
+
+
+def _r28b_fp_sqrt(x, bits, mode):
+    import math as _math
+    from fractions import Fraction
+    kind, sign, fr = _r28b_fp_split(x, bits)
+    exp_bits, mant_bits = _r28b_fp_params(bits)
+    if kind == "nan":
+        return x | (1 << (mant_bits - 1))
+    if kind == "zero":
+        return x
+    if sign:
+        return _r28b_fp_qnan(bits, 1)
+    if kind == "inf":
+        return x
+    bias = (1 << (exp_bits - 1)) - 1
+    emin = 1 - bias
+    # 結果 exponent 約 floor(e/2)
+    e = fr.numerator.bit_length() - fr.denominator.bit_length()
+    while Fraction(2) ** e > fr:
+        e -= 1
+    while Fraction(2) ** (e + 1) <= fr:
+        e += 1
+    re = e // 2
+    if re < emin:
+        qexp = emin - mant_bits
+    else:
+        qexp = re - mant_bits
+    scaled2 = fr / Fraction(2) ** (2 * qexp)
+    n = _math.isqrt(scaled2.numerator // scaled2.denominator)
+    while Fraction(n + 1) ** 2 <= scaled2:
+        n += 1
+    while Fraction(n) ** 2 > scaled2:
+        n -= 1
+    if Fraction(n) ** 2 == scaled2:
+        pass
+    elif mode == 0:
+        mid = Fraction(2 * n + 1, 2) ** 2
+        if scaled2 > mid or (scaled2 == mid and n & 1):
+            n += 1
+    elif mode == 2:  # ru（正數 ceil）
+        n += 1
+    # rd/rz 正數 trunc
+    return _r28b_round_fraction(
+        Fraction(n) * Fraction(2) ** qexp, bits, 0)
+
+
+def _r28b_fp_to_int(x, src_bits, dst_bits, signed, mode):
+    """FP -> int；mode None=trunc。overflow/NaN 回 indefinite
+    （signed/unsigned 皆 0x8000...，x86 語意）。"""
+    kind, sign, fr = _r28b_fp_split(x, src_bits)
+    indef = 1 << (dst_bits - 1)
+    if kind in ("nan", "inf"):
+        return indef
+    if mode is None:
+        n = int(fr)  # trunc toward zero
+    else:
+        mag = _r28b_round_int(abs(fr), mode, sign)
+        n = -mag if sign else mag
+    if signed:
+        lo, hi = -(1 << (dst_bits - 1)), \
+            (1 << (dst_bits - 1)) - 1
+    else:
+        lo, hi = 0, (1 << dst_bits) - 1
+    if n < lo or n > hi:
+        return indef
+    return n & ((1 << dst_bits) - 1)
+
+
+def _r28b_bf16_from_f32(x):
+    """float32 bits -> bf16 bits（round-to-nearest-even）。"""
+    if (x >> 23) & 0xFF == 0xFF and x & 0x7FFFFF:
+        return ((x >> 16) | 0x40) & 0xFFFF  # quiet NaN
+    lsb = (x >> 16) & 1
+    return ((x + 0x7FFF + lsb) >> 16) & 0xFFFF
+
+
+def _r28b_exec_evex_ext(sim, insn, rd, rd_src2, wr_vec, wr_k,
+                        mask, zeroing, elem, scalar):
+    """第二十八輪 B 擴充執行；False=未處理（交既有路徑）、
+    None=已執行、str=未支援說明。"""
+    import math as _math
+    from fractions import Fraction
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    rounding = insn.get("evex_rounding")
+    width = ops[0][2] if ops and ops[0][0] == "zmm" else 512
+
+    def lanes_of(op, e, w, broadcast=False):
+        v = rd_src2(op, w) if broadcast else rd(op)
+        return _r25c_lanes(v, e, w)
+
+    def write_dst(op, val, w, e):
+        if op[0] == "zmm":
+            old = rd(op)
+            val = _r27b_mask_apply(val, old, w, e, mask,
+                                   zeroing)
+            _r27b_write_zmm(sim, op[1], w, val)
+        else:
+            # 記憶體目的：mask 逐 lane 條件寫（非 compact）
+            addr = sim.ea(op)
+            for k, v in enumerate(_r25c_lanes(val, e, w)):
+                if not mask or (mask >> k) & 1:
+                    sim.write_mem(addr + k * (e // 8), e, v)
+
+    # ── embedded rounding：FP 二元 / sqrt / FMA / scalef ──
+    if rounding is not None and mn.startswith(
+            ("vadd", "vsub", "vmul", "vdiv")) \
+            and mn.endswith(("ps", "pd", "ss", "sd")):
+        w = 128 if scalar else width
+        a = lanes_of(ops[1], elem, w)
+        b = lanes_of(ops[2], elem, w, broadcast=True)
+        op = mn[1:4]
+        out = [a[k] if scalar and k else
+               _r28b_fp_arith(a[k], b[k], elem, op, rounding)
+               for k in range(len(a))]
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if rounding is not None and mn.startswith("vsqrt"):
+        w = 128 if scalar else width
+        src = lanes_of(ops[2] if scalar else ops[1], elem, w,
+                       broadcast=True)
+        keep = lanes_of(ops[1], elem, w) if scalar else src
+        out = [keep[k] if scalar and k else
+               _r28b_fp_sqrt(src[k], elem, rounding)
+               for k in range(len(src))]
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if rounding is not None and ("fmadd" in mn
+                                 or "fmsub" in mn):
+        w = 128 if scalar else width
+        form_no = "132" if "132" in mn else \
+            "213" if "213" in mn else "231"
+        dst_v, s1_v = rd(ops[0]), rd(ops[1])
+        s2_v = rd_src2(ops[2], w)
+        if form_no == "132":
+            mul_a, mul_b, add_v = dst_v, s2_v, s1_v
+        elif form_no == "213":
+            mul_a, mul_b, add_v = s1_v, dst_v, s2_v
+        else:
+            mul_a, mul_b, add_v = s1_v, s2_v, dst_v
+        la = _r25c_lanes(mul_a, elem, w)
+        lb = _r25c_lanes(mul_b, elem, w)
+        lc = _r25c_lanes(add_v, elem, w)
+        keep = _r25c_lanes(s1_v, elem, w)
+        neg_prod = mn.startswith("vfnm")
+        sub = "fmsub" in mn or "fnmsub" in mn
+        out = []
+        for k in range(len(la)):
+            if scalar and k:
+                out.append(keep[k])
+                continue
+            ka, sa, fa = _r28b_fp_split(la[k], elem)
+            kb, sb, fb = _r28b_fp_split(lb[k], elem)
+            kc, sc, fc = _r28b_fp_split(lc[k], elem)
+            if ka == "nan":
+                out.append(la[k] | (1 << (
+                    _r28b_fp_params(elem)[1] - 1)))
+                continue
+            if kb == "nan":
+                out.append(lb[k] | (1 << (
+                    _r28b_fp_params(elem)[1] - 1)))
+                continue
+            if kc == "nan":
+                out.append(lc[k] | (1 << (
+                    _r28b_fp_params(elem)[1] - 1)))
+                continue
+            prod_sign = sa ^ sb ^ (1 if neg_prod else 0)
+            add_sign = sc ^ (1 if sub else 0)
+            if ka == "inf" or kb == "inf":
+                if ka == "zero" or kb == "zero":
+                    out.append(_r28b_fp_qnan(elem, 1))
+                elif kc == "inf" and add_sign != prod_sign:
+                    out.append(_r28b_fp_qnan(elem, 1))
+                else:
+                    exp_bits, mant_bits = \
+                        _r28b_fp_params(elem)
+                    out.append((prod_sign << (elem - 1))
+                               | (((1 << exp_bits) - 1)
+                                  << mant_bits))
+                continue
+            if kc == "inf":
+                exp_bits, mant_bits = _r28b_fp_params(elem)
+                out.append((add_sign << (elem - 1))
+                           | (((1 << exp_bits) - 1)
+                              << mant_bits))
+                continue
+            prod = fa * fb
+            if neg_prod:
+                prod = -prod
+            fr = prod - fc if sub else prod + fc
+            hint = prod_sign if fr == 0 and prod == 0 \
+                and fc == 0 and prod_sign == add_sign else \
+                (1 if rounding == 1 and fr == 0 else 0)
+            out.append(_r28b_round_fraction(
+                fr, elem, rounding, hint))
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if rounding is not None and mn.startswith("vscalef"):
+        w = 128 if scalar else width
+        a = lanes_of(ops[1], elem, w)
+        b = lanes_of(ops[2], elem, w, broadcast=True)
+        out = []
+        for k in range(len(a)):
+            if scalar and k:
+                out.append(a[k])
+                continue
+            ka, sa, fa = _r28b_fp_split(a[k], elem)
+            kb, sb, fb = _r28b_fp_split(b[k], elem)
+            if ka == "nan":
+                out.append(a[k] | (1 << (
+                    _r28b_fp_params(elem)[1] - 1)))
+            elif kb == "nan":
+                out.append(b[k] | (1 << (
+                    _r28b_fp_params(elem)[1] - 1)))
+            elif ka in ("inf", "zero"):
+                out.append(a[k])
+            elif kb == "inf":
+                if sb:
+                    out.append(sa << (elem - 1))
+                else:
+                    exp_bits, mant_bits = \
+                        _r28b_fp_params(elem)
+                    out.append((sa << (elem - 1))
+                               | (((1 << exp_bits) - 1)
+                                  << mant_bits))
+            else:
+                shift = int(fb)  # trunc
+                if shift > 10000:
+                    fr = Fraction(10) ** 400
+                    if sa:
+                        fr = -fr
+                    out.append(_r28b_round_fraction(
+                        fr, elem, rounding))
+                elif shift < -10000:
+                    out.append(_r28b_round_fraction(
+                        Fraction(0), elem, rounding, sa)
+                        if rounding not in (1, 2) else
+                        _r28b_round_fraction(
+                            Fraction(1, 10 ** 400)
+                            * (-1 if sa else 1),
+                            elem, rounding, sa))
+                else:
+                    out.append(_r28b_round_fraction(
+                        fa * Fraction(2) ** shift,
+                        elem, rounding, sa))
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+
+    # ── cvt 擴充（含 rounding 版）──
+    if mn.startswith(("vcvt", "vcvtt")):
+        mode = rounding  # None 時 rn（trunc 類另判）
+        if mn in ("vcvtss2usi", "vcvttss2usi",
+                  "vcvtsd2usi", "vcvttsd2usi"):
+            src = rd(ops[1]) & ((1 << elem) - 1)
+            val = _r28b_fp_to_int(
+                src, elem, ops[0][2], False,
+                None if "vcvtt" in mn else
+                (mode if mode is not None else 0))
+            _r25c_write(sim, ops[0], val)
+            return None
+        if mn in ("vcvtusi2ss", "vcvtusi2sd"):
+            intval = rd(ops[2]) & ((1 << elem) - 1)
+            val = _r28b_round_fraction(
+                Fraction(intval), elem,
+                mode if mode is not None else 0)
+            m = (1 << elem) - 1
+            wr_vec(ops[0], (rd(ops[1]) & ~m) | val)
+            return None
+        if mn in ("vcvtss2sd", "vcvtsd2ss"):
+            src_elem = 32 if mn == "vcvtss2sd" else 64
+            dst_elem = 64 if mn == "vcvtss2sd" else 32
+            src = rd(ops[2]) & ((1 << src_elem) - 1)
+            kind, sign, fr = _r28b_fp_split(src, src_elem)
+            if kind == "nan":
+                val = _r28b_fp_qnan(dst_elem, sign)
+            elif kind == "inf":
+                exp_bits, mant_bits = \
+                    _r28b_fp_params(dst_elem)
+                val = (sign << (dst_elem - 1)) \
+                    | (((1 << exp_bits) - 1) << mant_bits)
+            else:
+                val = _r28b_round_fraction(
+                    fr, dst_elem,
+                    mode if mode is not None else 0, sign)
+            m = (1 << dst_elem) - 1
+            wr_vec(ops[0], (rd(ops[1]) & ~m) | val)
+            return None
+        if mn == "vcvtph2ps":
+            src_w = insn.get("evex_src2_bits") or width // 2
+            src = lanes_of(ops[1], 16, src_w, broadcast=True)
+            out = []
+            for h in src:
+                kind, sign, fr = _r28b_fp_split(h, 16)
+                if kind == "nan":
+                    out.append(_r28b_fp_qnan(32, sign))
+                elif kind == "inf":
+                    out.append((sign << 31) | 0x7F800000)
+                else:
+                    out.append(_r28b_round_fraction(
+                        fr, 32, 0, sign))
+            wr_vec(ops[0], _r25c_pack(out, 32))
+            return None
+        if mn == "vcvtps2ph":
+            imm = ops[2][1]
+            cmode = 0 if imm & 4 else imm & 3
+            src = lanes_of(ops[1], 32, width, broadcast=True)
+            out = []
+            for x in src:
+                kind, sign, fr = _r28b_fp_split(x, 32)
+                if kind == "nan":
+                    out.append(_r28b_fp_qnan(16, sign))
+                elif kind == "inf":
+                    out.append((sign << 15) | 0x7C00)
+                else:
+                    out.append(_r28b_round_fraction(
+                        fr, 16, cmode, sign))
+            write_dst(ops[0], _r25c_pack(out, 16),
+                      insn.get("evex_mem_bits") or width // 2,
+                      16)
+            return None
+        # packed cvt：依名稱解析 src/dst 型別
+        _cvt = {
+            # name: (src_kind, src_elem, dst_kind, dst_elem)
+            "vcvtps2pd": ("f", 32, "f", 64),
+            "vcvtpd2ps": ("f", 64, "f", 32),
+            "vcvtdq2ps": ("i", 32, "f", 32),
+            "vcvtdq2pd": ("i", 32, "f", 64),
+            "vcvtps2dq": ("f", 32, "i", 32),
+            "vcvttps2dq": ("f", 32, "i", 32),
+            "vcvtpd2dq": ("f", 64, "i", 32),
+            "vcvttpd2dq": ("f", 64, "i", 32),
+            "vcvtps2udq": ("f", 32, "u", 32),
+            "vcvttps2udq": ("f", 32, "u", 32),
+            "vcvtpd2udq": ("f", 64, "u", 32),
+            "vcvttpd2udq": ("f", 64, "u", 32),
+            "vcvtudq2ps": ("u", 32, "f", 32),
+            "vcvtudq2pd": ("u", 32, "f", 64),
+            "vcvtqq2ps": ("i", 64, "f", 32),
+            "vcvtqq2pd": ("i", 64, "f", 64),
+            "vcvtuqq2ps": ("u", 64, "f", 32),
+            "vcvtuqq2pd": ("u", 64, "f", 64),
+            "vcvtps2qq": ("f", 32, "i", 64),
+            "vcvttps2qq": ("f", 32, "i", 64),
+            "vcvtpd2qq": ("f", 64, "i", 64),
+            "vcvttpd2qq": ("f", 64, "i", 64),
+            "vcvtps2uqq": ("f", 32, "u", 64),
+            "vcvttps2uqq": ("f", 32, "u", 64),
+            "vcvtpd2uqq": ("f", 64, "u", 64),
+            "vcvttpd2uqq": ("f", 64, "u", 64),
+        }
+        if mn in _cvt:
+            sk, se, dk, de = _cvt[mn]
+            src_w = insn.get("evex_src2_bits") or width
+            src = lanes_of(ops[1], se, src_w, broadcast=True)
+            trunc = mn.startswith("vcvtt")
+            out = []
+            for x in src:
+                if sk == "f" and dk in ("i", "u"):
+                    out.append(_r28b_fp_to_int(
+                        x, se, de, dk == "i",
+                        None if trunc else
+                        (mode if mode is not None else 0)))
+                elif sk in ("i", "u") and dk == "f":
+                    val = _r25c_sx_lane(x, se) if sk == "i" \
+                        else x
+                    out.append(_r28b_round_fraction(
+                        Fraction(val), de,
+                        mode if mode is not None else 0))
+                else:  # f->f
+                    kind, sign, fr = _r28b_fp_split(x, se)
+                    if kind == "nan":
+                        out.append(_r28b_fp_qnan(de, sign))
+                    elif kind == "inf":
+                        exp_bits, mant_bits = \
+                            _r28b_fp_params(de)
+                        out.append((sign << (de - 1))
+                                   | (((1 << exp_bits) - 1)
+                                      << mant_bits))
+                    else:
+                        out.append(_r28b_round_fraction(
+                            fr, de,
+                            mode if mode is not None else 0,
+                            sign))
+            wr_vec(ops[0], _r25c_pack(out, de))
+            return None
+        if mn not in ("vcvtneps2bf16", "vcvtne2ps2bf16"):
+            return False
+
+    # ── permute b/w、shufbitqmb ──
+    if mn in ("vpermb", "vpermw"):
+        idx = lanes_of(ops[1], elem, width)
+        src = lanes_of(ops[2], elem, width, broadcast=True)
+        n = width // elem
+        wr_vec(ops[0], _r25c_pack(
+            [src[i % n] for i in idx], elem))
+        return None
+    if mn == "vpshufbitqmb":
+        a = lanes_of(ops[1], 64, width)
+        b = lanes_of(ops[2], 8, width, broadcast=True)
+        out = 0
+        for i, idx in enumerate(b):
+            if (a[i // 8] >> (idx & 63)) & 1:
+                out |= 1 << i
+        wr_k(ops[0], out, width // 8)
+        return None
+
+    # ── expand / compress / conflict ──
+    if mn.startswith(("vexpand", "vpexpand")):
+        src = lanes_of(ops[1], elem, width, broadcast=True)
+        old = lanes_of(ops[0], elem, width)
+        sel = mask if insn.get("evex_aaa") else \
+            (1 << (width // elem)) - 1
+        out = []
+        j = 0
+        for k in range(width // elem):
+            if (sel >> k) & 1:
+                out.append(src[j] if j < len(src) else 0)
+                j += 1
+            else:
+                out.append(0 if zeroing else old[k])
+        _r27b_write_zmm(sim, ops[0][1], width,
+                        _r25c_pack(out, elem))
+        return None
+    if mn.startswith(("vcompress", "vpcompress")):
+        src = lanes_of(ops[1], elem, width)
+        sel = mask if insn.get("evex_aaa") else \
+            (1 << (width // elem)) - 1
+        picked = [src[k] for k in range(width // elem)
+                  if (sel >> k) & 1]
+        if ops[0][0] == "zmm":
+            old = lanes_of(ops[0], elem, width)
+            out = picked + [0 if zeroing else old[k]
+                            for k in range(len(picked),
+                                           width // elem)]
+            _r27b_write_zmm(sim, ops[0][1], width,
+                            _r25c_pack(out, elem))
+        else:
+            addr = sim.ea(ops[0])
+            for k, v in enumerate(picked):
+                sim.write_mem(addr + k * (elem // 8), elem, v)
+        return None
+    if mn.startswith("vpconflict"):
+        src = lanes_of(ops[1], elem, width, broadcast=True)
+        out = []
+        for i, v in enumerate(src):
+            bits = 0
+            for j in range(i):
+                if src[j] == v:
+                    bits |= 1 << j
+            out.append(bits)
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+
+    # ── rotate / variable shift word ──
+    if mn in ("vprold", "vprolq", "vprord", "vprorq") \
+            and len(ops) == 3 and ops[2][0] == "imm":
+        cnt = ops[2][1] % elem
+        src = lanes_of(ops[1], elem, width)
+        m = (1 << elem) - 1
+        if mn.startswith("vprol"):
+            out = [((v << cnt) | (v >> (elem - cnt))) & m
+                   if cnt else v for v in src]
+        else:
+            out = [((v >> cnt) | (v << (elem - cnt))) & m
+                   if cnt else v for v in src]
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn.startswith(("vprolv", "vprorv")):
+        a = lanes_of(ops[1], elem, width)
+        b = lanes_of(ops[2], elem, width, broadcast=True)
+        m = (1 << elem) - 1
+        out = []
+        for v, c in zip(a, b):
+            cnt = c % elem
+            if mn.startswith("vprolv"):
+                out.append(((v << cnt)
+                            | (v >> (elem - cnt))) & m
+                           if cnt else v)
+            else:
+                out.append(((v >> cnt)
+                            | (v << (elem - cnt))) & m
+                           if cnt else v)
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn in ("vpsrlvw", "vpsllvw", "vpsravw"):
+        a = lanes_of(ops[1], 16, width)
+        b = lanes_of(ops[2], 16, width, broadcast=True)
+        out = []
+        for v, c in zip(a, b):
+            cnt = c & 15
+            if mn == "vpsllvw":
+                out.append(v << cnt)
+            elif mn == "vpsravw":
+                out.append(_r25c_sx_lane(v, 16) >> cnt)
+            else:
+                out.append(v >> cnt)
+        wr_vec(ops[0], _r25c_pack(out, 16))
+        return None
+
+    # ── 整數乘法擴充 ──
+    if mn in ("vpmullq", "vpmuldq", "vpmulhrsw",
+              "vpmaddubsw"):
+        if mn == "vpmaddubsw":
+            a = lanes_of(ops[1], 8, width)
+            b = lanes_of(ops[2], 8, width, broadcast=True)
+            out = []
+            for k in range(0, len(a), 2):
+                total = a[k] * _r25c_sx_lane(b[k], 8) \
+                    + a[k + 1] * _r25c_sx_lane(b[k + 1], 8)
+                out.append(_r25c_sat(total, 16, True))
+            wr_vec(ops[0], _r25c_pack(out, 16))
+            return None
+        a = lanes_of(ops[1], elem, width)
+        b = lanes_of(ops[2], elem, width, broadcast=True)
+        out = []
+        for x, y in zip(a, b):
+            if mn == "vpmullq":
+                out.append(_r25c_sx_lane(x, 64)
+                           * _r25c_sx_lane(y, 64))
+            elif mn == "vpmuldq":
+                out.append(_r25c_sx_lane(x & 0xFFFFFFFF, 32)
+                           * _r25c_sx_lane(y & 0xFFFFFFFF,
+                                           32))
+            else:
+                prod = _r25c_sx_lane(x, 16) \
+                    * _r25c_sx_lane(y, 16)
+                out.append(_r25c_sat(
+                    ((prod >> 14) + 1) >> 1, 16, True))
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+
+    # ── down/up convert ──
+    if mn.startswith("vpmov") and insn.get("evex_form") \
+            == "downcvt":
+        src_elem = insn.get("evex_src_elem") or elem * 2
+        src = lanes_of(ops[1], src_elem,
+                       insn.get("evex_src2_bits") or 512)
+        sat = "vpmovs" in mn or "vpmovus" in mn
+        unsigned_sat = "vpmovus" in mn
+        out = []
+        for v in src:
+            if sat:
+                out.append(_r25c_sat(
+                    _r25c_sx_lane(v, src_elem), elem,
+                    not unsigned_sat))
+            else:
+                out.append(v & ((1 << elem) - 1))
+        write_dst(ops[0], _r25c_pack(out, elem),
+                  insn.get("evex_mem_bits")
+                  or len(out) * elem, elem)
+        return None
+    if mn.startswith(("vpmovsx", "vpmovzx")):
+        src_elem = insn.get("evex_src_elem") or 8
+        src_w = insn.get("evex_src2_bits") or width // 2
+        src = lanes_of(ops[1], src_elem, src_w,
+                       broadcast=True)
+        out = [_r25c_sx_lane(v, src_elem)
+               if mn.startswith("vpmovsx") else v
+               for v in src]
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+
+    # ── shuffle / dup / permil ──
+    if mn in ("vpshufhw", "vpshuflw"):
+        imm = ops[2][1]
+        src = lanes_of(ops[1], 16, width, broadcast=True)
+        out = list(src)
+        for base in range(0, len(src), 8):
+            half = 4 if mn == "vpshufhw" else 0
+            for k in range(4):
+                out[base + half + k] = src[
+                    base + half + ((imm >> (2 * k)) & 3)]
+        wr_vec(ops[0], _r25c_pack(out, 16))
+        return None
+    if mn in ("vmovsldup", "vmovshdup", "vmovddup"):
+        if mn == "vmovddup":
+            src = lanes_of(ops[1], 64, width, broadcast=True)
+            out = [src[k & ~1] for k in range(len(src))]
+            wr_vec(ops[0], _r25c_pack(out, 64))
+        else:
+            src = lanes_of(ops[1], 32, width, broadcast=True)
+            off = 0 if mn == "vmovsldup" else 1
+            out = [src[(k & ~1) | off]
+                   for k in range(len(src))]
+            wr_vec(ops[0], _r25c_pack(out, 32))
+        return None
+    if mn in ("vpermilps", "vpermilpd"):
+        src = lanes_of(ops[1], elem, width)
+        per128 = 128 // elem
+        out = []
+        if ops[2][0] == "imm":
+            imm = ops[2][1]
+            for base in range(0, len(src), per128):
+                chunk = base // per128
+                for k in range(per128):
+                    if elem == 32:
+                        sel = (imm >> (2 * k)) & 3
+                    else:
+                        sel = (imm >> (2 * chunk + k)) & 1
+                    out.append(src[base + sel])
+        else:
+            idx = lanes_of(ops[2], elem, width,
+                           broadcast=True)
+            for k, iv in enumerate(idx):
+                base = (k // per128) * per128
+                sel = iv & (per128 - 1) if elem == 32 \
+                    else (iv >> 1) & 1
+                out.append(src[base + sel])
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn.startswith(("vinsertf32x8", "vinsertf64x4",
+                      "vinserti32x8", "vinserti64x4")):
+        imm = ops[3][1] & 1
+        cur = rd(ops[1])
+        chunk = rd(ops[2]) & ((1 << 256) - 1)
+        m = ((1 << 256) - 1) << (256 * imm)
+        wr_vec(ops[0], (cur & ~m) | (chunk << (256 * imm)))
+        return None
+    if mn.startswith(("vextractf32x8", "vextractf64x4",
+                      "vextracti32x8", "vextracti64x4")):
+        imm = ops[2][1] & 1
+        chunk = (rd(ops[1]) >> (256 * imm)) \
+            & ((1 << 256) - 1)
+        if ops[0][0] == "zmm":
+            write_dst(ops[0], chunk, 256, elem)
+        else:
+            addr = sim.ea(ops[0])
+            for k, v in enumerate(_r25c_lanes(chunk, elem,
+                                              256)):
+                if not mask or (mask >> k) & 1:
+                    sim.write_mem(addr + k * (elem // 8),
+                                  elem, v)
+        return None
+
+    # ── range / reduce / fixupimm / fpclass ──
+    if mn.startswith("vrange"):
+        w = 128 if scalar else width
+        a = lanes_of(ops[1], elem, w)
+        b = lanes_of(ops[2], elem, w, broadcast=True)
+        imm = ops[3][1]
+        out = []
+        for k in range(len(a)):
+            if scalar and k:
+                out.append(a[k])
+                continue
+            ka, sa, fa = _r28b_fp_split(a[k], elem)
+            kb, sb, fb = _r28b_fp_split(b[k], elem)
+            if ka == "nan":
+                out.append(a[k] | (1 << (
+                    _r28b_fp_params(elem)[1] - 1)))
+                continue
+            if kb == "nan":
+                out.append(b[k] | (1 << (
+                    _r28b_fp_params(elem)[1] - 1)))
+                continue
+            # magnitude 選擇：0 |min| 1 |max| 2 absmin 3 absmax
+            def mag(kind, fr):
+                return Fraction(10) ** 400 if kind == "inf" \
+                    else abs(fr)
+            ma, mb = mag(ka, fa), mag(kb, fb)
+            op = imm & 3
+            if op == 0:
+                chosen = a[k] if fa <= fb else b[k]
+                chosen_mag = abs(_r28b_fp_split(
+                    chosen, elem)[2]) \
+                    if _r28b_fp_split(chosen, elem)[0] \
+                    != "inf" else None
+            elif op == 1:
+                chosen = a[k] if fa >= fb else b[k]
+                chosen_mag = abs(_r28b_fp_split(
+                    chosen, elem)[2]) \
+                    if _r28b_fp_split(chosen, elem)[0] \
+                    != "inf" else None
+            elif op == 2:
+                chosen = a[k] if ma <= mb else b[k]
+                chosen_mag = min(ma, mb)
+            else:
+                chosen = a[k] if ma >= mb else b[k]
+                chosen_mag = max(ma, mb)
+            sign_ctl = (imm >> 2) & 3
+            sign = sa if sign_ctl == 0 else sb \
+                if sign_ctl == 1 else 0 if sign_ctl == 2 else 1
+            ck, _cs, _cf = _r28b_fp_split(chosen, elem)
+            if ck == "inf":
+                exp_bits, mant_bits = _r28b_fp_params(elem)
+                out.append((sign << (elem - 1))
+                           | (((1 << exp_bits) - 1)
+                              << mant_bits))
+            else:
+                out.append(_r28b_round_fraction(
+                    -chosen_mag if sign else chosen_mag,
+                    elem, 0, sign))
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn.startswith("vreduce"):
+        w = 128 if scalar else width
+        src_op = ops[2] if scalar else ops[1]
+        imm = ops[-1][1]
+        src = lanes_of(src_op, elem, w, broadcast=True)
+        keep = lanes_of(ops[1], elem, w) if scalar else src
+        mode = imm & 3
+        nfrac = (imm >> 4) & 15
+        quantum = Fraction(1, 1 << nfrac)
+        out = []
+        for k, x in enumerate(src):
+            if scalar and k:
+                out.append(keep[k])
+                continue
+            kind, sign, fr = _r28b_fp_split(x, elem)
+            if kind == "nan":
+                out.append(x | (1 << (
+                    _r28b_fp_params(elem)[1] - 1)))
+            elif kind == "inf":
+                out.append(_r28b_fp_qnan(elem, 1))
+            elif kind == "zero":
+                out.append(x)
+            else:
+                q = _r28b_round_int(abs(fr) / quantum,
+                                    mode, sign)
+                if sign:
+                    q = -q
+                out.append(_r28b_round_fraction(
+                    fr - q * quantum, elem, 0,
+                    sign if fr - q * quantum == 0 else 0))
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn.startswith("vfixupimm"):
+        # dest 初值=src1 值、ops[1]=class 來源、ops[2]=table
+        w = 128 if scalar else width
+        dst_old = lanes_of(ops[0], elem, w)
+        cls_src = lanes_of(ops[1], elem, w)
+        table = lanes_of(ops[2], elem, w, broadcast=True)
+        keep = lanes_of(ops[1], elem, w) if scalar else dst_old
+        out = []
+        for k in range(len(dst_old)):
+            if scalar and k:
+                out.append(keep[k])
+                continue
+            x = cls_src[k]
+            kind, sign, fr = _r28b_fp_split(x, elem)
+            exp_bits, mant_bits = _r28b_fp_params(elem)
+            mant = x & ((1 << mant_bits) - 1)
+            if kind == "nan":
+                cls = 1 if not (mant >> (mant_bits - 1)) & 1 \
+                    else 0
+            elif kind == "zero":
+                cls = 2
+            elif kind == "inf":
+                cls = 5 if not sign else 4
+            else:
+                exp = (x >> mant_bits) \
+                    & ((1 << exp_bits) - 1)
+                cls = (7 if not sign else 6)
+            resp = (table[k] >> (4 * cls)) & 15
+            max_bits = (((1 << exp_bits) - 2) << mant_bits) \
+                | ((1 << mant_bits) - 1)
+            if resp == 0:
+                val = dst_old[k]
+            elif resp == 1:
+                val = x
+            elif resp == 2:
+                val = x | (1 << (mant_bits - 1)) \
+                    | (((1 << exp_bits) - 1) << mant_bits)
+            elif resp == 3:
+                val = _r28b_fp_qnan(elem, 1)
+            elif resp == 4:
+                val = (1 << (elem - 1)) \
+                    | (((1 << exp_bits) - 1) << mant_bits)
+            elif resp == 5:
+                val = ((1 << exp_bits) - 1) << mant_bits
+            elif resp == 6:
+                val = (sign << (elem - 1)) \
+                    | (((1 << exp_bits) - 1) << mant_bits)
+            elif resp == 7:
+                val = 1 << (elem - 1)
+            elif resp == 8:
+                val = 0
+            elif resp in (9, 10, 11, 12, 13):
+                fv = {9: -1.0, 10: 1.0, 11: 0.5, 12: 90.0,
+                      13: _math.pi / 2}[resp]
+                val = _r25c_f64_bits(fv) if elem == 64 \
+                    else _r25c_f32_bits(fv)
+            elif resp == 14:
+                val = max_bits
+            else:
+                val = (1 << (elem - 1)) | max_bits
+            out.append(val)
+        wr_vec(ops[0], _r25c_pack(out, elem),
+               old=rd(ops[0]))
+        return None
+    if mn.startswith("vfpclass"):
+        src_w = insn.get("evex_src2_bits") or width
+        src = lanes_of(ops[1], elem, src_w, broadcast=True)
+        imm = ops[2][1]
+        out = 0
+        for k, x in enumerate(src):
+            if scalar and k:
+                break
+            kind, sign, fr = _r28b_fp_split(x, elem)
+            exp_bits, mant_bits = _r28b_fp_params(elem)
+            mant = x & ((1 << mant_bits) - 1)
+            exp = (x >> mant_bits) & ((1 << exp_bits) - 1)
+            cls = 0
+            if kind == "nan":
+                cls |= 0x80 if not (mant >> (mant_bits - 1)) \
+                    & 1 else 0x01
+            elif kind == "zero":
+                cls |= 0x04 if sign else 0x02
+            elif kind == "inf":
+                cls |= 0x10 if sign else 0x08
+            else:
+                if exp == 0:
+                    cls |= 0x20
+                if sign:
+                    cls |= 0x40
+            if cls & imm:
+                out |= 1 << k
+        wr_k(ops[0], out, 1 if scalar else src_w // elem)
+        return None
+
+    # ── gather / scatter（VSIB）──
+    if mn.startswith(("vgather", "vpgather",
+                      "vscatter", "vpscatter")):
+        vsib = ops[1] if "gather" in mn else ops[0]
+        _tag, ebits, base, idx_reg, scale, disp, _seg, \
+            index_elem, index_width = vsib
+        base_val = sim.get_reg(base, 64) \
+            if base is not None else 0
+        idx_val = _r27b_ensure_zmm(sim)[idx_reg & 31]
+        indices = _r25c_lanes(idx_val, index_elem,
+                              index_width)
+        n = len(indices)
+        if "gather" in mn:
+            old = lanes_of(ops[0], elem, width)
+            out = list(old)
+            for k in range(n):
+                if mask and not (mask >> k) & 1:
+                    if zeroing:
+                        out[k] = 0
+                    continue
+                addr = base_val \
+                    + _r25c_sx_lane(indices[k], index_elem) \
+                    * scale + disp
+                out[k] = sim.read_mem(addr, elem)
+            _r27b_write_zmm(sim, ops[0][1], width,
+                            _r25c_pack(out, elem))
+        else:
+            src = lanes_of(ops[1], elem, width)
+            for k in range(n):
+                if mask and not (mask >> k) & 1:
+                    continue
+                addr = base_val \
+                    + _r25c_sx_lane(indices[k], index_elem) \
+                    * scale + disp
+                sim.write_mem(addr, elem, src[k])
+        return None
+
+    # ── AES / PCLMUL / GFNI / IFMA / multishift ──
+    if mn.startswith("vaes"):
+        a = rd(ops[1])
+        b = rd_src2(ops[2], width)
+        out = 0
+        for base in range(0, width, 128):
+            state = list(((a >> base) & ((1 << 128) - 1))
+                         .to_bytes(16, "little"))
+            key = (b >> base) & ((1 << 128) - 1)
+            if mn in ("vaesenc", "vaesenclast"):
+                shifted = [0] * 16
+                for col in range(4):
+                    for row in range(4):
+                        shifted[col * 4 + row] = state[
+                            ((col + row) % 4) * 4 + row]
+                state = [_R26C_AES_SBOX[x] for x in shifted]
+                if mn == "vaesenc":
+                    state = _r26c_aes_mix(state)
+            else:
+                shifted = [0] * 16
+                for col in range(4):
+                    for row in range(4):
+                        shifted[col * 4 + row] = state[
+                            ((col - row) % 4) * 4 + row]
+                state = [_R26C_AES_INV_SBOX[x]
+                         for x in shifted]
+                if mn == "vaesdec":
+                    state = _r26c_aes_mix(state, inverse=True)
+            chunk = int.from_bytes(bytes(state), "little") \
+                ^ key
+            out |= chunk << base
+        wr_vec(ops[0], out)
+        return None
+    if mn == "vpclmulqdq":
+        imm = ops[3][1]
+        a = rd(ops[1])
+        b = rd_src2(ops[2], width)
+        out = 0
+        for base in range(0, width, 128):
+            x = (a >> (base + (64 if imm & 1 else 0))) \
+                & 0xFFFFFFFFFFFFFFFF
+            y = (b >> (base + (64 if imm & 0x10 else 0))) \
+                & 0xFFFFFFFFFFFFFFFF
+            r = 0
+            for k in range(64):
+                if (y >> k) & 1:
+                    r ^= x << k
+            out |= (r & ((1 << 128) - 1)) << base
+        wr_vec(ops[0], out)
+        return None
+    if mn == "vgf2p8mulb":
+        a = lanes_of(ops[1], 8, width)
+        b = lanes_of(ops[2], 8, width, broadcast=True)
+        wr_vec(ops[0], _r25c_pack(
+            [_R26C_GF_MUL(x, y) for x, y in zip(a, b)], 8))
+        return None
+    if mn in ("vgf2p8affineqb", "vgf2p8affineinvqb"):
+        imm = ops[3][1]
+        a = lanes_of(ops[1], 8, width)
+        b = lanes_of(ops[2], 8, width, broadcast=True)
+
+        def gf_inv(v):
+            if v == 0:
+                return 0
+            for cand in range(1, 256):
+                if _R26C_GF_MUL(v, cand) == 1:
+                    return cand
+            return 0
+
+        out = []
+        for k, x in enumerate(a):
+            mat = b[(k // 8) * 8:(k // 8) * 8 + 8]
+            v = gf_inv(x) if mn.endswith("invqb") else x
+            r = 0
+            for bit in range(8):
+                row = mat[7 - bit]
+                r |= (bin(row & v).count("1") & 1) << bit
+            out.append(r ^ imm)
+        wr_vec(ops[0], _r25c_pack(out, 8))
+        return None
+    if mn in ("vpmadd52luq", "vpmadd52huq"):
+        dst = lanes_of(ops[0], 64, width)
+        a = lanes_of(ops[1], 64, width)
+        b = lanes_of(ops[2], 64, width, broadcast=True)
+        m52 = (1 << 52) - 1
+        out = []
+        for d, x, y in zip(dst, a, b):
+            prod = (x & m52) * (y & m52)
+            add = prod & m52 if mn.endswith("luq") \
+                else (prod >> 52) & m52
+            out.append(d + add)
+        wr_vec(ops[0], _r25c_pack(out, 64), old=rd(ops[0]))
+        return None
+    if mn == "vpmultishiftqb":
+        shifts = lanes_of(ops[1], 8, width)
+        data = lanes_of(ops[2], 64, width, broadcast=True)
+        out = []
+        for k, sh in enumerate(shifts):
+            out.append((data[k // 8] >> (sh & 63)) & 0xFF)
+        wr_vec(ops[0], _r25c_pack(out, 8))
+        return None
+
+    # ── VNNI / BF16 ──
+    if mn.startswith("vpdp"):
+        dst = lanes_of(ops[0], 32, width)
+        out = []
+        if mn.startswith("vpdpbusd"):
+            a = lanes_of(ops[1], 8, width)
+            b = lanes_of(ops[2], 8, width, broadcast=True)
+            for k, d in enumerate(dst):
+                total = _r25c_sx_lane(d, 32) + sum(
+                    a[4 * k + j]
+                    * _r25c_sx_lane(b[4 * k + j], 8)
+                    for j in range(4))
+                out.append(_r25c_sat(total, 32, True)
+                           if mn.endswith("s") else total)
+        else:
+            a = lanes_of(ops[1], 16, width)
+            b = lanes_of(ops[2], 16, width, broadcast=True)
+            for k, d in enumerate(dst):
+                total = _r25c_sx_lane(d, 32) + sum(
+                    _r25c_sx_lane(a[2 * k + j], 16)
+                    * _r25c_sx_lane(b[2 * k + j], 16)
+                    for j in range(2))
+                out.append(_r25c_sat(total, 32, True)
+                           if mn.endswith("s") else total)
+        wr_vec(ops[0], _r25c_pack(out, 32), old=rd(ops[0]))
+        return None
+    if mn == "vcvtneps2bf16":
+        src = lanes_of(ops[1], 32, width, broadcast=True) \
+            if ops[1][0] != "zmm" else \
+            lanes_of(ops[1], 32,
+                     insn.get("evex_src2_bits") or 512)
+        out = [_r28b_bf16_from_f32(x) for x in src]
+        write_dst(ops[0], _r25c_pack(out, 16),
+                  insn.get("evex_mem_bits") or width // 2, 16)
+        return None
+    if mn == "vcvtne2ps2bf16":
+        lo = lanes_of(ops[2], 32, width, broadcast=True)
+        hi = lanes_of(ops[1], 32, width)
+        out = [_r28b_bf16_from_f32(x) for x in lo] \
+            + [_r28b_bf16_from_f32(x) for x in hi]
+        wr_vec(ops[0], _r25c_pack(out, 16))
+        return None
+    if mn == "vdpbf16ps":
+        dst = lanes_of(ops[0], 32, width)
+        a = lanes_of(ops[1], 16, width)
+        b = lanes_of(ops[2], 16, width, broadcast=True)
+        out = []
+        for k, d in enumerate(dst):
+            total = _r28b_fp_split(d, 32)[2] or Fraction(0)
+            if _r28b_fp_split(d, 32)[0] == "nan":
+                out.append(d | 0x400000)
+                continue
+            acc = total
+            bad = False
+            for j in range(2):
+                fa = _r28b_fp_split(a[2 * k + j] << 16, 32)
+                fb = _r28b_fp_split(b[2 * k + j] << 16, 32)
+                if fa[0] == "nan" or fb[0] == "nan":
+                    out.append(_r28b_fp_qnan(32, 1))
+                    bad = True
+                    break
+                if fa[0] == "inf" or fb[0] == "inf":
+                    acc = None
+                    break
+                acc += fa[2] * fb[2]
+            if bad:
+                continue
+            if acc is None:
+                out.append(0x7F800000)
+            else:
+                out.append(_r28b_round_fraction(acc, 32, 0))
+        wr_vec(ops[0], _r25c_pack(out, 32), old=rd(ops[0]))
+        return None
+
+    # ── broadcast mask / f32x2 ──
+    if mn.startswith("vpbroadcastm"):
+        kval = sim.kregs[ops[1][1] & 7]
+        out = [((1 << elem) - 1) if (kval >> k) & 1 else 0
+               for k in range(width // elem)]
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn in ("vbroadcastf32x2", "vbroadcasti32x2"):
+        chunk = rd(ops[1]) & ((1 << 64) - 1)
+        wr_vec(ops[0], _r25c_pack(
+            [chunk] * (width // 64), 64))
+        return None
+
+    # ── AVX512ER 近似（精確值近似，明標）──
+    if mn.startswith(("vexp2", "vrsqrt28", "vrcp28")):
+        src = lanes_of(ops[1], elem, width, broadcast=True)
+        out = []
+        for x in src:
+            fx = _r25c_f64(x) if elem == 64 else _r25c_f32(x)
+            if mn.startswith("vexp2"):
+                r = 2.0 ** fx if fx == fx and abs(fx) < 1e6 \
+                    else fx
+            elif mn.startswith("vrsqrt28"):
+                r = _r25c_fdiv(1.0, _math.sqrt(fx)) \
+                    if fx > 0 else float("inf") if fx == 0 \
+                    else float("nan")
+            else:
+                r = _r25c_fdiv(1.0, fx)
+            out.append(_r25c_f64_bits(r) if elem == 64
+                       else _r25c_f32_bits(r))
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    return False
+
+
+def _r27b_exec_evex(sim, insn):
+    """執行 EVEX 子集；回傳 None=已執行，str=未支援說明。"""
+    import math as _math
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    sim._next_va = insn["addr"] + insn["size"]
+    if not insn.get("sim_supported", True):
+        return f"{mn} 僅解碼未模擬（EVEX 子集外，明標）"
+    _r27b_ensure_zmm(sim)
+    elem = insn.get("evex_elem", 32)
+    mask = 0
+    if insn.get("evex_aaa"):
+        mask = sim.kregs[insn["evex_aaa"] & 7]
+    zeroing = bool(insn.get("evex_z"))
+    scalar = bool(insn.get("evex_scalar"))
+
+    def rd(op):
+        return _r25c_read(sim, op)
+
+    def rd_src2(op, width):
+        """src2 讀取：b broadcast 記憶體元素複寫至全寬。"""
+        val = rd(op)
+        if insn.get("evex_b") and op[0] in ("mem", "ripmem"):
+            be = insn.get("evex_bcast_elem") or elem
+            lane = val & ((1 << be) - 1)
+            return _r25c_pack([lane] * (width // be), be)
+        return val
+
+    def wr_vec(op, val, old=None):
+        width = op[2]
+        if old is None:
+            old = rd(op)
+        val = _r27b_mask_apply(val, old, width, elem, mask,
+                               zeroing)
+        _r27b_write_zmm(sim, op[1], width, val)
+
+    def wr_k(op, val, width_lanes):
+        old = sim.kregs[op[1] & 7]
+        if insn.get("evex_aaa"):
+            keep = ~mask & ((1 << width_lanes) - 1)
+            val = (val & mask) | (0 if zeroing else old & keep)
+        sim.kregs[op[1] & 7] = val & ((1 << 64) - 1)
+
+    _ext = _r28b_exec_evex_ext(sim, insn, rd, rd_src2,
+                               wr_vec, wr_k, mask, zeroing,
+                               elem, scalar)
+    if _ext is not False:
+        return _ext
+    # ── 搬移 ──
+    if mn.startswith(("vmovap", "vmovup", "vmovdqa",
+                      "vmovdqu", "vmovnt", "vmovntdqa")):
+        if ops[0][0] == "zmm":
+            wr_vec(ops[0], rd_src2(ops[1], ops[0][2]))
+        else:  # store：mask 逐 lane 條件寫
+            width = ops[1][2]
+            src = rd(ops[1])
+            if mask:
+                addr = sim.ea(ops[0])
+                lanes = _r25c_lanes(src, elem, width)
+                for k, v in enumerate(lanes):
+                    if (mask >> k) & 1:
+                        sim.write_mem(addr + k * (elem // 8),
+                                      elem, v)
+            else:
+                _r25c_write(sim, ops[0], src)
+        return None
+    if mn in ("vmovss", "vmovsd"):
+        bits = 32 if mn == "vmovss" else 64
+        if len(ops) == 3:
+            m = (1 << bits) - 1
+            val = (rd(ops[1]) & ~m) | (rd(ops[2]) & m)
+            # scalar mask 只管低 lane，其餘來自 src1
+            if mask and not (mask & 1):
+                val = (val & ~m) | (0 if zeroing
+                                    else rd(ops[0]) & m)
+            _r27b_write_zmm(sim, ops[0][1], 128, val)
+        else:
+            _r25c_write(sim, ops[0], rd(ops[1])
+                        & ((1 << bits) - 1))
+        return None
+    if mn.startswith(("vbroadcast", "vpbroadcast")):
+        width = ops[0][2]
+        if "f32x4" in mn or "i32x4" in mn:
+            chunk = rd(ops[1]) & ((1 << 128) - 1)
+            val = _r25c_pack([chunk] * (width // 128), 128)
+        else:
+            lane = rd(ops[1]) & ((1 << elem) - 1)
+            val = _r25c_pack([lane] * (width // elem), elem)
+        wr_vec(ops[0], val)
+        return None
+    if mn.startswith("vblendm") or mn.startswith("vpblendm"):
+        # mask 為 blend 選擇（非 writemask 合併至舊 dst）
+        width = ops[0][2]
+        a = _r25c_lanes(rd(ops[1]), elem, width)
+        b = _r25c_lanes(rd_src2(ops[2], width), elem, width)
+        out = [bv if (mask >> k) & 1
+               else (0 if zeroing else av)
+               for k, (av, bv) in enumerate(zip(a, b))]
+        _r27b_write_zmm(sim, ops[0][1], width,
+                        _r25c_pack(out, elem))
+        return None
+    # ── 寫 k：vcmp / vpcmp / vptest / vpcmpeq|gt ──
+    if ops and ops[0][0] == "kreg" and mn.startswith(
+            ("vcmp", "vpcmp", "vptest")):
+        width = ops[1][2]
+        a = _r25c_lanes(rd(ops[1]), elem, width)
+        b = _r25c_lanes(rd_src2(ops[2], width), elem, width)
+        out = 0
+        if mn.startswith("vcmp"):
+            pred = ops[3][1] & 31
+            conv = _r25c_f64 if elem == 64 else _r25c_f32
+            for k, (x, y) in enumerate(zip(a, b)):
+                fx, fy = conv(x), conv(y)
+                unord = fx != fx or fy != fy
+                res = {0: fx == fy, 1: fx < fy, 2: fx <= fy,
+                       3: unord, 4: fx != fy, 5: not fx < fy,
+                       6: not fx <= fy, 7: not unord,
+                       8: fx == fy and not unord,
+                       9: fx < fy or unord,
+                       10: fx <= fy or unord, 11: False,
+                       12: fx != fy or unord, 13: fx >= fy,
+                       14: fx > fy, 15: True}.get(pred, False)
+                if scalar and k > 0:
+                    break
+                if res:
+                    out |= 1 << k
+        elif mn.startswith("vptest"):
+            for k, (x, y) in enumerate(zip(a, b)):
+                hit = (x & y) != 0
+                if "nm" in mn:
+                    hit = not hit
+                if hit:
+                    out |= 1 << k
+        elif "eq" in mn or "gt" in mn:
+            signed = "vpcmpgt" in mn
+            for k, (x, y) in enumerate(zip(a, b)):
+                if signed:
+                    hit = _r25c_sx_lane(x, elem) \
+                        > _r25c_sx_lane(y, elem)
+                else:
+                    hit = x == y
+                if hit:
+                    out |= 1 << k
+        else:  # vpcmpd/q/ud/uq imm predicate
+            pred = ops[3][1] & 7
+            unsigned = "vpcmpu" in mn
+            for k, (x, y) in enumerate(zip(a, b)):
+                if not unsigned:
+                    x = _r25c_sx_lane(x, elem)
+                    y = _r25c_sx_lane(y, elem)
+                hit = {0: x == y, 1: x < y, 2: x <= y,
+                       3: False, 4: x != y, 5: x >= y,
+                       6: x > y, 7: True}[pred]
+                if hit:
+                    out |= 1 << k
+        wr_k(ops[0], out, width // elem)
+        return None
+    if mn.startswith("vpmov") and "2m" in mn:
+        width = ops[1][2]
+        lanes = _r25c_lanes(rd(ops[1]), elem, width)
+        out = sum(((v >> (elem - 1)) & 1) << k
+                  for k, v in enumerate(lanes))
+        wr_k(ops[0], out, width // elem)
+        return None
+    if mn.startswith("vpmovm2"):
+        width = ops[0][2]
+        kval = sim.kregs[ops[1][1] & 7]
+        out = [((1 << elem) - 1) if (kval >> k) & 1 else 0
+               for k in range(width // elem)]
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    # ── FMA ──
+    if "fmadd" in mn or "fmsub" in mn:
+        width = 128 if scalar else ops[0][2]
+        form_no = "132" if "132" in mn else \
+            "213" if "213" in mn else "231"
+        neg_prod = mn.startswith("vfnm")
+        sub = "fmsub" in mn or "fnmsub" in mn
+        addsub = "addsub" in mn
+        subadd = "subadd" in mn
+        dst_v, s1_v = rd(ops[0]), rd(ops[1])
+        s2_v = rd_src2(ops[2], width)
+        if form_no == "132":
+            mul_a, mul_b, add_v = dst_v, s2_v, s1_v
+        elif form_no == "213":
+            mul_a, mul_b, add_v = s1_v, dst_v, s2_v
+        else:
+            mul_a, mul_b, add_v = s1_v, s2_v, dst_v
+        conv = _r25c_f64 if elem == 64 else _r25c_f32
+        bits_fn = _r25c_f64_bits if elem == 64 else _r25c_f32_bits
+        la = _r25c_lanes(mul_a, elem, width)
+        lb = _r25c_lanes(mul_b, elem, width)
+        lc = _r25c_lanes(add_v, elem, width)
+        keep = _r25c_lanes(s1_v, elem, width)
+        out = []
+        for k, (x, y, z) in enumerate(zip(la, lb, lc)):
+            if scalar and k > 0:
+                out.append(keep[k])
+                continue
+            prod = conv(x) * conv(y)
+            if neg_prod:
+                prod = -prod
+            if addsub:
+                r = prod - conv(z) if k % 2 == 0 \
+                    else prod + conv(z)
+            elif subadd:
+                r = prod + conv(z) if k % 2 == 0 \
+                    else prod - conv(z)
+            elif sub:
+                r = prod - conv(z)
+            else:
+                r = prod + conv(z)
+            out.append(bits_fn(r))
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    # ── 浮點二元 / logic ──
+    _fp_pre = ("vadd", "vsub", "vmul", "vdiv", "vmin", "vmax",
+               "vand", "vandn", "vor", "vxor", "vscalef")
+    if any(mn.startswith(p) for p in _fp_pre) and \
+            mn.endswith(("ps", "pd", "ss", "sd")):
+        width = 128 if scalar else ops[0][2]
+        a, b = rd(ops[1]), rd_src2(ops[2], width)
+        if mn.startswith(("vand", "vor", "vxor")):
+            if mn.startswith("vandn"):
+                r = (~a) & b
+            elif mn.startswith("vand"):
+                r = a & b
+            elif mn.startswith("vor"):
+                r = a | b
+            else:
+                r = a ^ b
+            wr_vec(ops[0], r)
+            return None
+        conv = _r25c_f64 if elem == 64 else _r25c_f32
+        bits_fn = _r25c_f64_bits if elem == 64 else _r25c_f32_bits
+        la = _r25c_lanes(a, elem, width)
+        lb = _r25c_lanes(b, elem, width)
+        out = []
+        for k, (x, y) in enumerate(zip(la, lb)):
+            if scalar and k > 0:
+                out.append(la[k])
+                continue
+            fx, fy = conv(x), conv(y)
+            if mn.startswith("vadd"):
+                r = fx + fy
+            elif mn.startswith("vsub"):
+                r = fx - fy
+            elif mn.startswith("vmul"):
+                r = fx * fy
+            elif mn.startswith("vdiv"):
+                r = _r25c_fdiv(fx, fy)
+            elif mn.startswith("vmin"):
+                r = fy if (fy < fx or fx != fx) else fx
+            elif mn.startswith("vmax"):
+                r = fy if (fy > fx or fx != fx) else fx
+            else:  # vscalef：fx * 2^trunc(fy)
+                r = fx * (2.0 ** _math.trunc(fy)) \
+                    if fy == fy and abs(fy) < 1e6 else fx
+            out.append(bits_fn(r))
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn.startswith(("vsqrt", "vrsqrt14", "vrcp14",
+                      "vgetexp", "vgetmant", "vrndscale")):
+        width = 128 if scalar else ops[0][2]
+        src_op = ops[2] if scalar else ops[1]
+        conv = _r25c_f64 if elem == 64 else _r25c_f32
+        bits_fn = _r25c_f64_bits if elem == 64 else _r25c_f32_bits
+        src = _r25c_lanes(rd_src2(src_op, width), elem, width)
+        keep = _r25c_lanes(rd(ops[1]), elem, width) \
+            if scalar else src
+        imm = ops[-1][1] if ops[-1][0] == "imm" else 0
+        out = []
+        for k, x in enumerate(src):
+            if scalar and k > 0:
+                out.append(keep[k])
+                continue
+            fx = conv(x)
+            if mn.startswith("vsqrt"):
+                r = _math.sqrt(fx) if fx >= 0 else float("nan")
+            elif mn.startswith("vrsqrt14"):
+                r = _r25c_fdiv(1.0, _math.sqrt(fx)) if fx > 0 \
+                    else float("inf") if fx == 0 \
+                    else float("nan")
+            elif mn.startswith("vrcp14"):
+                r = _r25c_fdiv(1.0, fx)
+            elif mn.startswith("vgetexp"):
+                if fx == 0 or fx != fx or abs(fx) == float("inf"):
+                    r = fx
+                else:
+                    r = float(_math.frexp(abs(fx))[1] - 1)
+            elif mn.startswith("vgetmant"):
+                if fx == 0 or fx != fx or abs(fx) == float("inf"):
+                    r = fx
+                else:
+                    mant = _math.frexp(abs(fx))[0] * 2.0
+                    r = mant if fx > 0 else -mant
+                    if imm & 3 == 1:
+                        r = r / 2.0 + 0.5 if fx > 0 else r
+            else:  # vrndscale：imm 低2位捨入模式
+                mode = imm & 3
+                if fx != fx or abs(fx) == float("inf"):
+                    r = fx
+                elif mode == 0:
+                    r = float(round(fx))
+                elif mode == 1:
+                    r = float(_math.floor(fx))
+                elif mode == 2:
+                    r = float(_math.ceil(fx))
+                else:
+                    r = float(_math.trunc(fx))
+            out.append(bits_fn(r))
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn.startswith(("vcvt", "vcvtt")):
+        return _r27b_exec_evex_cvt(sim, insn, rd, rd_src2,
+                                   wr_vec)
+    if mn in ("vunpcklps", "vunpckhps", "vunpcklpd",
+              "vunpckhpd", "vshufps", "vshufpd"):
+        width = ops[0][2]
+        out = []
+        for base in range(0, width, 128):
+            la = _r25c_lanes(rd(ops[1]) >> base, elem, 128)
+            lb = _r25c_lanes(rd_src2(ops[2], width) >> base,
+                             elem, 128)
+            if mn.startswith("vshuf"):
+                imm = ops[3][1]
+                if elem == 32:
+                    out += [la[imm & 3], la[(imm >> 2) & 3],
+                            lb[(imm >> 4) & 3],
+                            lb[(imm >> 6) & 3]]
+                else:
+                    out += [la[imm & 1], lb[(imm >> 1) & 1]]
+            else:
+                half = len(la) // 2
+                start = 0 if "unpckl" in mn else half
+                for k in range(start, start + half):
+                    out += [la[k], lb[k]]
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn in ("vpermq", "vpermpd", "vpshufd"):
+        width = ops[0][2]
+        imm = ops[2][1]
+        if mn == "vpshufd":
+            out = []
+            for base in range(0, width, 128):
+                la = _r25c_lanes(rd(ops[1]) >> base, 32, 128)
+                out += [la[(imm >> (2 * k)) & 3]
+                        for k in range(4)]
+            wr_vec(ops[0], _r25c_pack(out, 32))
+        else:
+            # vpermq/vpermpd：每個 256-bit 半部內以 imm8
+            # 每 2 bit 選 64-bit 元素（zmm 兩半部各自 permute）
+            out = []
+            for base in range(0, width, 256):
+                chunk = min(256, width - base)
+                la = _r25c_lanes(rd(ops[1]) >> base, 64, chunk)
+                out += [la[(imm >> (2 * k)) & 3]
+                        for k in range(chunk // 64)]
+            wr_vec(ops[0], _r25c_pack(out, 64))
+        return None
+    if mn in ("vpermd", "vpermps"):
+        width = ops[0][2]
+        idx = _r25c_lanes(rd(ops[1]), 32, width)
+        src = _r25c_lanes(rd_src2(ops[2], width), 32, width)
+        n = width // 32
+        wr_vec(ops[0], _r25c_pack([src[i % n] for i in idx],
+                                  32))
+        return None
+    if mn.startswith(("vpermt2", "vpermi2")):
+        width = ops[0][2]
+        if mn.startswith("vpermt2"):
+            idx_v, t1, t2 = rd(ops[0]), rd(ops[1]), \
+                rd_src2(ops[2], width)
+        else:
+            t1, idx_v, t2 = rd(ops[0]), rd(ops[1]), \
+                rd_src2(ops[2], width)
+        idx = _r25c_lanes(idx_v, elem, width)
+        table = _r25c_lanes(t1, elem, width) \
+            + _r25c_lanes(t2, elem, width)
+        out = [table[i % len(table)] for i in idx]
+        wr_vec(ops[0], _r25c_pack(out, elem),
+               old=idx_v if mn.startswith("vpermt2")
+               else t1)
+        return None
+    if mn.startswith("valign"):
+        width = ops[0][2]
+        imm = ops[3][1] % (width // elem)
+        concat = _r25c_lanes(rd_src2(ops[2], width), elem,
+                             width) \
+            + _r25c_lanes(rd(ops[1]), elem, width)
+        out = concat[imm:imm + width // elem]
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn.startswith("vinsert"):
+        width = ops[0][2]
+        imm = ops[3][1] & (width // 128 - 1)
+        cur = rd(ops[1])
+        chunk = rd(ops[2]) & ((1 << 128) - 1)
+        m = ((1 << 128) - 1) << (128 * imm)
+        wr_vec(ops[0], (cur & ~m) | (chunk << (128 * imm)))
+        return None
+    if mn.startswith("vextract"):
+        width = ops[1][2]
+        imm = ops[2][1] & (width // 128 - 1)
+        chunk = (rd(ops[1]) >> (128 * imm)) \
+            & ((1 << 128) - 1)
+        if ops[0][0] == "zmm":
+            wr_vec(ops[0], chunk)
+        else:
+            _r25c_write(sim, ops[0], chunk)
+        return None
+    if mn.startswith("vpternlog"):
+        width = ops[0][2]
+        imm = ops[3][1]
+        a = _r25c_lanes(rd(ops[0]), elem, width)
+        b = _r25c_lanes(rd(ops[1]), elem, width)
+        c = _r25c_lanes(rd_src2(ops[2], width), elem, width)
+        out = []
+        for x, y, z in zip(a, b, c):
+            r = 0
+            for bit in range(elem):
+                sel = (((x >> bit) & 1) << 2) \
+                    | (((y >> bit) & 1) << 1) | ((z >> bit) & 1)
+                if (imm >> sel) & 1:
+                    r |= 1 << bit
+            out.append(r)
+        wr_vec(ops[0], _r25c_pack(out, elem), old=rd(ops[0]))
+        return None
+    # ── 整數向量 ──
+    return _r27b_exec_evex_int(sim, insn, rd, rd_src2, wr_vec)
+
+
+def _r27b_exec_evex_cvt(sim, insn, rd, rd_src2, wr_vec):
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    width = ops[0][2]
+    if mn in ("vcvtps2pd", "vcvtdq2pd"):
+        src_w = width // 2
+        src = _r25c_lanes(rd_src2(ops[1], src_w), 32, src_w)
+        if mn == "vcvtps2pd":
+            out = [_r25c_f64_bits(_r25c_f32(x)) for x in src]
+        else:
+            out = [_r25c_f64_bits(float(_r25c_sx_lane(x, 32)))
+                   for x in src]
+        wr_vec(ops[0], _r25c_pack(out, 64))
+        return None
+    if mn in ("vcvtpd2ps", "vcvtpd2dq", "vcvttpd2dq"):
+        src_w = width * 2
+        src = _r25c_lanes(rd_src2(ops[1], src_w), 64, src_w)
+        if mn == "vcvtpd2ps":
+            out = [_r25c_f32_bits(_r25c_f64(x)) for x in src]
+        else:
+            out = [int(_r25c_f64(x)) & 0xFFFFFFFF
+                   if _r25c_f64(x) == _r25c_f64(x) else 0x80000000
+                   for x in src]
+        wr_vec(ops[0], _r25c_pack(out, 32))
+        return None
+    if mn in ("vcvtdq2ps", "vcvtps2dq", "vcvttps2dq"):
+        src = _r25c_lanes(rd_src2(ops[1], width), 32, width)
+        if mn == "vcvtdq2ps":
+            out = [_r25c_f32_bits(float(_r25c_sx_lane(x, 32)))
+                   for x in src]
+        else:
+            out = []
+            for x in src:
+                fx = _r25c_f32(x)
+                if fx != fx:
+                    out.append(0x80000000)
+                elif mn == "vcvtps2dq":
+                    out.append(int(round(fx)) & 0xFFFFFFFF)
+                else:
+                    out.append(int(fx) & 0xFFFFFFFF)
+        wr_vec(ops[0], _r25c_pack(out, 32))
+        return None
+    if mn in ("vcvtss2sd", "vcvtsd2ss"):
+        if mn == "vcvtss2sd":
+            val = _r25c_f64_bits(
+                _r25c_f32(rd(ops[2]) & 0xFFFFFFFF))
+            m = (1 << 64) - 1
+        else:
+            val = _r25c_f32_bits(
+                _r25c_f64(rd(ops[2]) & ((1 << 64) - 1)))
+            m = 0xFFFFFFFF
+        wr_vec(ops[0], (rd(ops[1]) & ~m) | (val & m))
+        return None
+    return f"{mn} 未模擬（EVEX cvt 子集外，明標）"
+
+
+def _r27b_exec_evex_int(sim, insn, rd, rd_src2, wr_vec):
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    elem = insn.get("evex_elem", 32)
+    width = ops[0][2] if ops and ops[0][0] == "zmm" else 512
+    # shift imm：dst=vvvv（ops0）、src=rm（ops1）、imm（ops2）
+    if mn in ("vpsrlw", "vpsraw", "vpsllw", "vpsrld",
+              "vpsrad", "vpslld", "vpsrlq", "vpsllq",
+              "vpsrldq", "vpslldq") and len(ops) == 3 \
+            and ops[2][0] == "imm":
+        cnt = ops[2][1]
+        src = rd(ops[1])
+        if mn in ("vpsrldq", "vpslldq"):
+            out = []
+            for base in range(0, width, 128):
+                chunk = (src >> base) & ((1 << 128) - 1)
+                if cnt >= 16:
+                    chunk = 0
+                elif mn == "vpsrldq":
+                    chunk >>= 8 * cnt
+                else:
+                    chunk = (chunk << (8 * cnt)) \
+                        & ((1 << 128) - 1)
+                out.append(chunk)
+            wr_vec(ops[0], _r25c_pack(out, 128))
+            return None
+        lanes = _r25c_lanes(src, elem, width)
+        out = []
+        for v in lanes:
+            if "psll" in mn:
+                out.append(v << cnt if cnt < elem else 0)
+            elif "psra" in mn:
+                out.append(_r25c_sx_lane(v, elem) >> cnt
+                           if cnt < elem else
+                           -1 if _r25c_sx_lane(v, elem) < 0
+                           else 0)
+            else:
+                out.append(v >> cnt if cnt < elem else 0)
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn in ("vpsrlw", "vpsraw", "vpsllw", "vpsrld",
+              "vpsrad", "vpslld", "vpsrlq", "vpsllq"):
+        cnt = rd(ops[2]) & 0xFF
+        lanes = _r25c_lanes(rd(ops[1]), elem, width)
+        out = []
+        for v in lanes:
+            if "psll" in mn:
+                out.append(v << cnt if cnt < elem else 0)
+            elif "psra" in mn:
+                out.append(_r25c_sx_lane(v, elem) >> cnt
+                           if cnt < elem else
+                           -1 if _r25c_sx_lane(v, elem) < 0
+                           else 0)
+            else:
+                out.append(v >> cnt if cnt < elem else 0)
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn.startswith(("vpsrlv", "vpsrav", "vpsllv")):
+        la = _r25c_lanes(rd(ops[1]), elem, width)
+        lb = _r25c_lanes(rd_src2(ops[2], width), elem, width)
+        out = []
+        for v, cnt in zip(la, lb):
+            if "psll" in mn:
+                out.append(v << cnt if cnt < elem else 0)
+            elif "psra" in mn:
+                out.append(_r25c_sx_lane(v, elem) >> cnt
+                           if cnt < elem else
+                           -1 if _r25c_sx_lane(v, elem) < 0
+                           else 0)
+            else:
+                out.append(v >> cnt if cnt < elem else 0)
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn.startswith(("vpabs", "vpopcnt", "vplzcnt")):
+        lanes = _r25c_lanes(rd_src2(ops[1], width), elem,
+                            width)
+        out = []
+        for v in lanes:
+            if mn.startswith("vpabs"):
+                out.append(abs(_r25c_sx_lane(v, elem)))
+            elif mn.startswith("vpopcnt"):
+                out.append(bin(v).count("1"))
+            else:
+                out.append(elem - v.bit_length() if v else elem)
+        wr_vec(ops[0], _r25c_pack(out, elem))
+        return None
+    if mn == "vpshufb":
+        la = _r25c_lanes(rd(ops[1]), 8, width)
+        lb = _r25c_lanes(rd_src2(ops[2], width), 8, width)
+        out = []
+        for base in range(0, width // 8, 16):
+            for k in range(16):
+                idx = lb[base + k]
+                out.append(0 if idx & 0x80
+                           else la[base + (idx & 15)])
+        wr_vec(ops[0], _r25c_pack(out, 8))
+        return None
+    if mn.startswith(("vpunpck", "vpack")):
+        return _r27b_exec_evex_pack(sim, insn, rd, rd_src2,
+                                    wr_vec)
+    # 一般整數二元
+    a = _r25c_lanes(rd(ops[1]), elem, width) \
+        if len(ops) >= 3 else []
+    b = _r25c_lanes(rd_src2(ops[2], width), elem, width) \
+        if len(ops) >= 3 else []
+    if not a:
+        return f"{mn} 未模擬（EVEX 整數子集外，明標）"
+    out = []
+    for x, y in zip(a, b):
+        sx, sy = _r25c_sx_lane(x, elem), _r25c_sx_lane(y, elem)
+        if mn.startswith("vpadd") and "usb" in mn or \
+                mn in ("vpaddusb", "vpaddusw"):
+            r = _r25c_sat(x + y, elem, False)
+        elif mn in ("vpaddsb", "vpaddsw"):
+            r = _r25c_sat(sx + sy, elem, True)
+        elif mn in ("vpsubusb", "vpsubusw"):
+            r = _r25c_sat(x - y, elem, False)
+        elif mn in ("vpsubsb", "vpsubsw"):
+            r = _r25c_sat(sx - sy, elem, True)
+        elif mn.startswith("vpadd"):
+            r = x + y
+        elif mn.startswith("vpsub"):
+            r = x - y
+        elif mn in ("vpmullw", "vpmulld"):
+            r = sx * sy
+        elif mn == "vpmulhw":
+            r = (sx * sy) >> elem
+        elif mn == "vpmulhuw":
+            r = (x * y) >> elem
+        elif mn == "vpmuludq":
+            r = (x & 0xFFFFFFFF) * (y & 0xFFFFFFFF)
+        elif mn == "vpmaddwd":
+            r = sx * sy  # 逐 lane 近似，配對加總見 pack 路徑
+        elif mn.startswith("vpminu"):
+            r = min(x, y)
+        elif mn.startswith("vpmaxu"):
+            r = max(x, y)
+        elif mn.startswith("vpmins"):
+            r = min(sx, sy)
+        elif mn.startswith("vpmaxs"):
+            r = max(sx, sy)
+        elif mn.startswith("vpandn"):
+            r = (~x) & y
+        elif mn.startswith("vpand"):
+            r = x & y
+        elif mn.startswith("vpor"):
+            r = x | y
+        elif mn.startswith("vpxor"):
+            r = x ^ y
+        elif mn in ("vpavgb", "vpavgw"):
+            r = (x + y + 1) >> 1
+        elif mn == "vpsadbw":
+            r = x  # 下方整體處理
+        else:
+            return f"{mn} 未模擬（EVEX 整數子集外，明標）"
+        out.append(r)
+    if mn == "vpmaddwd":
+        # 16-bit 配對乘加 -> 32-bit lane（mask elem=16 明標近似）
+        la = _r25c_lanes(rd(ops[1]), 16, width)
+        lb = _r25c_lanes(rd_src2(ops[2], width), 16, width)
+        out32 = []
+        for k in range(0, len(la), 2):
+            out32.append(
+                _r25c_sx_lane(la[k], 16)
+                * _r25c_sx_lane(lb[k], 16)
+                + _r25c_sx_lane(la[k + 1], 16)
+                * _r25c_sx_lane(lb[k + 1], 16))
+        wr_vec(ops[0], _r25c_pack(out32, 32))
+        return None
+    if mn == "vpsadbw":
+        la = _r25c_lanes(rd(ops[1]), 8, width)
+        lb = _r25c_lanes(rd_src2(ops[2], width), 8, width)
+        out64 = []
+        for base in range(0, len(la), 8):
+            out64.append(sum(abs(la[base + k] - lb[base + k])
+                             for k in range(8)))
+        wr_vec(ops[0], _r25c_pack(out64, 64))
+        return None
+    wr_vec(ops[0], _r25c_pack(out, elem))
+    return None
+
+
+def _r27b_exec_evex_pack(sim, insn, rd, rd_src2, wr_vec):
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    elem = insn.get("evex_elem", 8)
+    width = ops[0][2]
+    out = []
+    for base in range(0, width, 128):
+        la = _r25c_lanes(rd(ops[1]) >> base, elem, 128)
+        lb = _r25c_lanes(rd_src2(ops[2], width) >> base,
+                         elem, 128)
+        if mn.startswith("vpunpck"):
+            half = len(la) // 2
+            start = 0 if "unpckl" in mn else half
+            for k in range(start, start + half):
+                out += [la[k], lb[k]]
+        else:  # vpacksswb/uswb/ssdw：src elem 為輸出寬
+            src_elem = elem * 2
+            sa = _r25c_lanes(rd(ops[1]) >> base, src_elem,
+                             128)
+            sb = _r25c_lanes(rd_src2(ops[2], width) >> base,
+                             src_elem, 128)
+            signed_out = "ss" in mn
+            for v in sa + sb:
+                out.append(_r25c_sat(
+                    _r25c_sx_lane(v, src_elem), elem,
+                    signed_out))
+    wr_vec(ops[0], _r25c_pack(out, elem))
+    return None
+
+
+def _r27b_exec_k(sim, insn):
+    """k 暫存器指令（VEX 編碼）模擬；None=已執行。"""
+    mn = insn["mnemonic"]
+    ops = insn["operands"]
+    sim._next_va = insn["addr"] + insn["size"]
+    if not insn.get("sim_supported", True):
+        return f"{mn} 僅解碼未模擬（k 子集外，明標）"
+    _r27b_ensure_zmm(sim)
+    bits = insn.get("k_bits", 16)
+    kmask = (1 << bits) - 1
+
+    def kval(op):
+        return sim.kregs[op[1] & 7] & kmask
+
+    if mn.startswith("kmov"):
+        if ops[0][0] == "kreg":
+            sim.kregs[ops[0][1] & 7] = \
+                _r25c_read(sim, ops[1]) & kmask
+        else:
+            _r25c_write(sim, ops[0], kval(ops[1]))
+        return None
+    if mn.startswith(("kortest", "ktest")):
+        a, b = kval(ops[0]), kval(ops[1])
+        if mn.startswith("kortest"):
+            sim.flags["ZF"] = 1 if (a | b) == 0 else 0
+            sim.flags["CF"] = 1 if (a | b) == kmask else 0
+        else:
+            sim.flags["ZF"] = 1 if (a & b) == 0 else 0
+            sim.flags["CF"] = 1 if ((~a) & b) & kmask == 0 \
+                else 0
+        sim.flags["OF"] = sim.flags["SF"] = 0
+        sim.flags["AF"] = sim.flags["PF"] = 0
+        return None
+    if mn.startswith(("kandn", "kand", "kor", "kxor",
+                      "kxnor", "kadd", "kunpck")):
+        a, b = kval(ops[1]), kval(ops[2])
+        if mn.startswith("kandn"):
+            r = (~a) & b
+        elif mn.startswith("kand"):
+            r = a & b
+        elif mn.startswith("kxnor"):
+            r = ~(a ^ b)
+        elif mn.startswith("kxor"):
+            r = a ^ b
+        elif mn.startswith("kor"):
+            r = a | b
+        elif mn.startswith("kadd"):
+            r = a + b
+        else:  # kunpckbw：低半 a、高半 b（8->16 近似明標）
+            half = bits // 2
+            r = (a & ((1 << half) - 1)) \
+                | ((b & ((1 << half) - 1)) << half)
+        sim.kregs[ops[0][1] & 7] = r & kmask
+        return None
+    if mn.startswith("knot"):
+        sim.kregs[ops[0][1] & 7] = (~kval(ops[1])) & kmask
+        return None
+    if mn.startswith(("kshiftl", "kshiftr")):
+        cnt = ops[2][1] & 0xFF
+        v = kval(ops[1])
+        r = v << cnt if "kshiftl" in mn else v >> cnt
+        sim.kregs[ops[0][1] & 7] = r & kmask
+        return None
+    return f"{mn} 未模擬（k 子集外，明標）"
+
+
+# ── C++ 例外還原（FuncInfo / FuncInfo4 / scope table）──────────
+
+_R27B_FUNCINFO_MAGICS = (0x19930520, 0x19930521, 0x19930522)
+
+
+def _r27b_demangle_type(name: str) -> str:
+    """TypeDescriptor 名稱基本還原：.?AVbad_alloc@std@@ ->
+    std::bad_alloc（巢狀元件反序）；非此格式原樣回傳。"""
+    if not name.startswith(".?A") or len(name) < 5:
+        return name
+    body = name[4:]
+    if body.endswith("@@"):
+        body = body[:-2]
+    parts = [p for p in body.split("@") if p]
+    if not parts:
+        return name
+    return "::".join(reversed(parts))
+
+
+def _r27b_pe_rva_offset(pe, data, rva):
+    return _r24b_pe64_va_to_offset(
+        pe, data, pe["image_base"] + rva)
+
+
+def _r27b_parse_handler_type(data, pe, off, is64):
+    """HandlerType（16B）：adjectives/pType/dispCatchObj/handler。
+
+    x86 指標為 VA、x64 為 RVA（相對 FuncInfo）。pType=0 為
+    catch(...)。回傳 dict 或 None（範圍外）。
+    """
+    if off is None or off + 16 > len(data):
+        return None
+    adj, ptype, disp_obj, handler = struct.unpack_from(
+        "<IIiI", data, off)
+    type_name = None
+    type_mangled = None
+    if ptype:
+        toff = _r27b_pe_rva_offset(
+            pe, data, ptype if is64
+            else ptype - pe["image_base"])
+        if toff is not None and toff + 8 <= len(data):
+            # TypeDescriptor：pVFTable/spare/name[]（x64 兩指標
+            # 8B 各、x86 4B 各；name 起點依此推定，明標）
+            name_off = toff + (16 if is64 else 8)
+            type_mangled = read_c_string(data, name_off,
+                                         max_len=256)
+            if type_mangled:
+                type_name = _r27b_demangle_type(type_mangled)
+    adj_names = [n for bit, n in (
+        (1, "const"), (2, "volatile"), (4, "unaligned"),
+        (8, "reference")) if adj & bit]
+    return {
+        "adjectives": adj, "adjective_names": adj_names,
+        "type_rva_or_va": ptype or None,
+        "type_mangled": type_mangled,
+        "catch_type": type_name if ptype else "...",
+        "disp_catch_obj": disp_obj,
+        "handler_rva_or_va": handler or None,
+        "handler_va": (pe["image_base"] + handler
+                       if is64 and handler else handler or None),
+    }
+
+
+def _r27b_parse_funcinfo(data, pe, rva, is64):
+    """解析 classic FuncInfo（x86 VA 指標 / x64 RVA 指標）。
+
+    回傳 dict（含 valid 旗標與 reject_reasons）；magic 不符
+    回傳 None。驗證：計數範圍、指標可解析、unwind toState、
+    try 區間、catch 型別名稱；不合者 valid=False 明標，
+    不硬湊。magic>=0x19930521 讀 pESTypeList、>=22 讀
+    EHFlags（尾欄佈局推定明標，無真樣本 magic21/22 驗證）。
+    """
+    off = _r27b_pe_rva_offset(pe, data, rva)
+    if off is None or off + 28 > len(data):
+        return None
+    magic = u32(data, off)
+    if magic not in _R27B_FUNCINFO_MAGICS:
+        return None
+    (max_state, p_unwind, n_try, p_try, n_ip, p_ip) = \
+        struct.unpack_from("<iIIIII", data, off + 4)
+    reasons = []
+
+    def ptr_rva(v):
+        return v if is64 else v - pe["image_base"]
+
+    def ptr_ok(v, count):
+        if count == 0:
+            return True
+        if not v:
+            return False
+        return _r27b_pe_rva_offset(pe, data, ptr_rva(v)) \
+            is not None
+
+    if not (0 <= max_state <= 10000):
+        reasons.append(f"maxState 異常 {max_state}")
+    if max_state == 0 and n_try == 0:
+        reasons.append("maxState=0 且無 try block（疑誤判）")
+
+    def exec_ok(v):
+        rva = v if is64 else v - pe["image_base"]
+        return any(sec["executable"]
+                   and sec["virtual_address"] <= rva
+                   < sec["virtual_address"]
+                   + max(sec["virtual_size"],
+                         sec["raw_size"])
+                   for sec in pe["sections"])
+    if n_try > 1000:
+        reasons.append(f"nTryBlocks 異常 {n_try}")
+    if n_ip > 100000:
+        reasons.append(f"nIPMapEntries 異常 {n_ip}")
+    if not ptr_ok(p_unwind, max_state):
+        reasons.append("pUnwindMap 不可解析")
+    if not ptr_ok(p_try, n_try):
+        reasons.append("pTryBlockMap 不可解析")
+    if not ptr_ok(p_ip, n_ip):
+        reasons.append("pIPtoStateMap 不可解析")
+    unwind = []
+    if max_state and ptr_ok(p_unwind, max_state) \
+            and max_state <= 10000:
+        uoff = _r27b_pe_rva_offset(pe, data, ptr_rva(p_unwind))
+        for k in range(max_state):
+            if uoff + 8 * k + 8 > len(data):
+                reasons.append("unwind map 截斷")
+                break
+            to_state, action = struct.unpack_from(
+                "<iI", data, uoff + 8 * k)
+            if not (-1 <= to_state < k or (k == 0
+                                           and to_state == -1)):
+                # unwind 必須回到較低 state（state0 -> -1）
+                reasons.append(
+                    f"unwind[{k}].toState 異常 {to_state}")
+            if action and not exec_ok(action):
+                reasons.append(
+                    f"unwind[{k}].action 非可執行位址")
+            unwind.append({
+                "state": k, "to_state": to_state,
+                "action_rva_or_va": action or None,
+                "action_va": (pe["image_base"] + action
+                              if is64 and action
+                              else action or None),
+            })
+    try_blocks = []
+    if n_try and ptr_ok(p_try, n_try) and n_try <= 1000:
+        toff = _r27b_pe_rva_offset(pe, data, ptr_rva(p_try))
+        for k in range(n_try):
+            if toff + 20 * k + 20 > len(data):
+                reasons.append("try block map 截斷")
+                break
+            try_low, try_high, catch_high, n_catch, \
+                p_handlers = struct.unpack_from(
+                    "<iiiII", data, toff + 20 * k)
+            if not (0 <= try_low <= try_high <= catch_high
+                    <= max(max_state, catch_high)):
+                reasons.append(f"try[{k}] state 區間異常")
+            if not (1 <= n_catch <= 100):
+                reasons.append(f"try[{k}] nCatches 異常")
+                n_catch = 0
+            catches = []
+            hoff = _r27b_pe_rva_offset(
+                pe, data, ptr_rva(p_handlers)) \
+                if p_handlers else None
+            for j in range(n_catch):
+                ht = _r27b_parse_handler_type(
+                    data, pe,
+                    hoff + 16 * j if hoff is not None else None,
+                    is64)
+                if ht is None:
+                    reasons.append(
+                        f"try[{k}].catch[{j}] 不可解析")
+                    continue
+                if ht["adjectives"] > 0xFF:
+                    reasons.append(
+                        f"try[{k}].catch[{j}] adjectives 異常")
+                if ht["handler_rva_or_va"] and not exec_ok(
+                        ht["handler_rva_or_va"]):
+                    reasons.append(
+                        f"try[{k}].catch[{j}] handler "
+                        "非可執行位址")
+                catches.append(ht)
+            try_blocks.append({
+                "try_low": try_low, "try_high": try_high,
+                "catch_high": catch_high,
+                "n_catches": n_catch, "catches": catches,
+            })
+    ip_map = []
+    if n_ip and ptr_ok(p_ip, n_ip) and n_ip <= 100000:
+        ioff = _r27b_pe_rva_offset(pe, data, ptr_rva(p_ip))
+        for k in range(min(n_ip, 4096)):
+            if ioff + 8 * k + 8 > len(data):
+                reasons.append("IP-to-state map 截斷")
+                break
+            ip, state = struct.unpack_from(
+                "<Ii", data, ioff + 8 * k)
+            if not (-1 <= state <= max_state):
+                reasons.append(f"ipMap[{k}].state 異常 {state}")
+            ip_map.append({"ip_rva_or_va": ip, "state": state})
+    estype_list = None
+    eh_flags = None
+    if magic >= 0x19930521 and off + 32 <= len(data):
+        estype_list = u32(data, off + 28) or None
+    if magic >= 0x19930522 and off + 36 <= len(data):
+        eh_flags = struct.unpack_from("<i", data, off + 32)[0]
+    annotation = []
+    for tb in try_blocks:
+        for c in tb["catches"]:
+            annotation.append(
+                f"try(state {tb['try_low']}..{tb['try_high']})"
+                f" catch({c['catch_type']})"
+                + (f" handler=0x{c['handler_va']:x}"
+                   if c["handler_va"] else ""))
+    return {
+        "kind": "funcinfo", "rva": rva,
+        "va": pe["image_base"] + rva, "magic": magic,
+        "max_state": max_state, "n_try_blocks": n_try,
+        "n_ip_map_entries": n_ip,
+        "unwind_map": unwind, "try_blocks": try_blocks,
+        "ip_to_state": ip_map,
+        "estype_list_rva_or_va": estype_list,
+        "eh_flags": eh_flags,
+        "valid": not reasons, "reject_reasons": reasons,
+        "annotation": annotation,
+    }
+
+
+def _r28b_fh4_read_compressed(data, off):
+    """FuncInfo4 compressed unsigned int。
+
+    證據：vcruntime140_1.dll __CxxFrameHandler4 runtime
+    parser 靜態反組譯 + 查表（length/shift）。首 byte 低
+    nibble 為 tag：偶數 1B/7bit、&3==1 2B/14bit、3|11
+    3B/21bit、7 4B/28bit、15 5B（後續 dword）。
+    回傳 (value, next_off)；截斷回 (None, off)。
+    """
+    if off is None or off >= len(data):
+        return None, off
+    code = data[off] & 0x0F
+    if code % 2 == 0:
+        return data[off] >> 1, off + 1
+    if code & 3 == 1:
+        if off + 2 > len(data):
+            return None, off
+        return struct.unpack_from("<H", data, off)[0] >> 2, \
+            off + 2
+    if code in (3, 11):
+        if off + 3 > len(data):
+            return None, off
+        return int.from_bytes(data[off:off + 3],
+                              "little") >> 3, off + 3
+    if code == 7:
+        if off + 4 > len(data):
+            return None, off
+        return struct.unpack_from("<I", data, off)[0] >> 4, \
+            off + 4
+    # code == 15
+    if off + 5 > len(data):
+        return None, off
+    return struct.unpack_from("<I", data, off + 1)[0], off + 5
+
+
+def _r28b_fh4_type_name(data, pe, disp_type):
+    if not disp_type:
+        return "...", None
+    toff = _r27b_pe_rva_offset(pe, data, disp_type)
+    if toff is None or toff + 16 > len(data):
+        return None, None
+    mangled = read_c_string(data, toff + 16, max_len=256)
+    if not mangled:
+        return None, None
+    return _r27b_demangle_type(mangled), mangled
+
+
+def _r28b_parse_handler_type4(data, pe, off, func_begin_rva,
+                              reasons):
+    """HandlerType4 壓縮格式；回傳 (dict|None, next_off)。"""
+    if off is None or off >= len(data):
+        reasons.append("HandlerType4 超界")
+        return None, off
+    header = data[off]
+    pos = off + 1
+    adjectives = 0
+    if header & 0x01:
+        adjectives, pos = _r28b_fh4_read_compressed(data, pos)
+        if adjectives is None:
+            reasons.append("HandlerType4 adjectives 截斷")
+            return None, pos
+    disp_type = 0
+    if header & 0x02:
+        if pos + 4 > len(data):
+            reasons.append("HandlerType4 dispType 截斷")
+            return None, pos
+        disp_type = u32(data, pos)
+        pos += 4
+    disp_catch_obj = 0
+    if header & 0x04:
+        disp_catch_obj, pos = _r28b_fh4_read_compressed(
+            data, pos)
+        if disp_catch_obj is None:
+            reasons.append("HandlerType4 dispCatchObj 截斷")
+            return None, pos
+    if pos + 4 > len(data):
+        reasons.append("HandlerType4 dispOfHandler 截斷")
+        return None, pos
+    disp_handler = u32(data, pos)
+    pos += 4
+    cont_kind = header & 0x30
+    n_cont = {0x00: 0, 0x10: 1, 0x20: 2}.get(cont_kind)
+    if n_cont is None:
+        reasons.append(
+            f"HandlerType4 continuation 保留編碼 "
+            f"0x{cont_kind:02x}")
+        n_cont = 0
+    continuations = []
+    for _ in range(n_cont):
+        if header & 0x08:
+            if pos + 4 > len(data):
+                reasons.append("HandlerType4 continuation 截斷")
+                break
+            crva = u32(data, pos)
+            pos += 4
+            continuations.append({
+                "kind": "rva", "rva": crva,
+                "va": pe["image_base"] + crva if crva
+                else None})
+        else:
+            coff, pos = _r28b_fh4_read_compressed(data, pos)
+            if coff is None:
+                reasons.append("HandlerType4 continuation 截斷")
+                break
+            crva = (func_begin_rva or 0) + coff
+            continuations.append({
+                "kind": "offset", "offset": coff,
+                "rva": crva,
+                "va": pe["image_base"] + crva})
+    catch_type, mangled = _r28b_fh4_type_name(
+        data, pe, disp_type)
+    if disp_type and catch_type is None:
+        reasons.append("HandlerType4 catch 型別不可解析")
+    adj_names = [n for bit, n in (
+        (1, "const"), (2, "volatile"), (4, "unaligned"),
+        (8, "reference")) if adjectives & bit]
+    return {
+        "header": header,
+        "adjectives": adjectives,
+        "adjective_names": adj_names,
+        "type_rva_or_va": disp_type or None,
+        "type_mangled": mangled,
+        "catch_type": catch_type,
+        "disp_catch_obj": disp_catch_obj,
+        "handler_rva_or_va": disp_handler or None,
+        "handler_va": pe["image_base"] + disp_handler
+        if disp_handler else None,
+        "continuations": continuations,
+    }, pos
+
+
+def _r27b_parse_funcinfo4(data, pe, rva, func_begin_rva=None):
+    """FuncInfo4（__CxxFrameHandler4）壓縮 map 解析。
+
+    格式證據：_wmi.pyd 四筆真 FuncInfo4 +
+    vcruntime140_1.dll runtime parser 靜態反組譯。
+    header bits：0x01 catch funclet（尾 compressed
+    dispFrame）、0x02 separated IP map、0x04 推定 BBT
+    （compressed 欄位）、0x08 unwind map、0x10 try map、
+    0x20 推定 EHS、0x40 noexcept、0x80 未確認。
+    欄位順序：header、[BBT compressed]、[dispUnwind]、
+    [dispTry]、dispIPtoState（永遠）、[dispFrame]。
+    unwind to_state = encoded-2 為推定（encoded 原值保留）。
+    map 截斷/超界/count 異常 -> reasons + partial 明標。
+    """
+    off = _r27b_pe_rva_offset(pe, data, rva)
+    if off is None or off + 5 > len(data):
+        return None
+    header = data[off]
+    pos = off + 1
+    reasons = []
+    flags = {
+        "is_catch_funclet": bool(header & 0x01),
+        "is_separated": bool(header & 0x02),
+        "bbt_present_inferred": bool(header & 0x04),
+        "has_unwind_map": bool(header & 0x08),
+        "has_try_block_map": bool(header & 0x10),
+        "ehs_inferred": bool(header & 0x20),
+        "is_noexcept": bool(header & 0x40),
+        "reserved_0x80": bool(header & 0x80),
+    }
+    if header & 0x80:
+        reasons.append("header 保留位元 0x80 未確認")
+    bbt_value = None
+    if header & 0x04:
+        bbt_value, pos = _r28b_fh4_read_compressed(data, pos)
+        if bbt_value is None:
+            reasons.append("BBT compressed 欄位截斷")
+            pos = len(data)
+
+    def read_disp(label):
+        nonlocal pos
+        if pos + 4 > len(data):
+            reasons.append(f"{label} disp 截斷")
+            return None
+        v = u32(data, pos)
+        pos += 4
+        return v
+
+    disp_unwind = read_disp("unwind") \
+        if header & 0x08 else None
+    disp_try = read_disp("try") if header & 0x10 else None
+    disp_ip_raw = read_disp("IPtoState")
+    disp_frame = None
+    if header & 0x01:
+        disp_frame, pos = _r28b_fh4_read_compressed(data, pos)
+        if disp_frame is None:
+            reasons.append("dispFrame compressed 截斷")
+    disp_rvas = [d for d in (disp_unwind, disp_try,
+                             disp_ip_raw) if d]
+    inline_rva = rva + (pos - off)
+
+    def map_offset(disp, label):
+        if not disp:
+            return None
+        moff = _r27b_pe_rva_offset(pe, data, disp)
+        if moff is None:
+            reasons.append(f"{label} disp RVA 超界 "
+                           f"0x{disp:x}")
+        return moff
+
+    # separated IP-to-state table
+    separated_entries = []
+    disp_ip = disp_ip_raw
+    if header & 0x02 and disp_ip_raw:
+        soff = map_offset(disp_ip_raw, "separated IP table")
+        if soff is not None:
+            count, spos = _r28b_fh4_read_compressed(
+                data, soff)
+            if count is None or count > 10000:
+                reasons.append("separated IP table count 異常")
+            else:
+                for k in range(count):
+                    if spos + 8 > len(data):
+                        reasons.append(
+                            "separated IP table 截斷")
+                        break
+                    fb, dip = struct.unpack_from(
+                        "<II", data, spos)
+                    spos += 8
+                    separated_entries.append({
+                        "func_begin_rva": fb,
+                        "disp_ip_to_state": dip})
+                match = [e for e in separated_entries
+                         if e["func_begin_rva"]
+                         == func_begin_rva]
+                if match:
+                    disp_ip = match[0]["disp_ip_to_state"]
+                else:
+                    reasons.append(
+                        "separated IP table 無符合 "
+                        "func begin（partial 明標）")
+                    disp_ip = None
+    # unwind map
+    unwind = []
+    if disp_unwind:
+        uoff = map_offset(disp_unwind, "unwind map")
+        if uoff is not None:
+            count, upos = _r28b_fh4_read_compressed(
+                data, uoff)
+            if count is None or count > 10000:
+                reasons.append("unwind map count 異常")
+            else:
+                for k in range(count):
+                    v, upos = _r28b_fh4_read_compressed(
+                        data, upos)
+                    if v is None:
+                        reasons.append("unwind map 截斷")
+                        break
+                    etype = v & 3
+                    encoded = v >> 2
+                    action = None
+                    extra = None
+                    if etype in (1, 2, 3):
+                        if upos + 4 > len(data):
+                            reasons.append(
+                                "unwind action 截斷")
+                            break
+                        action = u32(data, upos)
+                        upos += 4
+                    if etype in (1, 2):
+                        extra, upos = \
+                            _r28b_fh4_read_compressed(
+                                data, upos)
+                        if extra is None:
+                            reasons.append(
+                                "unwind extra 截斷")
+                            break
+                    unwind.append({
+                        "state": k,
+                        "type": etype,
+                        "to_state_encoded": encoded,
+                        "to_state": encoded - 2,
+                        "to_state_inferred": True,
+                        "action_rva_or_va": action,
+                        "action_va": pe["image_base"]
+                        + action if action else None,
+                        "action_name":
+                        _r27b_handler_identity(
+                            data, pe, action)
+                        if action else None,
+                        "extra": extra,
+                    })
+    # try block map + handler arrays
+    try_blocks = []
+    if disp_try:
+        toff = map_offset(disp_try, "try block map")
+        if toff is not None:
+            count, tpos = _r28b_fh4_read_compressed(
+                data, toff)
+            if count is None or count > 10000:
+                reasons.append("try block map count 異常")
+            else:
+                for k in range(count):
+                    vals = []
+                    for _ in range(3):
+                        v, tpos = \
+                            _r28b_fh4_read_compressed(
+                                data, tpos)
+                        vals.append(v)
+                    if any(v is None for v in vals) \
+                            or tpos + 4 > len(data):
+                        reasons.append("try block map 截斷")
+                        break
+                    disp_handlers = u32(data, tpos)
+                    tpos += 4
+                    catches = []
+                    hoff = map_offset(disp_handlers,
+                                      "handler array")
+                    if hoff is not None:
+                        hcount, hpos = \
+                            _r28b_fh4_read_compressed(
+                                data, hoff)
+                        if hcount is None or hcount > 1000:
+                            reasons.append(
+                                "handler array count 異常")
+                        else:
+                            for _j in range(hcount):
+                                ht, hpos = \
+                                    _r28b_parse_handler_type4(
+                                        data, pe, hpos,
+                                        func_begin_rva,
+                                        reasons)
+                                if ht is None:
+                                    break
+                                catches.append(ht)
+                    try_blocks.append({
+                        "try_low": vals[0],
+                        "try_high": vals[1],
+                        "catch_high": vals[2],
+                        "n_catches": len(catches),
+                        "disp_handler_array":
+                        disp_handlers,
+                        "catches": catches,
+                    })
+    # IP-to-state map
+    ip_map = []
+    if disp_ip:
+        ioff = map_offset(disp_ip, "IP-to-state map")
+        if ioff is not None:
+            count, ipos = _r28b_fh4_read_compressed(
+                data, ioff)
+            if count is None or count > 100000:
+                reasons.append("IP-to-state count 異常")
+            else:
+                delta_total = 0
+                for k in range(count):
+                    delta, ipos = \
+                        _r28b_fh4_read_compressed(data, ipos)
+                    if delta is None:
+                        reasons.append(
+                            "IP-to-state map 截斷")
+                        break
+                    state_enc, ipos = \
+                        _r28b_fh4_read_compressed(data, ipos)
+                    if state_enc is None:
+                        reasons.append(
+                            "IP-to-state map 截斷")
+                        break
+                    delta_total += delta
+                    ip_map.append({
+                        "ip_delta": delta_total,
+                        "ip_rva": (func_begin_rva or 0)
+                        + delta_total,
+                        "ip_va": pe["image_base"]
+                        + (func_begin_rva or 0)
+                        + delta_total,
+                        "state_encoded": state_enc,
+                        "state": state_enc - 1,
+                    })
+    annotation = []
+    for tb in try_blocks:
+        for c in tb["catches"]:
+            annotation.append(
+                f"try(state {tb['try_low']}.."
+                f"{tb['try_high']}) "
+                f"catch({c['catch_type']})"
+                + (f" handler=0x{c['handler_va']:x}"
+                   if c["handler_va"] else ""))
+    map_complete = not reasons
+    partial = bool(reasons) or bool(header & 0x24) \
+        or bool(unwind)
+    return {
+        "kind": "funcinfo4", "rva": rva,
+        "va": pe["image_base"] + rva, "header": header,
+        "flags": flags,
+        "bbt_value_inferred": bbt_value,
+        "disp_unwind_map": disp_unwind,
+        "disp_try_block_map": disp_try,
+        "disp_ip_to_state_raw": disp_ip_raw,
+        "disp_ip_to_state": disp_ip,
+        "disp_frame": disp_frame,
+        "disp_rvas": disp_rvas,
+        "inline_data_rva": inline_rva,
+        "raw_prefix_hex": data[off:off + 32].hex(),
+        "separated_entries": separated_entries,
+        "unwind_map": unwind,
+        "try_blocks": try_blocks,
+        "ip_to_state": ip_map,
+        "n_try_blocks": len(try_blocks),
+        "n_ip_map_entries": len(ip_map),
+        "valid": map_complete,
+        "map_complete": map_complete,
+        "partial": partial,
+        "reject_reasons": reasons,
+        "note": "FuncInfo4 壓縮 map 已解析；BBT/EHS/"
+                "unwind to_state bias 為推定明標"
+                if map_complete else
+                "FuncInfo4 壓縮 map 部分解析（reasons 明標）",
+        "annotation": annotation,
+    }
+
+
+def _r29b_resolve_handler(data, pe, handler_rva):
+    """解析 handler thunk 鏈（第二十九輪 B）。
+
+    回傳 dict：identity（export:/DLL.func/forwarder: 或
+    None）、final_rva（鏈尾本體 RVA）、hops、chain、reason
+    （解析失敗原因桶）。支援 export 本體、export forwarder、
+    jmp [rip+IAT]（含 delay IAT，parse_pe64 已併入
+    iat_map）、REX jmp [rip+IAT]、mov rax,[rip+IAT];jmp rax
+    （CFG thunk 形）、jmp rel32、jmp short rel8。上限 8 跳
+    防循環。舊版只追 export/import 身分、本體 pattern 只看
+    原始 handler RVA，經 ILT（incremental link thunk 表）
+    跳轉的 GS stub 因此全數誤判 unknown——本函式先解析到
+    鏈尾再做本體判準。只靜態分析，不執行。
+    """
+    current = handler_rva
+    seen = set()
+    chain = []
+    for _ in range(8):
+        if not current:
+            return {"identity": None, "final_rva": None,
+                    "hops": len(chain), "chain": chain,
+                    "reason": "handler_rva_zero"}
+        if current in seen:
+            return {"identity": None, "final_rva": current,
+                    "hops": len(chain), "chain": chain,
+                    "reason": "thunk_cycle"}
+        seen.add(current)
+        chain.append(current)
+        name = (pe.get("export_map") or {}).get(current)
+        if name:
+            return {"identity": f"export:{name}",
+                    "final_rva": current,
+                    "hops": len(chain) - 1, "chain": chain,
+                    "reason": None}
+        fwd = (pe.get("export_forwarder_map")
+               or {}).get(current)
+        if fwd:
+            return {"identity": f"forwarder:{fwd}",
+                    "final_rva": current,
+                    "hops": len(chain) - 1, "chain": chain,
+                    "reason": None}
+        off = _r27b_pe_rva_offset(pe, data, current)
+        if off is None or off + 2 > len(data):
+            return {"identity": None, "final_rva": current,
+                    "hops": len(chain) - 1, "chain": chain,
+                    "reason": "handler_outside_image"}
+        # jmp qword ptr [rip+disp32]（ff25 / 48 ff25）
+        jmp_len = None
+        if data[off:off + 2] == b"\xff\x25" \
+                and off + 6 <= len(data):
+            disp = struct.unpack_from("<i", data, off + 2)[0]
+            jmp_len = 6
+        elif data[off:off + 3] == b"\x48\xff\x25" \
+                and off + 7 <= len(data):
+            disp = struct.unpack_from("<i", data, off + 3)[0]
+            jmp_len = 7
+        if jmp_len is not None:
+            slot_va = pe["image_base"] + current \
+                + jmp_len + disp
+            got = pe["iat_map"].get(slot_va)
+            if got:
+                return {"identity": f"{got[0]}.{got[1]}",
+                        "final_rva": current,
+                        "hops": len(chain) - 1,
+                        "chain": chain, "reason": None}
+            return {"identity": None, "final_rva": current,
+                    "hops": len(chain) - 1, "chain": chain,
+                    "reason": "iat_slot_unresolved"}
+        # mov rax,[rip+disp32]; jmp rax（CFG thunk 形）
+        if data[off:off + 3] == b"\x48\x8b\x05" \
+                and off + 9 <= len(data) \
+                and data[off + 7:off + 9] == b"\xff\xe0":
+            disp = struct.unpack_from("<i", data, off + 3)[0]
+            slot_va = pe["image_base"] + current + 7 + disp
+            got = pe["iat_map"].get(slot_va)
+            if got:
+                return {"identity": f"{got[0]}.{got[1]}",
+                        "final_rva": current,
+                        "hops": len(chain) - 1,
+                        "chain": chain, "reason": None}
+            return {"identity": None, "final_rva": current,
+                    "hops": len(chain) - 1, "chain": chain,
+                    "reason": "iat_slot_unresolved"}
+        if data[off] == 0xE9 and off + 5 <= len(data):
+            rel = struct.unpack_from("<i", data, off + 1)[0]
+            current = current + 5 + rel
+            continue
+        if data[off] == 0xEB and off + 2 <= len(data):
+            rel = struct.unpack_from("<b", data, off + 1)[0]
+            current = current + 2 + rel
+            continue
+        return {"identity": None, "final_rva": current,
+                "hops": len(chain) - 1, "chain": chain,
+                "reason": None}
+    return {"identity": None, "final_rva": current,
+            "hops": len(chain), "chain": chain,
+            "reason": "thunk_chain_too_long"}
+
+
+def _r27b_handler_identity(data, pe, handler_rva):
+    """辨識 .pdata handler 身分（export/forwarder/IAT thunk/
+    jmp thunk 鏈）；影像內本體回傳 None。"""
+    return _r29b_resolve_handler(
+        data, pe, handler_rva)["identity"]
+
+
+def _r29b_call_target(data, pe, insn_rva):
+    """call rel32 / call [rip+IAT] 目標解析；回傳
+    (target_rva 或 None, identity 或 None, insn_len)。"""
+    off = _r27b_pe_rva_offset(pe, data, insn_rva)
+    if off is None or off + 5 > len(data):
+        return None, None, 0
+    if data[off] == 0xE8:
+        rel = struct.unpack_from("<i", data, off + 1)[0]
+        tgt = insn_rva + 5 + rel
+        res = _r29b_resolve_handler(data, pe, tgt)
+        return res["final_rva"], res["identity"], 5
+    if data[off:off + 2] == b"\xff\x15" \
+            and off + 6 <= len(data):
+        disp = struct.unpack_from("<i", data, off + 2)[0]
+        slot_va = pe["image_base"] + insn_rva + 6 + disp
+        got = pe["iat_map"].get(slot_va)
+        return None, (f"{got[0]}.{got[1]}" if got
+                      else None), 6
+    return None, None, 0
+
+
+def _r29b_is_gs_check_body(data, pe, rva):
+    """__GSHandlerCheck 本體開頭（推定明標）：push rbx;
+    mov r11d,[r8]（cookie offset dword）; mov rbx,rdx;
+    and r11d,~7; mov r9,rcx; test byte ptr [r8],4。"""
+    if not rva:
+        return False
+    off = _r27b_pe_rva_offset(pe, data, rva)
+    if off is None or off + 16 > len(data):
+        return False
+    return data[off:off + 16] == bytes.fromhex(
+        "4053458b18488bda4183e3f84c8bc941")
+
+
+def _r29b_gs_stub_evidence(data, pe, rva):
+    """GS cookie handler stub 本體判準（第二十九輪 B）。
+
+    sub rsp,0x28; mov r8,[r9+0x38]（HandlerData）;
+    mov rcx,rdx（EstablisherFrame）; mov rdx,r9
+    （DispatcherContext）; call __GSHandlerCheck;
+    mov eax,1（ExceptionContinueSearch）; add rsp,0x28; ret。
+    call 目標須解析（可經 thunk）到 __GSHandlerCheck 本體
+    pattern 或具名 GSHandlerCheck 身分才成立，避免只憑
+    前綴誤判。handler data 為 cookie offset dword。
+    """
+    if not rva:
+        return None
+    off = _r27b_pe_rva_offset(pe, data, rva)
+    if off is None or off + 29 > len(data):
+        return None
+    if data[off:off + 14] != bytes.fromhex(
+            "4883ec284d8b4138488bca498bd1"):
+        return None
+    tgt, ident, clen = _r29b_call_target(data, pe, rva + 14)
+    if not clen or off + 14 + clen + 10 > len(data):
+        return None
+    if data[off + 14 + clen:off + 24 + clen] != \
+            bytes.fromhex("b8010000004883c428c3"):
+        return None
+    if ident and ("GSHandlerCheck" in ident
+                  or "__security" in ident):
+        callee = ident
+    elif tgt and _r29b_is_gs_check_body(data, pe, tgt):
+        callee = "__GSHandlerCheck（本體 pattern，推定）"
+    else:
+        return None
+    return {"evidence": "gs_stub_body+gs_check_callee",
+            "callee": callee, "callee_rva": tgt}
+
+
+def _r27b_is_gs_handler_body(data, pe, handler_rva):
+    """GS handler stub 本體是否成立（見
+    _r29b_gs_stub_evidence；舊版只比對 12B 前綴）。"""
+    return _r29b_gs_stub_evidence(
+        data, pe, handler_rva) is not None
+
+
+def _r29b_gs_seh_evidence(data, pe, rva):
+    """__GSHandlerCheck_SEH 全形本體判準（第二十九輪 B）。
+
+    與 stub 版差別：handler data 為 scope table 後接 cookie
+    offset dword。本體證據：home slot 存 rbx/rbp/rsi/rdi、
+    push r14、mov r10,[r9+0x38]（HandlerData）、
+    mov ebx,[r10]（scope count）、shl rbx,4、add rbx,r10、
+    lea r8,[rbx+4]（cookie offset 位址）、call
+    __GSHandlerCheck、之後依例外旗標 call
+    __C_specific_handler。兩次 call 目標皆須驗證。
+    """
+    if not rva:
+        return None
+    off = _r27b_pe_rva_offset(pe, data, rva)
+    if off is None or off + 0x6A > len(data):
+        return None
+    head = bytes.fromhex(
+        "488bc4488958084889681048897018488978204156"
+        "4883ec204d8b5138")
+    if data[off:off + len(head)] != head:
+        return None
+    # scope count 算術在 +0x2F：mov ebx,[r10]; shl rbx,4;
+    # add rbx,r10; lea r8,[rbx+4]
+    arith = bytes.fromhex("418b1a48c1e3044903da4c8d4304")
+    if data[off + 0x2F:off + 0x2F + len(arith)] != arith:
+        return None
+    tgt1, ident1, clen1 = _r29b_call_target(
+        data, pe, rva + 0x3D)
+    if not clen1:
+        return None
+    if not ((ident1 and "GSHandlerCheck" in ident1)
+            or (tgt1 and _r29b_is_gs_check_body(
+                data, pe, tgt1))):
+        return None
+    # 第二次 call 在 +0x65（例外旗標判斷之後）
+    tgt2, ident2, clen2 = _r29b_call_target(
+        data, pe, rva + 0x65)
+    if not clen2 or not ident2 \
+            or "__C_specific_handler" not in ident2:
+        return None
+    return {"evidence": "gs_seh_body+scope_cookie_layout"
+                         "+gs_check_callee+c_specific_callee",
+            "callee": ident2, "callee_rva": tgt2}
+
+
+# 組語 SEH handler（OpenSSL perlasm 類生成碼）本體標記：
+# CONTEXT 欄位存取與還原、rep movsq 複製 CONTEXT、
+# RtlVirtualUnwind、回傳 ExceptionContinueSearch(1)。
+_R29B_ASM_SEH_MARKERS = (
+    ("ctx_rip_load", "498b98f8000000"),    # mov rbx,[r8+0xf8]
+    ("ctx_rsp_load", "498b8098000000"),    # mov rax,[r8+0x98]
+    ("rip_range_cmp", "493bda"),           # cmp rbx,r10
+    ("handler_data_load", "4d8b5938"),     # mov r11,[r9+0x38]
+    ("image_base_load", "498b7108"),       # mov rsi,[r9+0x8]
+    ("ctx_rbx_store", "49899890000000"),   # mov [r8+0x90],rbx
+    ("ctx_rbp_store", "4989a8a0000000"),   # mov [r8+0xa0],rbp
+    ("ctx_rsi_store", "4989b0a8000000"),   # mov [r8+0xa8],rsi
+    ("ctx_rdi_store", "4989b8b0000000"),   # mov [r8+0xb0],rdi
+    ("ctx_r12_store", "4d89a0d8000000"),   # mov [r8+0xd8],r12
+    ("ctx_r15_store", "4d89b8f0000000"),   # mov [r8+0xf0],r15
+    ("ctx_xmm_area", "498db800020000"),    # lea rdi,[r8+0x200]
+    ("ctx_copy_count", "b99a000000"),      # mov ecx,0x9a
+    ("ctx_copy", "f348a5"),                # rep movsq
+    ("return_continue_search", "b801000000"),
+)
+# 共用 tail：複製 CONTEXT 到 DispatcherContext->ContextRecord
+# 後拆解 DispatcherContext 欄位備妥 RtlVirtualUnwind 參數。
+_R29B_ASM_SEH_TAIL1 = bytes.fromhex(
+    "498b7928498bf0b99a000000fcf348a5")
+_R29B_ASM_SEH_TAIL2 = bytes.fromhex(
+    "498bf14833c9488b56084c8b064c8b4e104c8b5628"
+    "4c8d5e384c8d6618")
+
+
+def _r29b_asm_seh_evidence(data, pe, rva):
+    """組語 SEH handler 本體判準（第二十九輪 B，推定明標）。
+
+    OpenSSL perlasm 等組語常式生成的 SEH handler：無
+    unwind codes（prolog=0/codes=0），handler 手工還原
+    非揮發暫存器到 CONTEXT、複製 CONTEXT 到
+    DispatcherContext、call RtlVirtualUnwind、回傳 1。
+    每個 object 生成一份、範圍檢查或寫死 RIP 相對位址或
+    讀 handler data，handler data 長度不一（0/8/16B），
+    故以本體證據為主判準：固定 prologue（push
+    rsi/rdi/rbx/rbp/r12-r15/pushfq/sub rsp,0x40 或 lea
+    rsp,[rsp-0x40]）+ 共用 tail 序列（CONTEXT 複製 +
+    DispatcherContext 拆解）+ CONTEXT 標記 + call
+    RtlVirtualUnwind（可經跳轉共用 tail）。只憑
+    prologue 不成立。
+    """
+    if not rva:
+        return None
+    off = _r27b_pe_rva_offset(pe, data, rva)
+    if off is None or off + 0x40 > len(data):
+        return None
+    prologue = bytes.fromhex(
+        "5657535541544155415641579c")
+    if data[off:off + len(prologue)] != prologue:
+        return None
+    p = off + len(prologue)
+    if data[p:p + 4] not in (bytes.fromhex("4883ec40"),) \
+            and data[p:p + 5] != bytes.fromhex("488d6424c0"):
+        return None
+    # 本體掃描窗：至多 0x400B（生成碼含 xmm 還原變體）；
+    # 共用 tail 可能經 jmp/條件跳轉到窗外（前一 handler
+    # 的 tail），跟隨窗外跳轉目標至多 4 個窗。
+    windows = [(rva, data[off:off + 0x400])]
+    blob = windows[0][1]
+    seen_tgt = set()
+    for k in range(0x20, min(len(blob) - 6, 0x400)):
+        tgt = None
+        if blob[k] == 0xE9:
+            rel = struct.unpack_from("<i", blob, k + 1)[0]
+            tgt = rva + k + 5 + rel
+        elif blob[k] == 0x0F and 0x80 <= blob[k + 1] <= 0x8F:
+            rel = struct.unpack_from("<i", blob, k + 2)[0]
+            tgt = rva + k + 6 + rel
+        elif 0x70 <= blob[k] <= 0x7F:
+            rel = struct.unpack_from("<b", blob, k + 1)[0]
+            tgt = rva + k + 2 + rel
+        if tgt is None or tgt in seen_tgt \
+                or rva <= tgt < rva + 0x400:
+            continue
+        seen_tgt.add(tgt)
+        toff = _r27b_pe_rva_offset(pe, data, tgt)
+        if toff is not None:
+            windows.append((tgt, data[toff:toff + 0x200]))
+        if len(windows) >= 5:
+            break
+    hits = []
+    for name, pat in _R29B_ASM_SEH_MARKERS:
+        pb = bytes.fromhex(pat)
+        if any(pb in w for _, w in windows):
+            hits.append(name)
+    # 主判準：共用 tail 兩段序列（CONTEXT 複製 +
+    # DispatcherContext 拆解）+ 至少 3 個 CONTEXT 標記；
+    # 還原暫存器集合因常式而異，不要求固定集合。
+    if len(hits) < 3:
+        return None
+    if not any(_R29B_ASM_SEH_TAIL1 in w
+               for _, w in windows):
+        return None
+    if not any(_R29B_ASM_SEH_TAIL2 in w
+               for _, w in windows):
+        return None
+    # call RtlVirtualUnwind（ff15 IAT）須在窗內
+    rtl = False
+    for wrva, w in windows:
+        start = 0
+        while True:
+            k = w.find(b"\xff\x15", start)
+            if k < 0 or k + 6 > len(w):
+                break
+            disp = struct.unpack_from("<i", w, k + 2)[0]
+            slot_va = pe["image_base"] + wrva + k + 6 + disp
+            got = pe["iat_map"].get(slot_va)
+            if got and got[1] == "RtlVirtualUnwind":
+                rtl = True
+                break
+            start = k + 2
+        if rtl:
+            break
+    if not rtl:
+        return None
+    return {"evidence": "asm_seh_body(ctx_restore+"
+                         "RtlVirtualUnwind，推定）",
+            "markers": hits,
+            "marker_count": len(hits)}
+
+
+def _r29b_section_of(pe, rva):
+    for s in pe["sections"]:
+        if s["virtual_address"] <= rva \
+                < s["virtual_address"] + s["raw_size"]:
+            return s
+    return None
+
+
+def _r29b_strict_funcinfo4(data, pe, hd_rva, begin_rva,
+                           end_rva):
+    """嚴格驗證 handler data 是否為 FuncInfo4（推定分類用）。
+
+    身分不明（影像內 FH4 本體未 export/import）時，僅憑
+    壓縮 map 能解析不足以分類：須同時滿足 hd 指向非執行
+    區段、header 保留位元 0x80 未設、map_complete、
+    IP-to-state 落在函式範圍內、unwind action 在執行區段、
+    disp map 在非執行區段。回傳 fi4 或 None。
+    """
+    if not hd_rva:
+        return None
+    sec = _r29b_section_of(pe, hd_rva)
+    if sec is None or sec["executable"]:
+        return None
+    fi4 = _r27b_parse_funcinfo4(
+        data, pe, hd_rva, func_begin_rva=begin_rva)
+    if not fi4 or not fi4.get("map_complete"):
+        return None
+    if fi4["header"] & 0x80:
+        return None
+    for disp in fi4.get("disp_rvas") or []:
+        dsec = _r29b_section_of(pe, disp)
+        if dsec is None or dsec["executable"]:
+            return None
+    for ent in fi4.get("ip_to_state") or []:
+        if not (begin_rva <= ent["ip_rva"] <= end_rva):
+            return None
+    for u in fi4.get("unwind_map") or []:
+        act = u.get("action_rva_or_va")
+        if act:
+            asec = _r29b_section_of(pe, act)
+            if asec is None or not asec["executable"]:
+                return None
+    return fi4
+
+
+
+def _r27b_parse_scope_table(data, pe, rva):
+    """__C_specific_handler scope table：count + 16B entries。"""
+    off = _r27b_pe_rva_offset(pe, data, rva)
+    if off is None or off + 4 > len(data):
+        return None
+    count = u32(data, off)
+    if count > 10000:
+        return None
+    entries = []
+    for k in range(count):
+        o = off + 4 + 16 * k
+        if o + 16 > len(data):
+            break
+        begin, end, handler, jump = struct.unpack_from(
+            "<IIII", data, o)
+        entries.append({
+            "begin_rva": begin, "end_rva": end,
+            "handler_rva": handler,
+            "handler_va": pe["image_base"] + handler
+            if handler > 1 else None,
+            "handler_constant": handler
+            if handler == 1 else None,
+            "jump_target_rva": jump,
+            "kind": "__except" if handler else "__finally",
+        })
+    return {"count": count, "entries": entries}
+
+
+def analyze_cpp_eh(data: bytes, max_funcs: int = 100000
+                   ) -> Dict[str, Any]:
+    """C++ 例外結構靜態還原（x86 FuncInfo / x64 .pdata）。
+
+    x64：走 .pdata 每筆 handler，先解析 thunk 鏈
+    （export/forwarder/jmp IAT/jmp rel32/short/CFG 形）
+    再依身分或鏈尾本體判準分類（CxxFrameHandler3/4、
+    C_specific scope、GS stub/GS+SEH 全形/GS+EH(EH4)、
+    組語 SEH handler、嚴格驗證 FuncInfo4 推定、具名
+    自訂 handler），unknown 附原因分桶；chained 片段
+    計數揭露不入 handler 分母。x86：掃描 handler stub
+    （mov eax,FuncInfoVA; jmp/call）與 FuncInfo magic
+    候選並驗證。只靜態分析，不執行樣本/handler。
+    """
+    pe = parse_pe64(data)
+    out: Dict[str, Any] = {
+        "is64": pe["is64"], "image_base": pe["image_base"],
+        "funcinfos": [], "funcinfo4s": [],
+        "scope_tables": [], "handler_kinds": {},
+        "handler_evidence_counts": {},
+        "unknown_reasons": {}, "handler_details": [],
+        "asm_seh_handlers": [],
+        "chained_entries": 0,
+        "chained_handler_resolved": 0,
+        "pdata_count": 0, "with_handler": 0,
+        "magic_candidates": 0, "magic_rejected": 0,
+        "handler_stubs": [],
+        "note": "C++ EH 靜態還原（FuncInfo/try/catch 型別）；"
+                "FuncInfo4 壓縮 map 解析（BBT/EHS/to_state "
+                "推定明標）；handler 分類附證據計數，"
+                "組語 SEH/嚴格 FH4 為推定明標；"
+                "不執行 handler、不做真 unwind",
+    }
+    if pe["is64"]:
+        pd = parse_pdata(data, max_entries=max_funcs)
+        out["pdata_count"] = pd["count"]
+        seen_fi = {}
+        seen_fi4 = {}
+        seen_scope = {}
+        detail_map = {}
+        # chained unwind（UNW_FLAG_CHAININFO）：片段共用主
+        # 函式 handler，不計入 with_handler 分母（避免重複
+        # 計數），但計數揭露解析狀態（第二十九輪 B）。
+        by_begin = {e["begin_rva"]: e
+                    for e in pd["entries"]}
+
+        def _add_fi(hd_rva, e, ident):
+            if hd_rva and hd_rva not in seen_fi:
+                fi = _r27b_parse_funcinfo(
+                    data, pe, hd_rva, True)
+                if fi:
+                    fi["func_begin_rva"] = e["begin_rva"]
+                    fi["handler_identity"] = ident
+                    seen_fi[hd_rva] = fi
+            return seen_fi.get(hd_rva)
+
+        def _add_fi4(hd_rva, e, ident, inferred=False):
+            if hd_rva and hd_rva not in seen_fi4:
+                fi4 = _r27b_parse_funcinfo4(
+                    data, pe, hd_rva,
+                    func_begin_rva=e["begin_rva"])
+                if fi4:
+                    fi4["func_begin_rva"] = e["begin_rva"]
+                    fi4["handler_identity"] = ident
+                    fi4["inferred"] = inferred
+                    seen_fi4[hd_rva] = fi4
+            return seen_fi4.get(hd_rva)
+
+        def _add_scope(hd_data_rva, e):
+            if hd_data_rva and hd_data_rva not in seen_scope:
+                st = _r27b_parse_scope_table(
+                    data, pe, hd_data_rva)
+                if st:
+                    st["rva"] = hd_data_rva
+                    st["func_begin_rva"] = e["begin_rva"]
+                    seen_scope[hd_data_rva] = st
+            return seen_scope.get(hd_data_rva)
+
+        def _dword_at_rva(rva):
+            o = _r27b_pe_rva_offset(pe, data, rva) \
+                if rva else None
+            if o is None or o + 4 > len(data):
+                return None
+            return u32(data, o)
+
+        for e in pd["entries"]:
+            info = e.get("unwind") or {}
+            if info.get("chained"):
+                out["chained_entries"] += 1
+                tgt = by_begin.get(
+                    info["chained"]["begin_rva"])
+                if tgt and (tgt.get("unwind") or {}).get(
+                        "handler_rva"):
+                    out["chained_handler_resolved"] += 1
+                continue
+            hr = info.get("handler_rva")
+            if not hr:
+                continue
+            out["with_handler"] += 1
+            # 先解析 thunk 鏈到鏈尾本體再判準（第二十九輪 B：
+            # 經 ILT 跳轉的 GS stub 舊版全數誤判 unknown）
+            res = _r29b_resolve_handler(data, pe, hr)
+            ident = res["identity"]
+            final_rva = res["final_rva"]
+            # handler data 緊隨 UNWIND_INFO handler RVA 之後
+            uoff = _r27b_pe_rva_offset(pe, data,
+                                       e["unwind_rva"])
+            hd_rva = None
+            hd_data_rva = None
+            hd_words = []
+            if uoff is not None and uoff + 4 <= len(data):
+                cc = data[uoff + 2]
+                tail = uoff + 4 + ((cc + 1) & ~1) * 2
+                if tail + 8 <= len(data):
+                    hd_rva = u32(data, tail + 4)
+                    hd_data_rva = e["unwind_rva"] \
+                        + (tail + 4 - uoff)
+                    for k in range(4):
+                        if tail + 8 + 4 * k <= len(data):
+                            hd_words.append(u32(
+                                data, tail + 4 + 4 * k))
+            kind = "unknown"
+            evidence = None
+            cookie = None
+            reason = res["reason"]
+            name = ident or ""
+            if "__GSHandlerCheck_EH4" in name:
+                # handler data: [FuncInfo4 RVA][cookie]
+                # （佈局推定明標；語料無此 import，合成驗證）
+                kind = "gs_handler_eh4"
+                evidence = "identity:gs_eh4"
+                _add_fi4(hd_rva, e, ident)
+                cookie = hd_words[1] \
+                    if len(hd_words) > 1 else None
+            elif "__GSHandlerCheck_EH" in name:
+                kind = "gs_handler_eh"
+                evidence = "identity:gs_eh"
+                _add_fi(hd_rva, e, ident)
+                cookie = hd_words[1] \
+                    if len(hd_words) > 1 else None
+            elif "__GSHandlerCheck_SEH" in name:
+                kind = "gs_handler_seh_scope"
+                evidence = "identity:gs_seh"
+                st = _add_scope(hd_data_rva, e)
+                if st and hd_data_rva:
+                    cookie = _dword_at_rva(
+                        hd_data_rva + 4
+                        + st["count"] * 16)
+            elif "__CxxFrameHandler4" in name:
+                kind = "cxx_eh4"
+                evidence = "identity:cxx_eh4"
+                _add_fi4(hd_rva, e, ident)
+            elif "__CxxFrameHandler" in name:
+                # 含 Handler2/Handler3/無後綴（FuncInfo 形）
+                kind = "cxx_eh3"
+                evidence = "identity:cxx_eh3"
+                _add_fi(hd_rva, e, ident)
+            elif "__C_specific_handler" in name:
+                # scope table 為 handler data inline（首
+                # dword 為 count），非 RVA 指標
+                kind = "seh_c_specific"
+                evidence = "identity:c_specific_noexcept" \
+                    if "_noexcept" in name \
+                    else "identity:c_specific"
+                _add_scope(hd_data_rva, e)
+            elif "GSHandler" in name:
+                kind = "gs_handler"
+                evidence = "identity:gs_handler"
+                cookie = hd_words[0] if hd_words else None
+            elif ident:
+                # 身分已知但非已知 CRT handler：具名自訂
+                # handler，不再混入 unknown
+                kind = "named_other_handler"
+                evidence = "identity:named_other"
+            else:
+                gs = _r29b_gs_stub_evidence(
+                    data, pe, final_rva)
+                gs_seh = None if gs else \
+                    _r29b_gs_seh_evidence(
+                        data, pe, final_rva)
+                asm = None
+                if not gs and not gs_seh:
+                    asm = _r29b_asm_seh_evidence(
+                        data, pe, final_rva)
+                if gs:
+                    kind = "gs_handler"
+                    evidence = gs["evidence"]
+                    cookie = hd_words[0] \
+                        if hd_words else None
+                elif gs_seh:
+                    kind = "gs_handler_seh_scope"
+                    evidence = gs_seh["evidence"]
+                    st = _add_scope(hd_data_rva, e)
+                    if st and hd_data_rva:
+                        cookie = _dword_at_rva(
+                            hd_data_rva + 4
+                            + st["count"] * 16)
+                elif asm:
+                    kind = "asm_seh_handler"
+                    evidence = asm["evidence"]
+                    rec = {
+                        "func_begin_rva": e["begin_rva"],
+                        "func_end_rva": e["end_rva"],
+                        "handler_rva": hr,
+                        "final_rva": final_rva,
+                        "hd_words": hd_words,
+                        "markers": asm["markers"],
+                        "protected_begin_rva": None,
+                        "protected_end_rva": None,
+                        "frame_offset": None,
+                    }
+                    if len(hd_words) >= 2 and \
+                            e["begin_rva"] <= hd_words[0] \
+                            < hd_words[1] <= e["end_rva"]:
+                        rec["protected_begin_rva"] = \
+                            hd_words[0]
+                        rec["protected_end_rva"] = \
+                            hd_words[1]
+                        if len(hd_words) >= 4 and \
+                                hd_words[3] == 0 and \
+                                hd_words[2] < 0x10000:
+                            rec["frame_offset"] = \
+                                hd_words[2]
+                    out["asm_seh_handlers"].append(rec)
+                else:
+                    fi4 = _r29b_strict_funcinfo4(
+                        data, pe, hd_rva,
+                        e["begin_rva"], e["end_rva"])
+                    if fi4:
+                        # 影像內 FH4 本體未具名：嚴格驗證
+                        # 通過才分類，推定明標
+                        kind = "cxx_eh4_inferred"
+                        evidence = \
+                            "strict_funcinfo4（推定）"
+                        if hd_rva not in seen_fi4:
+                            fi4["func_begin_rva"] = \
+                                e["begin_rva"]
+                            fi4["handler_identity"] = None
+                            fi4["inferred"] = True
+                            seen_fi4[hd_rva] = fi4
+                    elif hd_rva:
+                        # 身分不明時以 FuncInfo magic 為證據
+                        fi = _r27b_parse_funcinfo(
+                            data, pe, hd_rva, True)
+                        if fi and fi["valid"]:
+                            kind = "cxx_eh3_magic"
+                            evidence = "funcinfo_magic"
+                            if hd_rva not in seen_fi:
+                                fi["func_begin_rva"] = \
+                                    e["begin_rva"]
+                                seen_fi[hd_rva] = fi
+            if kind == "unknown":
+                if not reason:
+                    reason = "body_unmatched"
+                    if hd_words and hd_words[0] and \
+                            _r29b_section_of(
+                                pe, hd_words[0]) is None:
+                        reason = \
+                            "body_unmatched_hd_not_rva"
+                out["unknown_reasons"][reason] = \
+                    out["unknown_reasons"].get(reason, 0) + 1
+                evidence = f"unknown:{reason}"
+            out["handler_kinds"][kind] = \
+                out["handler_kinds"].get(kind, 0) + 1
+            out["handler_evidence_counts"][evidence] = \
+                out["handler_evidence_counts"].get(
+                    evidence, 0) + 1
+            dkey = (hr, kind, ident, final_rva, evidence)
+            det = detail_map.get(dkey)
+            if det is None:
+                det = {
+                    "handler_rva": hr, "kind": kind,
+                    "identity": ident,
+                    "final_rva": final_rva,
+                    "thunk_hops": res["hops"],
+                    "evidence": evidence,
+                    "cookie_offset_raw": cookie,
+                    "count": 0,
+                }
+                detail_map[dkey] = det
+            det["count"] += 1
+        out["handler_details"] = sorted(
+            detail_map.values(),
+            key=lambda d: (-d["count"], d["handler_rva"]))
+        out["funcinfos"] = list(seen_fi.values())
+        out["funcinfo4s"] = list(seen_fi4.values())
+        out["scope_tables"] = list(seen_scope.values())
+    else:
+        # x86：magic 候選掃描 + 驗證（指標為 VA）
+        seen = {}
+        for magic in _R27B_FUNCINFO_MAGICS:
+            pat = struct.pack("<I", magic)
+            start = 0
+            while True:
+                idx = data.find(pat, start)
+                if idx < 0:
+                    break
+                start = idx + 1
+                out["magic_candidates"] += 1
+                # file offset -> RVA（區段 raw 範圍內才採計）
+                rva = None
+                for s in pe["sections"]:
+                    if s["raw_ptr"] <= idx \
+                            < s["raw_ptr"] + s["raw_size"]:
+                        rva = s["virtual_address"] \
+                            + (idx - s["raw_ptr"])
+                        break
+                if rva is None or rva in seen:
+                    out["magic_rejected"] += 1
+                    continue
+                fi = _r27b_parse_funcinfo(data, pe, rva, False)
+                if fi and fi["valid"]:
+                    seen[rva] = fi
+                else:
+                    out["magic_rejected"] += 1
+        out["funcinfos"] = list(seen.values())
+        # handler stub：mov eax,FuncInfoVA (B8) 後 jmp/call
+        fi_vas = {fi["va"] for fi in out["funcinfos"]}
+        for s in pe["sections"]:
+            if not s["executable"] or not s["raw_size"]:
+                continue
+            blob = data[s["raw_ptr"]:
+                        s["raw_ptr"] + s["raw_size"]]
+            for k in range(len(blob) - 10):
+                if blob[k] != 0xB8:
+                    continue
+                imm = struct.unpack_from("<I", blob, k + 1)[0]
+                if imm not in fi_vas:
+                    continue
+                nxt = blob[k + 5]
+                if nxt in (0xE9, 0xE8) or \
+                        blob[k + 5:k + 7] == b"\xff\x25":
+                    out["handler_stubs"].append({
+                        "va": s["va"] + k,
+                        "funcinfo_va": imm,
+                        "section": s["name"],
+                    })
+        out["handler_kinds"] = {
+            "cxx_eh_x86_funcinfo": len(out["funcinfos"]),
+            "handler_stubs": len(out["handler_stubs"]),
+        }
+    out["funcinfo_valid"] = sum(
+        1 for fi in out["funcinfos"] if fi["valid"])
+    _all_fi = out["funcinfos"] + out["funcinfo4s"]
+    out["try_block_count"] = sum(
+        len(fi["try_blocks"]) for fi in _all_fi)
+    out["catch_count"] = sum(
+        len(tb["catches"]) for fi in _all_fi
+        for tb in fi["try_blocks"])
+    out["catch_types"] = sorted({
+        c["catch_type"] for fi in _all_fi
+        for tb in fi["try_blocks"] for c in tb["catches"]
+        if c.get("catch_type")})
+    out["funcinfo4_map_complete"] = sum(
+        1 for fi in out["funcinfo4s"] if fi.get("map_complete"))
+    out["funcinfo4_partial"] = sum(
+        1 for fi in out["funcinfo4s"] if fi.get("partial"))
+    out["funcinfo4_unwind_entries"] = sum(
+        len(fi["unwind_map"]) for fi in out["funcinfo4s"])
+    out["funcinfo4_ip_entries"] = sum(
+        len(fi.get("ip_to_state") or [])
+        for fi in out["funcinfo4s"])
+    return out
+
+
+def format_cpp_eh(result: Dict[str, Any],
+                  max_shown: int = 64) -> str:
+    """C++ EH 還原結果繁中文字輸出。"""
+    lines = ["== C++ 例外還原（FuncInfo / try-catch）==",
+             result["note"],
+             f"格式: {'PE32+（x64）' if result['is64'] else 'PE32（x86）'}"
+             f"、ImageBase=0x{result['image_base']:x}"]
+    if result["is64"]:
+        lines.append(
+            f".pdata {result['pdata_count']} 筆、含 handler "
+            f"{result['with_handler']}、handler 分類 "
+            f"{result['handler_kinds']}")
+        if result.get("handler_evidence_counts"):
+            lines.append(
+                "handler 證據: "
+                f"{result['handler_evidence_counts']}")
+        if result.get("chained_entries"):
+            lines.append(
+                f"chained 片段 {result['chained_entries']}、"
+                "主函式 handler 可解析 "
+                f"{result.get('chained_handler_resolved', 0)}"
+                "（不入 handler 分母）")
+        if result.get("unknown_reasons"):
+            lines.append(
+                f"unknown 原因: {result['unknown_reasons']}")
+        if result.get("asm_seh_handlers"):
+            lines.append(
+                "組語 SEH handler（推定）: "
+                f"{len(result['asm_seh_handlers'])} 筆")
+    else:
+        lines.append(
+            f"FuncInfo magic 候選 {result['magic_candidates']}"
+            f"、驗證通過 {result['funcinfo_valid']}"
+            f"、拒絕 {result['magic_rejected']}"
+            f"、handler stub {len(result['handler_stubs'])}")
+    lines.append(
+        f"FuncInfo {len(result['funcinfos'])}（valid "
+        f"{result['funcinfo_valid']}）、FuncInfo4 "
+        f"{len(result['funcinfo4s'])}（map 完整 "
+        f"{result.get('funcinfo4_map_complete', 0)}、"
+        f"partial/推定 {result.get('funcinfo4_partial', 0)}"
+        f"）、scope table {len(result['scope_tables'])}、"
+        f"try block {result['try_block_count']}、catch "
+        f"{result['catch_count']}")
+    if result["catch_types"]:
+        lines.append("catch 型別: "
+                     + ", ".join(result["catch_types"][:32]))
+    for fi in result["funcinfos"][:max_shown]:
+        lines.append(
+            f"  FuncInfo @0x{fi['va']:x} magic="
+            f"0x{fi['magic']:x} maxState={fi['max_state']} "
+            f"try={fi['n_try_blocks']} ipMap="
+            f"{fi['n_ip_map_entries']} valid={fi['valid']}")
+        for ann in fi["annotation"]:
+            lines.append(f"    {ann}")
+        for u in fi["unwind_map"]:
+            if u["action_va"]:
+                lines.append(
+                    f"    unwind state {u['state']} -> "
+                    f"{u['to_state']} action="
+                    f"0x{u['action_va']:x}")
+    for fi4 in result["funcinfo4s"][:max_shown]:
+        _fl = fi4.get("flags") or {}
+        _fl_tx = ",".join(
+            k for k, v in _fl.items() if v) or "-"
+        lines.append(
+            f"  FuncInfo4 @0x{fi4['va']:x} header="
+            f"0x{fi4['header']:02x} flags={_fl_tx} "
+            f"unwind={len(fi4['unwind_map'])} "
+            f"try={len(fi4['try_blocks'])} "
+            f"ipMap={len(fi4.get('ip_to_state') or [])} "
+            f"map_complete={fi4.get('map_complete')} "
+            f"partial={fi4.get('partial')}")
+        for ann in fi4["annotation"]:
+            lines.append(f"    {ann}")
+        for u in fi4["unwind_map"]:
+            lines.append(
+                f"    unwind state {u['state']} type"
+                f"{u['type']} -> {u['to_state']}"
+                f"（推定，encoded={u['to_state_encoded']}）"
+                + (f" action=0x{u['action_va']:x}"
+                   if u["action_va"] else "")
+                + (f" {u['action_name']}"
+                   if u.get("action_name") else ""))
+        for e in (fi4.get("ip_to_state") or [])[:16]:
+            lines.append(
+                f"    ip 0x{e['ip_rva']:x} "
+                f"state={e['state']}")
+        for reason in fi4.get("reject_reasons") or []:
+            lines.append(f"    partial: {reason}")
+    for st in result["scope_tables"][:max_shown]:
+        lines.append(
+            f"  scope table @RVA 0x{st['rva']:x} "
+            f"{st['count']} 筆")
+        for en in st["entries"][:16]:
+            lines.append(
+                f"    {en['kind']} RVA 0x{en['begin_rva']:x}"
+                f"-0x{en['end_rva']:x} handler="
+                f"0x{en['handler_rva']:x} jump="
+                f"0x{en['jump_target_rva']:x}")
     return "\n".join(lines)
 
 
@@ -74346,6 +91760,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--wpf-json", metavar="FILE",
                         nargs="?", const="-",
                         help="WPF/BAML 解析 JSON")
+    # ── 第二十六輪 A：delegate 推論 / .NET Analytic ──
+    parser.add_argument("--dotnet-delegate", action="store_true",
+                        help=".NET delegate 型別推論（宣告還原/"
+                             "建立點/lambda 參數型別，證實/推定"
+                             "分級）")
+    parser.add_argument("--dotnet-delegate-json", metavar="FILE",
+                        nargs="?", const="-",
+                        help="delegate 推論 JSON")
+    parser.add_argument("--dotnet-analytic", action="store_true",
+                        help=".NET Analytic 行為分類（檔案/登錄/"
+                             "網路/程序/反射等，證實/推定分級）")
+    parser.add_argument("--dotnet-analytic-json", metavar="FILE",
+                        nargs="?", const="-",
+                        help=".NET Analytic JSON")
+    # ── 第二十七輪 A：expression tree 還原 ──
+    parser.add_argument("--dotnet-exprtree", action="store_true",
+                        help=".NET expression tree 還原"
+                             "（Expression.* 工廠呼叫鏈還原 "
+                             "C# lambda，推定；完整/partial "
+                             "分級）")
+    parser.add_argument("--dotnet-exprtree-json", metavar="FILE",
+                        nargs="?", const="-",
+                        help="expression tree 還原 JSON")
     # ── 第二十四輪 B：Native Tracing 模擬 + x64 反組譯基礎 ──
     parser.add_argument("--native-trace", metavar="VA_OR_PROC",
                         help="Native Tracing 模擬（x86-32 子集，"
@@ -74385,6 +91822,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--x64-trace-steps", type=int,
                         default=10000, metavar="N",
                         help="x64 Tracing 步數上限（預設 10000）")
+    # ── 第二十六輪 C：SEH / .pdata ──
+    parser.add_argument("--seh-info", action="store_true",
+                        help="SEH 總覽（PE32 fs:[0] chain 掃描+"
+                             "SafeSEH；PE32+ .pdata "
+                             "RUNTIME_FUNCTION/UNWIND_INFO 解析；"
+                             "只靜態分析）")
+    parser.add_argument("--seh-json", metavar="FILE",
+                        nargs="?", const="-",
+                        help="SEH 總覽 JSON（給檔案另存，"
+                             "不給值印至 stdout）")
+    # ── 第二十七輪 B：C++ 例外還原 ──
+    parser.add_argument("--cpp-eh-info", action="store_true",
+                        help="C++ 例外還原（x86 FuncInfo/try/"
+                             "catch 型別；x64 .pdata handler "
+                             "分類、FuncInfo/FuncInfo4/scope "
+                             "table；只靜態分析）")
+    parser.add_argument("--cpp-eh-json", metavar="FILE",
+                        nargs="?", const="-",
+                        help="C++ 例外還原 JSON（給檔案另存，"
+                             "不給值印至 stdout）")
+    parser.add_argument("--native-trace-seh-dispatch",
+                        action="store_true",
+                        help="Native Tracing fault 時依 fs:[0] "
+                             "chain 合成 SEH dispatch 至 handler"
+                             "（推定明標；預設關閉）")
     # ── 第二十四輪 D：API 原型庫 / 雙方案+Fast / 原始碼混淆器 ──
     parser.add_argument("--api-proto", metavar="NAME",
                         help="查詢 Win32 API 原型（參數名/型別/回傳與 "
@@ -74392,6 +91854,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--api-proto-list", nargs="?", const="",
                         metavar="DLL",
                         help="列出 API 原型庫（可選 DLL 名過濾，如 kernel32）")
+    # ── 第二十八輪 C：API 結構/回呼查詢 ──
+    parser.add_argument("--api-struct", metavar="NAME",
+                        help="查詢 Win32 API 結構欄位與 VB6 Type "
+                             "宣告（如 RECT、OPENFILENAMEA）")
+    parser.add_argument("--api-struct-list", action="store_true",
+                        help="列出 API 結構庫全部結構名與大小")
+    parser.add_argument("--api-callback", metavar="NAME",
+                        help="查詢 Win32 回呼型別 VB 簽章"
+                             "（如 WNDPROC、HOOKPROC）")
+    parser.add_argument("--api-callback-list", action="store_true",
+                        help="列出回呼型別庫全部名稱")
     parser.add_argument("--decompile-scheme", choices=["stack", "nostack"],
                         default="stack",
                         help="P-Code 反編譯方案：stack=虛擬堆疊求值"
@@ -74412,6 +91885,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--obfuscate-verify", action="store_true",
                         help="只驗證既有混淆結果（需 --obfuscate-src 與 "
                              "--obfuscate-out）")
+    parser.add_argument("--vb-syntax-check", metavar="DIR",
+                        help="VB 原始碼語法/結構檢查（混淆產出編譯"
+                             "驗證替代路徑；非真 VB6 編譯，型別/參照"
+                             "未驗證）")
+    # ── 第二十七輪 C：真編譯驗證路徑 ──
+    parser.add_argument("--vb-precompile-check", metavar="DIR",
+                        help="VB 原始碼編譯前檢查清單（.vbp/引用檔/"
+                             "語法/VB_Name/.frx/啟動點/環境；非真 "
+                             "VB6 編譯）")
+    parser.add_argument("--vb-compile-env-check", action="store_true",
+                        help="檢查本機真編譯環境（Windows/Wine + "
+                             "自己的 VB6.EXE；只檢查不執行）")
+    parser.add_argument("--write-vb6-compile-diagnostic",
+                        metavar="DIR",
+                        help="產生 Windows 一鍵真編譯診斷腳本到 "
+                             "DIR（VB6_compile_check.bat + 說明；"
+                             "真機雙擊以 VB6.EXE /make 編譯並產出"
+                             "報告貼回，只編譯不執行產出 exe）")
     args = parser.parse_args(argv)
 
     if args.compare_source and not args.decompile:
@@ -74436,6 +91927,100 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _p = _API_PROTOTYPES[_n]
                 print(f'  {_n}（{_p["dll"]}.dll）: '
                       f'{api_declare_line(_n)}')
+        if not (args.file or args.obfuscate_src):
+            return 0
+    if (args.api_struct or args.api_struct_list
+            or args.api_callback or args.api_callback_list):
+        if args.api_struct:
+            _txt = format_api_struct(args.api_struct)
+            if _txt is None:
+                print(f"結構庫查無此結構: {args.api_struct}"
+                      f"（庫內 {len(_API_STRUCTS)} 個，"
+                      "--api-struct-list 可列出）", file=sys.stderr)
+                return 1
+            print(_txt)
+        if args.api_struct_list:
+            print(f"API 結構庫共 {len(_API_STRUCTS)} 個")
+            for _n in api_struct_names():
+                _s = _API_STRUCTS[_n]
+                print(f'  {_n}（{_s["header"]}，'
+                      f'{len(_s["fields"])} 欄位，'
+                      f'{_s["size"]} 位元組，'
+                      f'證據 {_s["evidence_level"]}）')
+        if args.api_callback:
+            _txt = format_api_callback(args.api_callback)
+            if _txt is None:
+                print(f"回呼庫查無此型別: {args.api_callback}"
+                      f"（庫內 {len(_API_CALLBACKS)} 個，"
+                      "--api-callback-list 可列出）",
+                      file=sys.stderr)
+                return 1
+            print(_txt)
+        if args.api_callback_list:
+            print(f"回呼型別庫共 {len(_API_CALLBACKS)} 個")
+            for _n in api_callback_names():
+                print(f"  {_n}（{_API_CALLBACKS[_n]['header']}）")
+        if not (args.file or args.obfuscate_src):
+            return 0
+    if args.vb_syntax_check:
+        try:
+            _syn = validate_vb_syntax_dir(args.vb_syntax_check)
+        except (ValueError, OSError) as e:
+            print(f"錯誤: {e}", file=sys.stderr)
+            return 2
+        print(f"VB 語法檢查: {'通過' if _syn['ok'] else '失敗'}"
+              f"（檔案 {_syn['files']}、檢查 {_syn['checks']} 項、"
+              f"錯誤 {len(_syn['errors'])}、警告 "
+              f"{len(_syn['warnings'])}）")
+        print(f"明標: {_syn['note']}")
+        for _e in _syn["errors"]:
+            print(f"  錯誤: {_e}")
+        for _w in _syn["warnings"]:
+            print(f"  警告: {_w}")
+        if not (args.file or args.obfuscate_src):
+            return 0 if _syn["ok"] else 1
+    if args.vb_compile_env_check:
+        _env = vb6_compile_env_check()
+        print(f"真編譯環境: 平台 {_env['platform']}、"
+              f"Windows {_env['is_windows']}、"
+              f"Wine {_env['wine'] or '無'}、"
+              f"VB6.EXE {_env['vb6_exe_found'] or '未找到'}")
+        print(f"可在此真編譯: {_env['can_true_compile_here']}")
+        for _r in _env["reasons"]:
+            print(f"  原因: {_r}")
+        print(f"明標: {_env['note']}")
+        if not (args.file or args.obfuscate_src
+                or args.vb_precompile_check
+                or args.write_vb6_compile_diagnostic):
+            return 0
+    if args.vb_precompile_check:
+        try:
+            _chk = vb6_precompile_checklist(args.vb_precompile_check)
+        except (ValueError, OSError) as e:
+            print(f"錯誤: {e}", file=sys.stderr)
+            return 2
+        print(f"編譯前檢查清單: {'通過' if _chk['ok'] else '有失敗項'}"
+              f"（pass {_chk['counts']['pass']}、"
+              f"warn {_chk['counts']['warn']}、"
+              f"fail {_chk['counts']['fail']}）")
+        for _it in _chk["items"]:
+            print(f"  [{_it['status']}] {_it['name']}: "
+                  f"{_it['detail']}")
+        print(f"明標: {_chk['note']}")
+        if not (args.file or args.obfuscate_src
+                or args.write_vb6_compile_diagnostic):
+            return 0 if _chk["ok"] else 1
+    if args.write_vb6_compile_diagnostic:
+        try:
+            _diag = write_vb6_compile_diagnostic(
+                args.write_vb6_compile_diagnostic)
+        except OSError as e:
+            print(f"錯誤: {e}", file=sys.stderr)
+            return 2
+        print("一鍵真編譯診斷腳本已產生:")
+        for _f in _diag["files"]:
+            print(f"  {_f}")
+        print(f"明標: {_diag['note']}")
         if not (args.file or args.obfuscate_src):
             return 0
     if args.obfuscate_src or args.obfuscate_out:
@@ -74466,7 +92051,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"對照表: {_ob['map_path']}"
               "（含原名與原字串，屬敏感檔，勿隨混淆後原始碼散布）")
         print("明標: 只處理原始碼文字、不保證可編譯"
-              "（無 VB6 編譯器驗證）；事件名/控件名/API 名保留。")
+              "（無 VB6 編譯器驗證；還原驗證含 VB 語法/結構檢查"
+              "替代路徑，非真編譯）；事件名/控件名/API 名保留。")
         print(f"還原驗證: {'通過' if _vr['ok'] else '失敗'}"
               f"（檢查 {_vr['checks']} 項）")
         for _f in _vr["failures"]:
@@ -74477,10 +92063,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # ── 第二十四輪 B CLI（靜態/模擬，不執行樣本）──
     if args.native_trace or args.x64_disasm is not None \
-            or args.x64_trace is not None:
+            or args.x64_trace is not None or args.seh_info \
+            or args.seh_json is not None \
+            or args.cpp_eh_info or args.cpp_eh_json is not None:
         if not args.file:
             parser.error("--native-trace / --x64-disasm / "
-                         "--x64-trace 需要指定檔案")
+                         "--x64-trace / --seh-info / "
+                         "--cpp-eh-info 需要指定檔案")
         try:
             _r24_raw = Path(args.file).read_bytes()
         except OSError as e:
@@ -74488,6 +92077,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         _r24_rc = 0
         try:
+            if args.seh_info or args.seh_json is not None:
+                _seh = seh_info_for_pe_data(_r24_raw)
+                if args.seh_info:
+                    print(format_seh_info(_seh))
+                if args.seh_json is not None:
+                    _txt = json.dumps(_seh, ensure_ascii=False,
+                                      indent=1, default=str)
+                    if args.seh_json == "-":
+                        print(_txt)
+                    else:
+                        Path(args.seh_json).write_text(
+                            _txt, encoding="utf-8")
+                        print(f"SEH JSON 已寫入 {args.seh_json}")
+            if args.cpp_eh_info or args.cpp_eh_json is not None:
+                _eh = analyze_cpp_eh(_r24_raw)
+                if args.cpp_eh_info:
+                    print(format_cpp_eh(_eh))
+                if args.cpp_eh_json is not None:
+                    _txt = json.dumps(_eh, ensure_ascii=False,
+                                      indent=1, default=str)
+                    if args.cpp_eh_json == "-":
+                        print(_txt)
+                    else:
+                        Path(args.cpp_eh_json).write_text(
+                            _txt, encoding="utf-8")
+                        print(f"C++ EH JSON 已寫入 "
+                              f"{args.cpp_eh_json}")
             if args.x64_disasm is not None:
                 if args.x64_disasm_count <= 0:
                     parser.error("--x64-disasm-count 須為正整數")
@@ -74570,7 +92186,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     max_steps=args.native_trace_steps,
                     stub_spec=args.native_trace_stub or None,
                     breakpoints=_bps or None,
-                    stack_args=_sargs or None)
+                    stack_args=_sargs or None,
+                    seh_dispatch=args.native_trace_seh_dispatch)
                 print(format_native_trace(
                     _nres,
                     max_steps_shown=args.native_trace_steps))
@@ -74625,7 +92242,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                      or args.dotnet_async_json
                      or args.dotnet_lambda
                      or args.dotnet_lambda_json
-                     or args.wpf or args.wpf_json)
+                     or args.wpf or args.wpf_json
+                     or args.dotnet_delegate
+                     or args.dotnet_delegate_json
+                     or args.dotnet_analytic
+                     or args.dotnet_analytic_json
+                     or args.dotnet_exprtree
+                     or args.dotnet_exprtree_json)
     if _gap_mode:
         if not args.file:
             parser.error("競品差距掃描需要指定要分析的檔案")
@@ -74728,7 +92351,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                                   and not args.dotnet_lambda
                                   and not args.dotnet_lambda_json
                                   and not args.wpf
-                                  and not args.wpf_json):
+                                  and not args.wpf_json
+                                  and not args.dotnet_delegate
+                                  and not args.dotnet_delegate_json
+                                  and not args.dotnet_analytic
+                                  and not args.dotnet_analytic_json
+                                  and not args.dotnet_exprtree
+                                  and not args.dotnet_exprtree_json):
                 _il = disassemble_dotnet_il(
                     _raw, method_filter=args.dotnet_method,
                     max_methods=_dn_max)
@@ -74855,6 +92484,72 @@ def main(argv: Optional[List[str]] = None) -> int:
                         _wpf_text, encoding="utf-8")
                     print(f"WPF/BAML JSON: {args.wpf_json}")
                 if not _wpf.get("is_dotnet"):
+                    _gap_rc = 1
+            if args.dotnet_delegate:
+                _dlg = analyze_dotnet_delegates(_raw)
+                print(format_dotnet_delegates_text(
+                    _dlg, args.file))
+                if not _dlg.get("is_dotnet"):
+                    _gap_rc = 1
+            if args.dotnet_delegate_json:
+                _dlg = analyze_dotnet_delegates(_raw)
+                _dlg_text = json.dumps(
+                    _dlg, ensure_ascii=False, indent=1,
+                    default=str)
+                if args.dotnet_delegate_json == "-":
+                    print(_dlg_text)
+                else:
+                    Path(args.dotnet_delegate_json).parent.mkdir(
+                        parents=True, exist_ok=True)
+                    Path(args.dotnet_delegate_json).write_text(
+                        _dlg_text, encoding="utf-8")
+                    print(f"delegate JSON: "
+                          f"{args.dotnet_delegate_json}")
+                if not _dlg.get("is_dotnet"):
+                    _gap_rc = 1
+            if args.dotnet_analytic:
+                _dan = analyze_dotnet_analytic(_raw)
+                print(format_dotnet_analytic_text(
+                    _dan, args.file))
+                if not _dan.get("is_dotnet"):
+                    _gap_rc = 1
+            if args.dotnet_analytic_json:
+                _dan = analyze_dotnet_analytic(_raw)
+                _dan_text = json.dumps(
+                    _dan, ensure_ascii=False, indent=1,
+                    default=str)
+                if args.dotnet_analytic_json == "-":
+                    print(_dan_text)
+                else:
+                    Path(args.dotnet_analytic_json).parent.mkdir(
+                        parents=True, exist_ok=True)
+                    Path(args.dotnet_analytic_json).write_text(
+                        _dan_text, encoding="utf-8")
+                    print(f".NET Analytic JSON: "
+                          f"{args.dotnet_analytic_json}")
+                if not _dan.get("is_dotnet"):
+                    _gap_rc = 1
+            if args.dotnet_exprtree:
+                _ext = analyze_dotnet_exprtree(_raw)
+                print(format_dotnet_exprtree_text(
+                    _ext, args.file))
+                if not _ext.get("is_dotnet"):
+                    _gap_rc = 1
+            if args.dotnet_exprtree_json:
+                _ext = analyze_dotnet_exprtree(_raw)
+                _ext_text = json.dumps(
+                    _ext, ensure_ascii=False, indent=1,
+                    default=str)
+                if args.dotnet_exprtree_json == "-":
+                    print(_ext_text)
+                else:
+                    Path(args.dotnet_exprtree_json).parent.mkdir(
+                        parents=True, exist_ok=True)
+                    Path(args.dotnet_exprtree_json).write_text(
+                        _ext_text, encoding="utf-8")
+                    print(f"expression tree JSON: "
+                          f"{args.dotnet_exprtree_json}")
+                if not _ext.get("is_dotnet"):
                     _gap_rc = 1
             if args.obfuscation_scan and not args.gap_scan:
                 _ob = detect_obfuscation(_raw)

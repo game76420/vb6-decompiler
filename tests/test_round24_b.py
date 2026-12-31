@@ -260,8 +260,9 @@ class TestNativeTraceSynthetic(unittest.TestCase):
         self.assertAlmostEqual(r2["fpu_stack"][0],
                                1.5574077246549023, places=12)
         self.assertEqual(r2["fpu_stack"][1], 1.0)
+        # 第二十六輪 C：AES 已模擬，aesimc 不再未支援
         r3 = M.trace_native_bytes(hx("660f38dbc0" "c3"))
-        self.assertEqual(r3["status"], "unsupported")
+        self.assertEqual(r3["status"], "returned")
 
     def test_fpu_subset(self):
         # fld1; fld1; faddp st(1),st (de c1); fistp dword [0x404000]

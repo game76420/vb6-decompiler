@@ -230,9 +230,13 @@ class TestDrawFixesB(unittest.TestCase):
         self.assertEqual(font[0], "新細明體")
         self.assertEqual(font[1], 11)
 
-    def test_uc_kid_explicit_font_not_overridden(self):
-        # 構成控件明示 font_name 時不轉發 ambient（維持
-        # 定義 root 字級路徑，不覆寫明示資料）
+    def test_uc_kid_intrinsic_font_overridden_by_instance(self):
+        # 第三十輪 D 線規則 (a)（round30_d_diag §1，GT 證據
+        # ucDTPicker MappingInfo 映射 txtInput、ReadProperties
+        # 以實例屬性袋覆寫）：實例明示 Font 覆寫 intrinsic
+        # 文字構成控件（含 Label），即使構成控件有明示
+        # font_name。舊 R19 斷言（期望 root 字級 9）與此
+        # 新規則衝突，第三十輪全量測試時更新。
         root = Root("myGrid", controls=[
             Ctrl("Label1", "Label", 135, 90, 855, 180,
                  caption="ucImageList",
@@ -248,7 +252,9 @@ class TestDrawFixesB(unittest.TestCase):
         hits = [it for it in items if it["kind"] == "text"
                 and it["kwargs"].get("text") == "ucImageList"]
         self.assertTrue(hits, items)
-        self.assertEqual(hits[0]["kwargs"].get("font")[1], 9)
+        self.assertEqual(hits[0]["kwargs"].get("font")[0],
+                         "新細明體")
+        self.assertEqual(hits[0]["kwargs"].get("font")[1], 11)
 
 
 if __name__ == "__main__":

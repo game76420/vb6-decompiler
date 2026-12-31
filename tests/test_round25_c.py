@@ -145,13 +145,13 @@ class TestSSE(unittest.TestCase):
         self.assertEqual(r2["regs"]["eax"], 0x00020001)
 
     def test_sse_unsupported_aes_marked(self):
+        # 第二十六輪 C：AES 已模擬（見 round26_c_diag）
         code = hx("660f38dbc0" "c3")  # aesimc xmm0,xmm0
         r = trace32(code)
-        self.assertEqual(r["status"], "unsupported")
-        self.assertIn("未模擬", r["status_note"])
+        self.assertEqual(r["status"], "returned")
         insn = M.decode_x86_insn(hx("660f38dbc0"), 0x401000)
         self.assertEqual(insn["mnemonic"], "aesimc")
-        self.assertFalse(insn["sim_supported"])
+        self.assertTrue(insn["sim_supported"])
         self.assertFalse(insn["unknown"])
 
 
@@ -270,14 +270,14 @@ class TestX64Sim(unittest.TestCase):
     def test_x64_unsupported_syscall_vex(self):
         r = M.trace_x64_bytes(hx("0f05" "c3"))  # syscall
         self.assertEqual(r["status"], "unsupported")
-        # vzeroupper c5f877 解碼長度 3、未模擬明標
+        # 第二十六輪 C：VEX/AVX 已模擬，vzeroupper 已支援
         insn = M.decode_x86_insn(hx("c5f877"), 0x140001000,
                                  mode64=True)
-        self.assertEqual(insn["mnemonic"], "vex")
+        self.assertEqual(insn["mnemonic"], "vzeroupper")
         self.assertEqual(insn["size"], 3)
-        self.assertFalse(insn["sim_supported"])
+        self.assertTrue(insn["sim_supported"])
         r2 = M.trace_x64_bytes(hx("c5f877" "c3"))
-        self.assertEqual(r2["status"], "unsupported")
+        self.assertEqual(r2["status"], "returned")
 
     def test_x64_partial_regs_ah_spl(self):
         # mov rax,-1; mov al,0; ret -> rax=...ff00
