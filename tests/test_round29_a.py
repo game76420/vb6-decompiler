@@ -722,11 +722,13 @@ class TestRuntimeVariablesDynamicSynthetic(
         self.assertEqual(s["binder_sites"], 17)
         self.assertEqual(s["binder_recovered"], 16)
         self.assertEqual(s["arg_info_sites"], 22)
-        # Increment 仍未處理，明標不灌分
-        self.assertEqual(s["unhandled_factory_calls"], 1)
+        # 第三十一輪 E 更新：Increment 已還原（expression
+        # tree 工廠全表，round31_e_diag），unhandled 1->0
+        self.assertEqual(s["unhandled_factory_calls"], 0)
         self.assertEqual(s["lambda_sites"], 16)
-        self.assertEqual(s["lambdas_recovered"], 9)
-        self.assertEqual(s["lambdas_partial"], 7)
+        # Increment lambda 由 partial 轉完整：9/7 -> 10/6
+        self.assertEqual(s["lambdas_recovered"], 10)
+        self.assertEqual(s["lambdas_partial"], 6)
 
 
 class TestRealSamples(unittest.TestCase):

@@ -34,7 +34,7 @@ M = load_tool()
 
 class TestApiStructs(unittest.TestCase):
     def test_struct_library_counts(self):
-        self.assertEqual(len(M._API_PROTOTYPES), 753)
+        self.assertEqual(len(M._API_PROTOTYPES), 1224)  # R35 C 擴充
         self.assertEqual(len(M._API_STRUCTS), 123)
         self.assertEqual(
             sum(len(s["fields"]) for s in M._API_STRUCTS.values()),
@@ -88,7 +88,7 @@ class TestApiStructs(unittest.TestCase):
                       for p in M._API_PROTOTYPES.values()
                       for prm in p["params"]
                       if prm["type"] == "Any"]
-        self.assertEqual(len(any_params), 256)
+        self.assertEqual(len(any_params), 443)  # R35 C 擴充+整合補分類
         mapped = generic = 0
         for api, param in any_params:
             s = M.api_param_struct(api, param)
@@ -96,7 +96,7 @@ class TestApiStructs(unittest.TestCase):
             self.assertTrue(bool(s) != bool(g), f"{api}.{param}")
             mapped += bool(s)
             generic += bool(g)
-        self.assertEqual((mapped, generic), (206, 50))
+        self.assertEqual((mapped, generic), (289, 154))  # R35 整合補分類 9/6
 
     def test_param_struct_mapping_samples(self):
         self.assertEqual(

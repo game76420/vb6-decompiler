@@ -84,8 +84,11 @@ class TestVB40032Dispatch(unittest.TestCase):
 
     def test_vb4_ops_table(self):
         ops = M.pcode_ops_for_runtime("VB4")
-        self.assertEqual(len(ops), 859)  # 860 有效 - 0x1B2 未解
-        self.assertNotIn(0x1B2, ops)
+        # 第三十一輪 A 更新：0x1B2=Stop 已入表（前後 anchor
+        # Error/Erase 對齊 VB5 FCC1/FCC2/FCC3，size=2 推定，
+        # 見 round31_a_diag），入表 859->860。
+        self.assertEqual(len(ops), 860)
+        self.assertEqual(ops[0x1B2], (2, "Stop"))
         self.assertEqual(M.VB4_TABLE_ENTRIES, 1034)
         self.assertEqual(M.VB4_VALID_OPCODES, 860)
         self.assertEqual(M.VB4_INVALID_OPCODES, 174)

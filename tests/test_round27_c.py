@@ -75,7 +75,7 @@ class TestApiParamAuditFixes(unittest.TestCase):
             self.assertNotIn(key, seen,
                              f"{name} 與 {seen.get(key)} VB 名碰撞")
             seen[key] = name
-        self.assertEqual(len(M._API_PROTOTYPES), 753)
+        self.assertEqual(len(M._API_PROTOTYPES), 1224)  # R35 C 擴充 1113->1224
 
     def test_audited_conventions_kept(self):
         # 逐支稽核裁決為慣例、不修的代表項

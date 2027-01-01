@@ -55,7 +55,7 @@ class TestApiAuditFixes(unittest.TestCase):
                              ["params"]), 3)
 
     def test_prototype_count_and_no_wide_string(self):
-        self.assertEqual(len(M._API_PROTOTYPES), 753)
+        self.assertEqual(len(M._API_PROTOTYPES), 1224)  # R35 C 擴充 1113->1224
         for name, p in M._API_PROTOTYPES.items():
             if name.endswith("W"):
                 for prm in p["params"]:

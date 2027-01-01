@@ -74,10 +74,13 @@ def main():
     for name, nforms, nctrls, nevents in (
             ("r30c_milltime.exe", 4, 98, 5),
             ("r30c_easyc.exe", 3, 223, 119),
-            ("r30c_dswin.exe", 14, 437, 108),
+            # 第三十一輪 A：Dir/Drive GUID 更正+EyePiece GUID
+            # 進位修正，dswin 事件 108->112（round31_a_diag）
+            ("r30c_dswin.exe", 14, 437, 112),
             ("r30c_blakes7scr.scr", 1, 6, 3),
             ("r30c_puffer.scr", 1, 6, 4),
-            ("r30c_siemu.exe", 18, 139, 56)):
+            # 第三十一輪 A：同上 GUID 進位修正，siemu 56->60
+            ("r30c_siemu.exe", 18, 139, 60)):
         x = analyze(name)
         check(f"{name}_summary",
               x.vb_runtime == "VB4" and len(x.forms) == nforms
@@ -104,11 +107,15 @@ def main():
               and "Private Sub Form_Resize()" in frm_src
               and "Private Sub Form_Unload(Cancel As Integer)" in frm_src
               and "Label2_Click" not in frm_src)
+        # 第三十一輪 B 更新：事件程序體已產出（舊期望
+        # "body not recovered" 已不成立，見 round31_b_diag）
         check("frm_stub_note", "VB4 event stub VA" in frm_src
-              and "body not recovered" in frm_src)
+              and "body not recovered" not in frm_src)
         readme = open(os.path.join(tmp, "README_還原說明.txt"),
                       encoding="utf-8").read()
-        check("readme_honest", ".bas" in readme and "未產出" in readme
+        # 第三十一輪 B/D 更新：.bas 已產出（模組骨架+未歸屬
+        # 一般程序池明標）、VB4-16 表單已解析（round31_b/d_diag）
+        check("readme_honest", ".bas" in readme and "未歸屬" in readme
               and "16 位元" in readme)
         vbp = open(os.path.join(tmp, "Project1.vbp"),
                    encoding="latin1").read()

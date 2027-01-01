@@ -104,20 +104,20 @@ class TestGenericVariants(unittest.TestCase):
                       for p in M._API_PROTOTYPES.values()
                       for prm in p["params"]
                       if prm["type"] == "Any"]
-        self.assertEqual(len(any_params), 256)
+        self.assertEqual(len(any_params), 443)  # R35 C 擴充+整合補分類
         mapped = sum(1 for a, p in any_params
                      if M.api_param_struct(a, p))
         generic = [f"{a}.{p}" for a, p in any_params
                    if M.api_param_generic_info(a, p)]
-        self.assertEqual(mapped, 206)
-        self.assertEqual(len(generic), 50)
-        self.assertEqual(mapped + len(generic), 256)
+        self.assertEqual(mapped, 289)  # R35
+        self.assertEqual(len(generic), 154)  # R35
+        self.assertEqual(mapped + len(generic), 443)
         kinds = Counter(
             M.api_param_generic_info(a, p)["kind"]
             for a, p in any_params
             if M.api_param_generic_info(a, p))
         self.assertEqual(kinds, Counter(
-            {"緩衝": 28, "陣列": 7, "泛型": 13, "不透明": 2}))
+            {"緩衝": 51, "陣列": 15, "泛型": 21, "不透明": 67}))  # R35
 
     def test_wnet_now_struct_array(self):
         hit = M.api_param_struct("WNetEnumResourceA", "lpBuffer")

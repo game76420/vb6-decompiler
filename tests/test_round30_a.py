@@ -60,16 +60,39 @@ class TestVB4Detection(unittest.TestCase):
                             for e in a.errors))
 
     def test_vb4_16bit_ne_detect_only(self):
-        # 合成 NE：MZ + e_lfanew -> "NE" + VB40016 字串
-        data = bytearray(0x200)
-        data[:2] = b"MZ"
-        struct.pack_into("<I", data, 0x3C, 0x80)
-        data[0x80:0x82] = b"NE"
-        data[0x100:0x100 + 9] = b"VB40016\x00"
-        self.assertTrue(M.detect_vb4_16bit(bytes(data)))
+        # 第三十一輪 D 更新：偵測強化為 NE module reference
+        # 含 VB40016（6 支真樣本證據，round31_d_diag），舊版
+        # 只放字串的合成檔不再判 VB4-16；VB4-16 已部分支援
+        # （表單解析），不再斷言「尚未支援」。
+        def synthetic_ne(module_name):
+            data = bytearray(0x800)
+            data[0:2] = b"MZ"
+            struct.pack_into("<I", data, 0x3C, 0x400)
+            e = 0x400
+            data[e:e + 2] = b"NE"
+            struct.pack_into("<H", data, e + 0x1C, 1)
+            struct.pack_into("<H", data, e + 0x1E, 1)
+            struct.pack_into("<H", data, e + 0x22, 0x40)
+            struct.pack_into("<H", data, e + 0x24, 0x48)
+            struct.pack_into("<H", data, e + 0x26, 0x4C)
+            struct.pack_into("<H", data, e + 0x28, 0x50)
+            struct.pack_into("<H", data, e + 0x2A, 0x60)
+            struct.pack_into("<H", data, e + 0x32, 4)
+            struct.pack_into("<4H", data, e + 0x40, 0x60, 0x10,
+                             0x1C10, 0)
+            struct.pack_into("<H", data, e + 0x50, 0)
+            name = module_name.encode()
+            data[e + 0x60] = len(name)
+            data[e + 0x61:e + 0x61 + len(name)] = name
+            return bytes(data)
+
+        self.assertTrue(M.detect_vb4_16bit(synthetic_ne("VB40016")))
+        fake = bytearray(synthetic_ne("KERNEL"))
+        fake[0x700:0x707] = b"VB40016"
+        self.assertFalse(M.detect_vb4_16bit(bytes(fake)))
         with tempfile.NamedTemporaryFile(suffix=".exe",
                                          delete=False) as f:
-            f.write(bytes(data))
+            f.write(synthetic_ne("VB40016"))
             path = f.name
         try:
             a = M.analyze_vb6(path)
@@ -77,8 +100,9 @@ class TestVB4Detection(unittest.TestCase):
             os.unlink(path)
         self.assertEqual(a.vb_runtime, "VB4-16")
         self.assertEqual(a.forms, [])
-        self.assertTrue(any("VB4 16 位元尚未支援" in e
-                            for e in a.errors))
+        self.assertTrue(any("VB4 16 位元" in e for e in a.errors))
+        self.assertFalse(any("尚未支援，排後續" in e
+                             for e in a.errors))
 
     def test_ne_without_vb40016_not_vb4(self):
         data = bytearray(0x200)
